@@ -57,6 +57,10 @@ pub enum BarHitTarget {
     Start,
     TaskView,
     AppItem(usize),
+    MediaBody,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
     TrayChevron,
     TrayIcon(usize),
     KeyboardLayout,
@@ -74,6 +78,10 @@ pub struct BarLayout {
     pub start_rect: RectF,
     pub task_view_rect: Option<RectF>,
     pub app_rects: Vec<RectF>,
+    pub media_rect: Option<RectF>,
+    pub media_prev_rect: Option<RectF>,
+    pub media_play_rect: Option<RectF>,
+    pub media_next_rect: Option<RectF>,
     pub chevron_rect: Option<RectF>,
     pub tray_icon_rects: Vec<RectF>,
     pub keyboard_rect: Option<RectF>,
@@ -91,6 +99,8 @@ pub struct LayoutOptions {
     pub show_clock_seconds: bool,
     pub has_battery: bool,
     pub promoted_tray_count: usize,
+    pub show_media_player: bool,
+    pub media_compact: bool,
 }
 
 impl BarLayout {
@@ -194,6 +204,85 @@ impl BarLayout {
             cursor_x += tile_w + gap;
         }
 
+        let mut media_rect = None;
+        let mut media_prev_rect = None;
+        let mut media_play_rect = None;
+        let mut media_next_rect = None;
+
+        if opts.show_media_player {
+            let guard = (12.0 * s).round();
+            if opts.media_compact {
+                let candidate = match opts.alignment {
+                    AppAlignment::Center => {
+                        let avail = start_rect.x - left_margin - guard;
+                        if avail >= tile_w {
+                            Some(RectF::new(left_margin, pad_v, tile_w, tile_h))
+                        } else {
+                            None
+                        }
+                    }
+                    AppAlignment::Left => {
+                        let strip_right = app_rects
+                            .last()
+                            .map(|r| r.x + r.w)
+                            .or(task_view_rect.map(|r| r.x + r.w))
+                            .unwrap_or(start_rect.x + start_rect.w);
+                        let right_limit = right_edge - (8.0 * s).round();
+                        let avail = right_limit - (strip_right + guard);
+                        if avail >= tile_w {
+                            Some(RectF::new((right_limit - tile_w).round(), pad_v, tile_w, tile_h))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                media_rect = candidate;
+            } else {
+                let min_media_w = (140.0 * s).round();
+                let max_media_w = (248.0 * s).round();
+                let candidate = match opts.alignment {
+                    AppAlignment::Center => {
+                        let avail = start_rect.x - left_margin - guard;
+                        if avail >= min_media_w {
+                            let w = avail.min(max_media_w);
+                            Some(RectF::new(left_margin, pad_v, w, tile_h))
+                        } else {
+                            None
+                        }
+                    }
+                    AppAlignment::Left => {
+                        let strip_right = app_rects
+                            .last()
+                            .map(|r| r.x + r.w)
+                            .or(task_view_rect.map(|r| r.x + r.w))
+                            .unwrap_or(start_rect.x + start_rect.w);
+                        let right_limit = right_edge - (8.0 * s).round();
+                        let avail = right_limit - (strip_right + guard);
+                        if avail >= min_media_w {
+                            let w = avail.min(max_media_w);
+                            Some(RectF::new((right_limit - w).round(), pad_v, w, tile_h))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(m) = candidate {
+                    let btn_w = (24.0 * s).round();
+                    let btn_h = (m.h - 6.0 * s).max(20.0);
+                    let btn_y = (m.y + (m.h - btn_h) * 0.5).round();
+                    let btn_gap = (2.0 * s).round();
+                    let pad_r = (4.0 * s).round();
+                    let next_x = (m.x + m.w - pad_r - btn_w).round();
+                    let play_x = (next_x - btn_gap - btn_w).round();
+                    let prev_x = (play_x - btn_gap - btn_w).round();
+                    media_rect = Some(m);
+                    media_prev_rect = Some(RectF::new(prev_x, btn_y, btn_w, btn_h));
+                    media_play_rect = Some(RectF::new(play_x, btn_y, btn_w, btn_h));
+                    media_next_rect = Some(RectF::new(next_x, btn_y, btn_w, btn_h));
+                }
+            }
+        }
+
         Self {
             bar_w,
             bar_h,
@@ -201,6 +290,10 @@ impl BarLayout {
             start_rect,
             task_view_rect,
             app_rects,
+            media_rect,
+            media_prev_rect,
+            media_play_rect,
+            media_next_rect,
             chevron_rect,
             tray_icon_rects,
             keyboard_rect,
@@ -246,6 +339,26 @@ impl BarLayout {
         for (idx, r) in self.app_rects.iter().enumerate() {
             if r.contains(x, y) {
                 return BarHitTarget::AppItem(idx);
+            }
+        }
+        if let Some(r) = self.media_prev_rect {
+            if r.contains(x, y) {
+                return BarHitTarget::MediaPrev;
+            }
+        }
+        if let Some(r) = self.media_play_rect {
+            if r.contains(x, y) {
+                return BarHitTarget::MediaPlayPause;
+            }
+        }
+        if let Some(r) = self.media_next_rect {
+            if r.contains(x, y) {
+                return BarHitTarget::MediaNext;
+            }
+        }
+        if let Some(r) = self.media_rect {
+            if r.contains(x, y) {
+                return BarHitTarget::MediaBody;
             }
         }
         BarHitTarget::EmptyBar
@@ -300,6 +413,8 @@ mod tests {
             show_clock_seconds: false,
             has_battery: true,
             promoted_tray_count: 0,
+            show_media_player: false,
+            media_compact: false,
         }
     }
 
@@ -428,5 +543,51 @@ mod tests {
             compute_drag_visual_offsets(2, 0, 5, 44.0),
             vec![0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn media_player_flips_side_with_alignment_and_hides_when_narrow() {
+        let mut opts = default_opts();
+        opts.show_media_player = true;
+        opts.alignment = AppAlignment::Center;
+        let centered = BarLayout::compute(1920.0, 48.0, 1.0, 6, opts);
+        let cm = centered.media_rect.expect("centered media rect");
+        assert!(cm.x < centered.start_rect.x);
+        assert!(cm.x + cm.w <= centered.start_rect.x);
+
+        let prev = centered.media_prev_rect.unwrap();
+        let play = centered.media_play_rect.unwrap();
+        let next = centered.media_next_rect.unwrap();
+        assert_eq!(centered.hit_test(cm.x + 10.0, cm.y + 10.0), BarHitTarget::MediaBody);
+        assert_eq!(centered.hit_test(prev.x + 5.0, prev.y + 5.0), BarHitTarget::MediaPrev);
+        assert_eq!(centered.hit_test(play.x + 5.0, play.y + 5.0), BarHitTarget::MediaPlayPause);
+        assert_eq!(centered.hit_test(next.x + 5.0, next.y + 5.0), BarHitTarget::MediaNext);
+
+        opts.alignment = AppAlignment::Left;
+        let left = BarLayout::compute(1920.0, 48.0, 1.0, 6, opts);
+        let lm = left.media_rect.expect("left-aligned media rect");
+        let last_app_right = left.app_rects.last().map(|r| r.x + r.w).unwrap();
+        let chev = left.chevron_rect.unwrap();
+        assert!(lm.x >= last_app_right);
+        assert!(lm.x + lm.w <= chev.x);
+
+        let narrow = BarLayout::compute(500.0, 48.0, 1.0, 8, opts);
+        assert!(narrow.media_rect.is_none());
+
+        opts.media_compact = true;
+        opts.alignment = AppAlignment::Center;
+        let c_compact = BarLayout::compute(1920.0, 48.0, 1.0, 6, opts);
+        let ccr = c_compact.media_rect.expect("compact centered media button");
+        assert_eq!(ccr.w, 40.0);
+        assert!(ccr.x < c_compact.start_rect.x);
+        assert!(c_compact.media_play_rect.is_none());
+        assert_eq!(c_compact.hit_test(ccr.x + 10.0, ccr.y + 10.0), BarHitTarget::MediaBody);
+
+        opts.alignment = AppAlignment::Left;
+        let l_compact = BarLayout::compute(1920.0, 48.0, 1.0, 6, opts);
+        let lcr = l_compact.media_rect.expect("compact left-aligned media button");
+        assert_eq!(lcr.w, 40.0);
+        assert!(lcr.x >= l_compact.app_rects.last().map(|r| r.x + r.w).unwrap());
+        assert!(lcr.x + lcr.w <= l_compact.chevron_rect.unwrap().x);
     }
 }

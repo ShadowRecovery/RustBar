@@ -17,9 +17,9 @@ use rust_taskbar::calendar::{
 use rust_taskbar::config::{load_tray_prefs, save_tray_prefs, Config, TaskbarPosition, TrayPrefs};
 use rust_taskbar::layout::RectF;
 use rust_taskbar::model::{
-    battery_summary, volume_glyph, wifi_glyph, AppAudioSession, BatteryStatus, DisplayTopology,
-    KeyboardLayoutInfo, NotificationEntry, NotificationSource, PowerMode, SystemStatusSnapshot,
-    TaskbarItem, TrayAppEntry, WifiNetworkEntry,
+    battery_summary, effective_media_status, volume_glyph, wifi_glyph, AppAudioSession,
+    BatteryStatus, DisplayTopology, KeyboardLayoutInfo, NotificationEntry, NotificationSource,
+    PowerMode, SystemStatusSnapshot, TaskbarItem, TrayAppEntry, WifiNetworkEntry, LOFI_STATIONS,
 };
 use rust_taskbar::theme::{
     load_shared_theme_preset, save_shared_theme_preset, Rgba, TaskbarPalette, ThemeMode,
@@ -86,6 +86,7 @@ enum QuickSettingsPage {
 pub enum FlyoutKind {
     QuickSettings,
     Calendar,
+    Media,
     TaskView,
     WindowGroup { item_key: String },
     KeyboardLayouts,
@@ -116,6 +117,13 @@ enum FlyoutAction {
     ToggleMute,
     VolumeSlider,
     BrightnessSlider,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
+    MediaFocusApp,
+    RadioSelectStation(usize),
+    RadioStop,
+    RadioVolumeSlider,
     ToggleDnd,
     ClearNotifications,
     DismissNotification { id: u64, winrt_id: Option<u32> },
@@ -146,6 +154,7 @@ enum DragSlider {
     None,
     Volume,
     Brightness,
+    RadioVolume,
     AppSession(u32),
 }
 
@@ -199,6 +208,7 @@ struct FlyoutState {
     dragging: DragSlider,
     vol_slider_rect: RectF,
     bright_slider_rect: RectF,
+    radio_slider_rect: RectF,
     scroll_viewport: RectF,
     scroll_content_h: f32,
     scroll_max: f32,
@@ -275,6 +285,7 @@ fn flyout_lock() -> &'static Mutex<FlyoutState> {
             dragging: DragSlider::None,
             vol_slider_rect: RectF::default(),
             bright_slider_rect: RectF::default(),
+            radio_slider_rect: RectF::default(),
             scroll_viewport: RectF::default(),
             scroll_content_h: 0.0,
             scroll_max: 0.0,
@@ -712,6 +723,7 @@ pub fn toggle_flyout(
             qs_height_dip(QuickSettingsPage::Main, cache.snapshot.brightness_pct.is_some()),
         ),
         FlyoutKind::Calendar => (CAL_WIDTH_DIP, calendar_height_dip(expand_val)),
+        FlyoutKind::Media => (344.0, 398.0),
         FlyoutKind::TaskView => {
             let total: usize = items.iter().map(|i| i.windows.len()).sum();
             let rows = ((total.max(1) + 1) / 2).clamp(1, 3);
@@ -742,7 +754,10 @@ pub fn toggle_flyout(
         FlyoutKind::QuickSettings | FlyoutKind::Calendar | FlyoutKind::KeyboardLayouts => {
             (mon_right - w_px - (12.0 * s).round() as i32).max(mon_left + 8)
         }
-        FlyoutKind::TrayOverflow | FlyoutKind::TaskView | FlyoutKind::WindowGroup { .. } => {
+        FlyoutKind::TrayOverflow
+        | FlyoutKind::Media
+        | FlyoutKind::TaskView
+        | FlyoutKind::WindowGroup { .. } => {
             (anchor_x - w_px / 2).clamp(mon_left + 8, (mon_right - w_px - 8).max(mon_left + 8))
         }
     };
@@ -917,9 +932,13 @@ pub fn on_flyout_sys_updated() {
         let smooth = g.cfg.smooth_animations;
         let prev_vol = g.snapshot.audio.volume_pct;
         let prev_bright = g.snapshot.brightness_pct;
+        let prev_radio_vol = g.snapshot.radio.volume_pct;
         let prev_sessions = g.audio_sessions.clone();
 
         g.snapshot = cache.snapshot;
+        if dragging == DragSlider::RadioVolume {
+            g.snapshot.radio.volume_pct = prev_radio_vol;
+        }
         g.wifi_networks = cache.wifi_networks;
         g.loading_wifi = cache.loading_wifi;
         g.loading_audio = cache.loading_audio;
@@ -963,7 +982,7 @@ pub fn on_flyout_sys_updated() {
             }
         }
 
-        let rel = matches!(g.kind, FlyoutKind::QuickSettings);
+        let rel = matches!(g.kind, FlyoutKind::QuickSettings | FlyoutKind::Media);
         let anim_needed = rel && g.anim.is_animating();
         if anim_needed && g.last_anim_tick.is_none() {
             g.last_anim_tick = Some(Instant::now());
@@ -1331,6 +1350,7 @@ fn paint_flyout(hwnd: HWND) {
     let mut zones: Vec<HitZone> = Vec::new();
     let mut vol_slider_rect = RectF::default();
     let mut bright_slider_rect = RectF::default();
+    let mut radio_slider_rect = RectF::default();
     let mut app_slider_rects: Vec<(u32, RectF)> = Vec::new();
     let mut tray_icon_rects: Vec<(RectF, TrayAppEntry)> = Vec::new();
     let mut cal_cell_rects: Vec<RectF> = Vec::new();
@@ -3091,6 +3111,448 @@ fn paint_flyout(hwnd: HWND) {
                     ry += 44.0 * s;
                 }
             }
+            FlyoutKind::Media => {
+                let (eff_media, is_radio) =
+                    effective_media_status(&snapshot.media, &snapshot.radio);
+                let radio = &snapshot.radio;
+                let inner_w = (w - pad * 2.0).max(120.0);
+
+                // --- Top Now Playing card ---
+                let now_h = (142.0 * s).round();
+                let now_rc = RectF::new(pad, pad, inner_w, now_h);
+                renderer.draw_liquid_glass_panel(
+                    now_rc,
+                    10.0 * s,
+                    pal.card_top,
+                    pal.card_bot,
+                    pal.sheen_top,
+                    pal.rim_top,
+                    pal.rim_mid,
+                    pal.rim_bot,
+                );
+
+                let c_pad = (12.0 * s).round();
+                let src_label = if eff_media.active {
+                    if !eff_media.source_app.trim().is_empty() {
+                        eff_media.source_app.as_str()
+                    } else {
+                        "Media"
+                    }
+                } else {
+                    "Media & Radio"
+                };
+                let badge_w = ((src_label.len() as f32 * 6.5 + 18.0) * s).clamp(58.0 * s, 140.0 * s);
+                let badge_rc = RectF::new(now_rc.x + c_pad, now_rc.y + (10.0 * s).round(), badge_w, 20.0 * s);
+                let badge_bg = if eff_media.active && eff_media.is_playing {
+                    pal.accent.with_alpha(0.18)
+                } else {
+                    pal.hover_tile
+                };
+                renderer.fill_rounded_rect(badge_rc, 10.0 * s, badge_bg);
+                renderer.draw_text(
+                    src_label,
+                    badge_rc,
+                    10.0 * s,
+                    FontKind::SemiBold,
+                    Align::Center,
+                    if eff_media.active && eff_media.is_playing {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    },
+                    true,
+                );
+
+                if !is_radio && eff_media.active {
+                    let open_w = (58.0 * s).round();
+                    let open_rc = RectF::new(
+                        now_rc.x + now_rc.w - c_pad - open_w,
+                        now_rc.y + (10.0 * s).round(),
+                        open_w,
+                        20.0 * s,
+                    );
+                    let open_hov = hover_idx == Some(zones.len());
+                    renderer.fill_rounded_rect(
+                        open_rc,
+                        10.0 * s,
+                        if open_hov { pal.hover_tile } else { pal.hover_tile.with_alpha(0.55) },
+                    );
+                    renderer.draw_text(
+                        "Open \u{2197}",
+                        open_rc,
+                        10.0 * s,
+                        FontKind::Medium,
+                        Align::Center,
+                        pal.text,
+                        false,
+                    );
+                    zones.push(HitZone {
+                        rect: open_rc,
+                        action: FlyoutAction::MediaFocusApp,
+                    });
+                }
+
+                // Icon badge + Title / Artist
+                let art_sz = (42.0 * s).round();
+                let art_rc = RectF::new(now_rc.x + c_pad, now_rc.y + (38.0 * s).round(), art_sz, art_sz);
+                let art_bg = if eff_media.active && eff_media.is_playing {
+                    pal.accent.with_alpha(0.20)
+                } else {
+                    pal.hover_tile
+                };
+                renderer.fill_rounded_rect(art_rc, 10.0 * s, art_bg);
+                renderer.stroke_rounded_rect(
+                    art_rc.inset(0.5, 0.5),
+                    9.5 * s,
+                    if eff_media.active && eff_media.is_playing {
+                        pal.accent.with_alpha(0.55)
+                    } else {
+                        pal.rim_mid
+                    },
+                    1.0,
+                );
+                renderer.draw_text(
+                    "\u{E8D6}",
+                    art_rc,
+                    18.0 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    if eff_media.active && eff_media.is_playing {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    },
+                    false,
+                );
+
+                let tx = art_rc.x + art_rc.w + (10.0 * s).round();
+                let tw = (now_rc.x + now_rc.w - c_pad - tx).max(40.0);
+                let title_str = if eff_media.active && !eff_media.title.trim().is_empty() {
+                    eff_media.title.as_str()
+                } else {
+                    "Nothing playing"
+                };
+                let sub_str = if eff_media.active {
+                    if !eff_media.artist.trim().is_empty() {
+                        eff_media.artist.as_str()
+                    } else if eff_media.is_playing {
+                        "Playing"
+                    } else {
+                        "Paused"
+                    }
+                } else {
+                    "Pick a Lofi Radio station below"
+                };
+                renderer.draw_text(
+                    title_str,
+                    RectF::new(tx, art_rc.y + (2.0 * s).round(), tw, 20.0 * s),
+                    13.5 * s,
+                    FontKind::SemiBold,
+                    Align::Left,
+                    pal.text,
+                    true,
+                );
+                renderer.draw_text(
+                    sub_str,
+                    RectF::new(tx, art_rc.y + (22.0 * s).round(), tw, 18.0 * s),
+                    11.0 * s,
+                    FontKind::Regular,
+                    Align::Left,
+                    pal.muted,
+                    true,
+                );
+
+                // Transport buttons centered along bottom of top card
+                let btn_y = now_rc.y + now_rc.h - (48.0 * s).round();
+                let side_sz = (34.0 * s).round();
+                let play_w = (46.0 * s).round();
+                let t_gap = (12.0 * s).round();
+                let total_tw = side_sz * 2.0 + play_w + t_gap * 2.0;
+                let tx0 = (now_rc.x + (now_rc.w - total_tw) * 0.5).round();
+
+                let prev_rc = RectF::new(tx0, btn_y + (2.0 * s).round(), side_sz, side_sz);
+                let prev_hov = hover_idx == Some(zones.len());
+                renderer.fill_rounded_rect(
+                    prev_rc,
+                    side_sz * 0.5,
+                    if prev_hov { pal.hover_tile } else { pal.hover_tile.with_alpha(0.45) },
+                );
+                renderer.draw_text(
+                    "\u{E892}",
+                    prev_rc,
+                    13.0 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    pal.text,
+                    false,
+                );
+                zones.push(HitZone {
+                    rect: prev_rc,
+                    action: FlyoutAction::MediaPrev,
+                });
+
+                let play_h = (38.0 * s).round();
+                let play_rc = RectF::new(prev_rc.x + side_sz + t_gap, btn_y, play_w, play_h);
+                let play_hov = hover_idx == Some(zones.len());
+                let play_bg = if play_hov {
+                    pal.accent
+                } else {
+                    pal.accent.with_alpha(0.90)
+                };
+                renderer.fill_rounded_rect(play_rc, play_h * 0.5, play_bg);
+                renderer.draw_text(
+                    if eff_media.active && eff_media.is_playing {
+                        "\u{E769}"
+                    } else {
+                        "\u{E768}"
+                    },
+                    play_rc,
+                    14.5 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    pal.accent_text,
+                    false,
+                );
+                zones.push(HitZone {
+                    rect: play_rc,
+                    action: FlyoutAction::MediaPlayPause,
+                });
+
+                let next_rc = RectF::new(play_rc.x + play_w + t_gap, btn_y + (2.0 * s).round(), side_sz, side_sz);
+                let next_hov = hover_idx == Some(zones.len());
+                renderer.fill_rounded_rect(
+                    next_rc,
+                    side_sz * 0.5,
+                    if next_hov { pal.hover_tile } else { pal.hover_tile.with_alpha(0.45) },
+                );
+                renderer.draw_text(
+                    "\u{E893}",
+                    next_rc,
+                    13.0 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    pal.text,
+                    false,
+                );
+                zones.push(HitZone {
+                    rect: next_rc,
+                    action: FlyoutAction::MediaNext,
+                });
+
+                // --- Bottom Lofi Radio section ---
+                let mut ry = now_rc.y + now_rc.h + (12.0 * s).round();
+                renderer.draw_text(
+                    "Lofi Radio",
+                    RectF::new(pad, ry, 140.0 * s, 20.0 * s),
+                    12.5 * s,
+                    FontKind::SemiBold,
+                    Align::Left,
+                    pal.text,
+                    false,
+                );
+
+                if radio.active_station.is_some() {
+                    let stop_w = (46.0 * s).round();
+                    let stop_rc = RectF::new(w - pad - stop_w, ry, stop_w, 20.0 * s);
+                    let stop_hov = hover_idx == Some(zones.len());
+                    renderer.fill_rounded_rect(
+                        stop_rc,
+                        10.0 * s,
+                        if stop_hov {
+                            pal.danger.with_alpha(0.28)
+                        } else {
+                            pal.hover_tile
+                        },
+                    );
+                    renderer.draw_text(
+                        "Stop",
+                        stop_rc,
+                        10.0 * s,
+                        FontKind::SemiBold,
+                        Align::Center,
+                        if stop_hov { pal.danger } else { pal.muted },
+                        false,
+                    );
+                    zones.push(HitZone {
+                        rect: stop_rc,
+                        action: FlyoutAction::RadioStop,
+                    });
+
+                    let st_txt = if radio.is_buffering {
+                        "Connecting..."
+                    } else if radio.is_playing {
+                        "\u{25CF} Live"
+                    } else {
+                        "Paused"
+                    };
+                    renderer.draw_text(
+                        st_txt,
+                        RectF::new(stop_rc.x - 96.0 * s, ry, 88.0 * s, 20.0 * s),
+                        10.0 * s,
+                        FontKind::Medium,
+                        Align::Right,
+                        if radio.is_playing {
+                            pal.accent
+                        } else {
+                            pal.muted
+                        },
+                        false,
+                    );
+                } else if !radio.error.is_empty() {
+                    renderer.draw_text(
+                        "Stream error",
+                        RectF::new(w - pad - 100.0 * s, ry, 100.0 * s, 20.0 * s),
+                        10.0 * s,
+                        FontKind::Medium,
+                        Align::Right,
+                        pal.danger,
+                        false,
+                    );
+                }
+                ry += (26.0 * s).round();
+
+                let row_h = (38.0 * s).round();
+                let row_gap = (6.0 * s).round();
+                for (idx, st) in LOFI_STATIONS.iter().enumerate() {
+                    let row_rc = RectF::new(pad, ry, inner_w, row_h);
+                    let is_active = radio.active_station == Some(idx);
+                    let is_live = is_active && (radio.is_playing || radio.is_buffering);
+                    let hov = hover_idx == Some(zones.len());
+
+                    let bg = if is_active {
+                        pal.selected_top
+                    } else if hov {
+                        pal.hover_tile
+                    } else {
+                        pal.card_top
+                    };
+                    renderer.fill_rounded_rect(row_rc, 8.0 * s, bg);
+                    renderer.stroke_rounded_rect(
+                        row_rc.inset(0.5, 0.5),
+                        7.5 * s,
+                        if is_active {
+                            pal.accent.with_alpha(0.70)
+                        } else {
+                            pal.rim_mid
+                        },
+                        1.0,
+                    );
+
+                    let ic_rc = RectF::new(row_rc.x + (8.0 * s).round(), row_rc.y, 24.0 * s, row_rc.h);
+                    renderer.draw_text(
+                        if is_live { "\u{E769}" } else { "\u{E768}" },
+                        ic_rc,
+                        11.5 * s,
+                        FontKind::Glyph,
+                        Align::Center,
+                        if is_active { pal.accent } else { pal.text },
+                        false,
+                    );
+
+                    let label_x = ic_rc.x + ic_rc.w + (6.0 * s).round();
+                    let right_pad = if is_active { 56.0 * s } else { 10.0 * s };
+                    let label_w = (row_rc.x + row_rc.w - right_pad - label_x).max(40.0);
+                    renderer.draw_text(
+                        st.name,
+                        RectF::new(label_x, row_rc.y + (3.0 * s).round(), label_w, 17.0 * s),
+                        12.0 * s,
+                        FontKind::SemiBold,
+                        Align::Left,
+                        pal.text,
+                        true,
+                    );
+                    renderer.draw_text(
+                        st.subtitle,
+                        RectF::new(label_x, row_rc.y + (19.0 * s).round(), label_w, 15.0 * s),
+                        10.0 * s,
+                        FontKind::Regular,
+                        Align::Left,
+                        pal.muted,
+                        true,
+                    );
+
+                    if is_active {
+                        let tag_lbl = if radio.is_buffering {
+                            "WAIT"
+                        } else if radio.is_playing {
+                            "LIVE"
+                        } else {
+                            "PAUSED"
+                        };
+                        renderer.draw_text(
+                            tag_lbl,
+                            RectF::new(row_rc.x + row_rc.w - 54.0 * s, row_rc.y, 44.0 * s, row_rc.h),
+                            9.5 * s,
+                            FontKind::SemiBold,
+                            Align::Right,
+                            if is_live { pal.accent } else { pal.muted },
+                            false,
+                        );
+                    }
+
+                    zones.push(HitZone {
+                        rect: row_rc,
+                        action: FlyoutAction::RadioSelectStation(idx),
+                    });
+                    ry += row_h + row_gap;
+                }
+
+                // Bottom Radio Volume Slider
+                let vol_y = ry + (4.0 * s).round();
+                let vol_h = (30.0 * s).round();
+                let spk_rc = RectF::new(pad, vol_y, 24.0 * s, vol_h);
+                let spk_glyph = if radio.volume_pct == 0 {
+                    "\u{E74F}"
+                } else if radio.volume_pct < 35 {
+                    "\u{E993}"
+                } else if radio.volume_pct < 70 {
+                    "\u{E994}"
+                } else {
+                    "\u{E767}"
+                };
+                renderer.draw_text(
+                    spk_glyph,
+                    spk_rc,
+                    13.0 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    pal.muted,
+                    false,
+                );
+                let pct_w = (36.0 * s).round();
+                let sl_x = spk_rc.x + spk_rc.w + (6.0 * s).round();
+                let sl_w = (w - pad - pct_w - sl_x - (4.0 * s).round()).max(60.0);
+                let sl_rc = RectF::new(sl_x, vol_y, sl_w, vol_h);
+                radio_slider_rect = sl_rc;
+                let ks = if hover_idx == Some(zones.len())
+                    || dragging_slider == DragSlider::RadioVolume
+                {
+                    anim_knob_scale
+                } else {
+                    1.0
+                };
+                draw_slider(
+                    &renderer,
+                    sl_rc,
+                    radio.volume_pct as f32 / 100.0,
+                    ks,
+                    &pal,
+                    s,
+                );
+                zones.push(HitZone {
+                    rect: sl_rc,
+                    action: FlyoutAction::RadioVolumeSlider,
+                });
+                renderer.draw_text(
+                    &format!("{}%", radio.volume_pct),
+                    RectF::new(w - pad - pct_w, vol_y, pct_w, vol_h),
+                    11.0 * s,
+                    FontKind::Medium,
+                    Align::Right,
+                    pal.muted,
+                    false,
+                );
+            }
             FlyoutKind::TrayOverflow => {
                 let pad_t = (8.0 * s).round();
                 let cell_sz = (34.0 * s).round();
@@ -3191,6 +3653,7 @@ fn paint_flyout(hwnd: HWND) {
         g.zones = zones;
         g.vol_slider_rect = vol_slider_rect;
         g.bright_slider_rect = bright_slider_rect;
+        g.radio_slider_rect = radio_slider_rect;
         g.app_slider_rects = app_slider_rects;
         let report_rects = if matches!(g.kind, FlyoutKind::TrayOverflow) && !tray_icon_rects.is_empty() {
             let tx = g.target_x;
@@ -3444,13 +3907,14 @@ fn draw_slider(
 }
 
 fn handle_slider_drag(x: f32) {
-    let (hwnd, drag, vr, br, app_rects, worker) = {
+    let (hwnd, drag, vr, br, rr, app_rects, worker) = {
         let g = flyout_lock().lock();
         (
             g.hwnd,
             g.dragging,
             g.vol_slider_rect,
             g.bright_slider_rect,
+            g.radio_slider_rect,
             g.app_slider_rects.clone(),
             g.worker.clone(),
         )
@@ -3469,6 +3933,17 @@ fn handle_slider_drag(x: f32) {
             }
             if let Some(w) = worker {
                 w.set_volume_drag(frac);
+            }
+            invalidate_flyout(hwnd);
+        }
+        DragSlider::RadioVolume if rr.w > 1.0 => {
+            let frac = ((x - rr.x) / rr.w).clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u8;
+            {
+                flyout_lock().lock().snapshot.radio.volume_pct = pct;
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::RadioSetVolume(pct));
             }
             invalidate_flyout(hwnd);
         }
@@ -3901,6 +4376,144 @@ fn execute_flyout_action(action: FlyoutAction) {
             hide_flyout();
             sys_info::switch_keyboard_layout(hkl);
         }
+        FlyoutAction::MediaPrev => {
+            let is_radio = {
+                let g = flyout_lock().lock();
+                effective_media_status(&g.snapshot.media, &g.snapshot.radio).1
+            };
+            if let Some(w) = worker {
+                if is_radio {
+                    w.send(SysCmd::RadioPrevStation);
+                } else {
+                    w.send(SysCmd::MediaPrev);
+                }
+            }
+        }
+        FlyoutAction::MediaPlayPause => {
+            let is_radio = {
+                let mut g = flyout_lock().lock();
+                let (eff, is_r) = effective_media_status(&g.snapshot.media, &g.snapshot.radio);
+                if is_r {
+                    g.snapshot.radio.is_playing = !g.snapshot.radio.is_playing;
+                    g.snapshot.radio.is_buffering = false;
+                } else if eff.active {
+                    g.snapshot.media.is_playing = !g.snapshot.media.is_playing;
+                } else {
+                    g.snapshot.radio.active_station = Some(0);
+                    g.snapshot.radio.is_playing = true;
+                    g.snapshot.radio.is_buffering = true;
+                    invalidate_flyout(hwnd);
+                    drop(g);
+                    if let Some(w) = worker {
+                        w.send(SysCmd::RadioPlayStation(0));
+                    }
+                    return;
+                }
+                is_r
+            };
+            invalidate_flyout(hwnd);
+            if let Some(w) = worker {
+                if is_radio {
+                    w.send(SysCmd::RadioTogglePlayPause);
+                } else {
+                    w.send(SysCmd::MediaPlayPause);
+                }
+            }
+        }
+        FlyoutAction::MediaNext => {
+            let is_radio = {
+                let g = flyout_lock().lock();
+                effective_media_status(&g.snapshot.media, &g.snapshot.radio).1
+            };
+            if let Some(w) = worker {
+                if is_radio {
+                    w.send(SysCmd::RadioNextStation);
+                } else {
+                    w.send(SysCmd::MediaNext);
+                }
+            }
+        }
+        FlyoutAction::MediaFocusApp => {
+            let target_hwnd = {
+                let g = flyout_lock().lock();
+                let src_aumid = g.snapshot.media.source_aumid.trim().to_ascii_lowercase();
+                let src_app = g.snapshot.media.source_app.trim().to_ascii_lowercase();
+                g.items
+                    .iter()
+                    .flat_map(|i| i.windows.iter())
+                    .find(|w| {
+                        if !src_aumid.is_empty() {
+                            if let Some(wa) = w.aumid.as_deref() {
+                                if wa.eq_ignore_ascii_case(&src_aumid) {
+                                    return true;
+                                }
+                            }
+                            if w.app_key.eq_ignore_ascii_case(&src_aumid) {
+                                return true;
+                            }
+                        }
+                        if !src_app.is_empty() {
+                            if w.app_key.contains(&src_app) {
+                                return true;
+                            }
+                            let stem = w
+                                .exe_path
+                                .rsplit(['\\', '/'])
+                                .next()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if stem.starts_with(&src_app) {
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                    .map(|w| w.hwnd)
+            };
+            if let Some(h) = target_hwnd {
+                hide_flyout();
+                window_tracker::activate_or_toggle_window(h, false, false);
+            }
+        }
+        FlyoutAction::RadioSelectStation(idx) => {
+            let same_active = {
+                let mut g = flyout_lock().lock();
+                let same = g.snapshot.radio.active_station == Some(idx);
+                if same {
+                    let next = !(g.snapshot.radio.is_playing || g.snapshot.radio.is_buffering);
+                    g.snapshot.radio.is_playing = next;
+                    g.snapshot.radio.is_buffering = next;
+                } else {
+                    g.snapshot.radio.active_station = Some(idx);
+                    g.snapshot.radio.is_playing = true;
+                    g.snapshot.radio.is_buffering = true;
+                    g.snapshot.radio.error.clear();
+                }
+                same
+            };
+            invalidate_flyout(hwnd);
+            if let Some(w) = worker {
+                if same_active {
+                    w.send(SysCmd::RadioTogglePlayPause);
+                } else {
+                    w.send(SysCmd::RadioPlayStation(idx));
+                }
+            }
+        }
+        FlyoutAction::RadioStop => {
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.radio.active_station = None;
+                g.snapshot.radio.is_playing = false;
+                g.snapshot.radio.is_buffering = false;
+                g.snapshot.radio.error.clear();
+            }
+            invalidate_flyout(hwnd);
+            if let Some(w) = worker {
+                w.send(SysCmd::RadioStop);
+            }
+        }
+        FlyoutAction::RadioVolumeSlider => {}
         FlyoutAction::ActivateTrayApp(entry) => {
             let mut cursor = POINT::default();
             unsafe {
@@ -4333,6 +4946,8 @@ unsafe extern "system" fn flyout_wnd_proc(
                     DragSlider::Volume
                 } else if g.bright_slider_rect.contains(x, y) {
                     DragSlider::Brightness
+                } else if g.radio_slider_rect.contains(x, y) {
+                    DragSlider::RadioVolume
                 } else {
                     DragSlider::None
                 };
@@ -4422,6 +5037,10 @@ unsafe extern "system" fn flyout_wnd_proc(
                         g.dragging = DragSlider::Brightness;
                         expand = true;
                     }
+                    Some(FlyoutAction::RadioVolumeSlider) => {
+                        g.dragging = DragSlider::RadioVolume;
+                        expand = true;
+                    }
                     Some(FlyoutAction::AppSessionSlider(pid)) => {
                         g.dragging = DragSlider::AppSession(pid);
                         expand = true;
@@ -4444,6 +5063,7 @@ unsafe extern "system" fn flyout_wnd_proc(
             match matched {
                 Some(FlyoutAction::VolumeSlider)
                 | Some(FlyoutAction::BrightnessSlider)
+                | Some(FlyoutAction::RadioVolumeSlider)
                 | Some(FlyoutAction::AppSessionSlider(_)) => {
                     SetCapture(hwnd);
                     handle_slider_drag(x);

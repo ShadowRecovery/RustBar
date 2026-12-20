@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
-use windows::core::{Interface, PCWSTR};
+use windows::core::{GUID, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmGetColorizationColor, DwmSetWindowAttribute,
@@ -37,6 +37,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW,
     ShellExecuteW, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
@@ -312,10 +313,44 @@ pub fn toggle_windows_theme_mode() -> ThemeMode {
     }
 }
 
-pub fn resolve_lnk_target(lnk_path: &str) -> Option<(String, String)> {
+const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+unsafe fn read_link_aumid(link: &IShellLinkW) -> Option<String> {
+    let store: IPropertyStore = link.cast().ok()?;
+    let pv = store.GetValue(&PKEY_APPUSERMODEL_ID).ok()?;
+    let s = pv.to_string();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn read_lnk_aumid(lnk_path: &str) -> Option<String> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let res = (|| -> Option<(String, String)> {
+        let res = (|| -> Option<String> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let pf: IPersistFile = link.cast().ok()?;
+            let wide = to_wide(lnk_path);
+            pf.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+            read_link_aumid(&link)
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+pub fn resolve_lnk_target(lnk_path: &str) -> Option<(String, String, Option<String>)> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> Option<(String, String, Option<String>)> {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
             let pf: IPersistFile = link.cast().ok()?;
             let wide = to_wide(lnk_path);
@@ -337,10 +372,12 @@ pub fn resolve_lnk_target(lnk_path: &str) -> Option<(String, String)> {
                 .unwrap_or(args_buf.len());
             let args = String::from_utf16_lossy(&args_buf[..nul_a]);
 
+            let aumid = read_link_aumid(&link);
+
             if target.is_empty() {
                 None
             } else {
-                Some((target, args))
+                Some((target, args, aumid))
             }
         })();
         if com_ok {

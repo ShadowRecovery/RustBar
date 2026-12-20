@@ -94,6 +94,8 @@ pub struct Config {
     pub smooth_animations: bool,
     #[serde(default = "default_true")]
     pub show_tooltips: bool,
+    #[serde(default = "default_true")]
+    pub show_media_player: bool,
 }
 
 impl Default for Config {
@@ -120,6 +122,7 @@ impl Default for Config {
             max_promoted_tray_icons: default_max_promoted_tray_icons(),
             smooth_animations: true,
             show_tooltips: true,
+            show_media_player: true,
         }
     }
 }
@@ -223,9 +226,89 @@ fn resolve_companion_bin(override_path: &str, exe_name: &str) -> Option<String> 
     None
 }
 
+/// Splits a Win32 relaunch command line (e.g. `"C:\Path\app.exe" --flag=1`) into `(target, args)`.
+pub fn parse_relaunch_command(cmd: &str) -> Option<(String, String)> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let target = rest[..end].trim();
+        if target.is_empty() {
+            return None;
+        }
+        let args = rest[end + 1..].trim();
+        return Some((target.to_string(), args.to_string()));
+    }
+    if let Some(ws) = trimmed.find(char::is_whitespace) {
+        let target = trimmed[..ws].trim();
+        if target.is_empty() {
+            return None;
+        }
+        let args = trimmed[ws..].trim();
+        Some((target.to_string(), args.to_string()))
+    } else {
+        Some((trimmed.to_string(), String::new()))
+    }
+}
+
+/// Normalizes a `PKEY_AppUserModel_RelaunchIconResource` value (strips quotes and trailing `,idx`).
+pub fn clean_icon_resource(res: &str) -> Option<String> {
+    let trimmed = res.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.starts_with('@') {
+        return None;
+    }
+    let path = match trimmed.rsplit_once(',') {
+        Some((prefix, idx)) if idx.trim().parse::<i32>().is_ok() => prefix.trim().trim_matches('"'),
+        _ => trimmed,
+    };
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
+/// Extracts the value of `--app-id=<id>` from Chromium command-line arguments.
+pub fn extract_chromium_app_id(args: &str) -> Option<String> {
+    let low = args.to_ascii_lowercase();
+    let idx = low.find("--app-id=")?;
+    let rest = &args[idx + "--app-id=".len()..];
+    let rest = rest.trim_start().trim_start_matches(['"', '\'']);
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .unwrap_or(rest.len());
+    let id = rest[..end].trim().to_ascii_lowercase();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// Returns `true` when an AUMID identifies a Chromium-installed web app (PWA / shortcut app).
+pub fn is_chromium_web_app_aumid(aumid: &str) -> bool {
+    aumid.to_ascii_lowercase().contains("_crx_")
+}
+
 /// Normalizes an executable path, shortcut target, URI, or AUMID into a stable matching key so
 /// open windows merge cleanly into their pinned taskbar slot.
 pub fn canonical_app_key(path_or_target: &str, aumid: Option<&str>) -> String {
+    canonical_app_key_with_args(path_or_target, "", aumid)
+}
+
+/// Normalizes an executable path, launch arguments, URI, or AUMID into a stable matching key,
+/// keeping Chromium web apps (PWAs) distinct from their host browser executable.
+pub fn canonical_app_key_with_args(
+    path_or_target: &str,
+    args: &str,
+    aumid: Option<&str>,
+) -> String {
+    let trimmed = path_or_target.trim().trim_matches('"');
+    let low_target = trimmed.to_ascii_lowercase();
+    let low_args = args.to_ascii_lowercase();
+
     if let Some(id) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
         let low = id.to_ascii_lowercase();
         if low.contains("immersivecontrolpanel") {
@@ -234,18 +317,48 @@ pub fn canonical_app_key(path_or_target: &str, aumid: Option<&str>) -> String {
         if low.contains("windowsterminal") {
             return "wt".to_string();
         }
-        if let Some(pkg) = low.split('!').next() {
-            if let Some(name) = pkg.split('_').next() {
-                if !name.is_empty() {
-                    return name.to_string();
+        if is_chromium_web_app_aumid(&low) {
+            return low;
+        }
+        if low.contains('!') {
+            if let Some(pkg) = low.split('!').next() {
+                if let Some(name) = pkg.split('_').next() {
+                    if !name.is_empty() {
+                        return name.to_string();
+                    }
                 }
             }
+            return low;
         }
-        return low;
+        if low_target.is_empty()
+            || low_target.ends_with("_proxy.exe")
+            || low_args.contains("--app-id=")
+            || low_args.contains("--app=")
+        {
+            return low;
+        }
     }
 
-    let trimmed = path_or_target.trim().trim_matches('"');
-    let low = trimmed.to_ascii_lowercase();
+    if let Some(app_id) = extract_chromium_app_id(args) {
+        let file_part = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+        let stem = file_part
+            .strip_suffix(".exe")
+            .or_else(|| file_part.strip_suffix(".EXE"))
+            .unwrap_or(file_part)
+            .trim()
+            .to_ascii_lowercase();
+        let prefix = match stem.as_str() {
+            "chrome_proxy" | "chrome" => "chrome",
+            "msedge_proxy" | "msedge" => "msedge",
+            "brave_proxy" | "brave" => "brave",
+            other => other,
+        };
+        if !prefix.is_empty() {
+            return format!("{prefix}._crx_{app_id}");
+        }
+    }
+
+    let low = low_target;
     if low.is_empty() {
         return String::new();
     }
@@ -398,7 +511,7 @@ pub fn deduplicate_pins(pins: &mut Vec<PinnedApp>) -> bool {
     let orig_len = pins.len();
     let mut deduped: Vec<PinnedApp> = Vec::with_capacity(orig_len);
     for mut pin in pins.drain(..) {
-        let norm_id = canonical_app_key(&pin.target, pin.aumid.as_deref());
+        let norm_id = canonical_app_key_with_args(&pin.target, &pin.args, pin.aumid.as_deref());
         if !norm_id.is_empty() {
             pin.id = norm_id;
         }
@@ -690,5 +803,113 @@ mod tests {
 
         prefs.set_promoted("  ", true);
         assert_eq!(prefs.hidden_keys.len(), 1);
+    }
+
+    #[test]
+    fn chromium_web_apps_stay_distinct_from_browser_and_each_other() {
+        let chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let chrome_proxy = r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe";
+
+        assert_eq!(canonical_app_key(chrome_exe, None), "chrome");
+        assert_eq!(canonical_app_key(chrome_exe, Some("Chrome")), "chrome");
+        assert_eq!(
+            canonical_app_key(chrome_exe, Some("Chrome._crx_abcdefghijklmnop")),
+            "chrome._crx_abcdefghijklmnop"
+        );
+        assert_eq!(
+            canonical_app_key(chrome_proxy, Some("Chrome._crx_abcdefghijklmnop")),
+            "chrome._crx_abcdefghijklmnop"
+        );
+        assert_eq!(
+            canonical_app_key_with_args(
+                chrome_proxy,
+                "--profile-directory=Default --app-id=abcdefghijklmnop",
+                None
+            ),
+            "chrome._crx_abcdefghijklmnop"
+        );
+        assert_eq!(
+            canonical_app_key_with_args(
+                chrome_proxy,
+                "--profile-directory=Default --app-id=zyxwvutsrqponmlk",
+                None
+            ),
+            "chrome._crx_zyxwvutsrqponmlk"
+        );
+        assert_eq!(
+            canonical_app_key_with_args(
+                chrome_exe,
+                "--app=https://example.com",
+                Some("Chrome.CustomWebApp")
+            ),
+            "chrome.customwebapp"
+        );
+        assert_eq!(
+            canonical_app_key(
+                r"C:\Program Files\Microsoft VS Code\Code.exe",
+                Some("Microsoft.VisualStudioCode")
+            ),
+            "code"
+        );
+
+        let mut pins = vec![
+            PinnedApp {
+                id: "chrome".into(),
+                name: "Chrome".into(),
+                target: chrome_exe.into(),
+                args: String::new(),
+                icon_path: String::new(),
+                aumid: Some("Chrome".into()),
+            },
+            PinnedApp {
+                id: "chrome_proxy".into(),
+                name: "Web App A".into(),
+                target: chrome_proxy.into(),
+                args: "--app-id=abcdefghijklmnop".into(),
+                icon_path: String::new(),
+                aumid: Some("Chrome._crx_abcdefghijklmnop".into()),
+            },
+            PinnedApp {
+                id: "chrome_proxy".into(),
+                name: "Web App B".into(),
+                target: chrome_proxy.into(),
+                args: "--app-id=zyxwvutsrqponmlk".into(),
+                icon_path: String::new(),
+                aumid: Some("Chrome._crx_zyxwvutsrqponmlk".into()),
+            },
+        ];
+        assert!(!deduplicate_pins(&mut pins));
+        assert_eq!(pins.len(), 3);
+        assert_eq!(pins[0].id, "chrome");
+        assert_eq!(pins[1].id, "chrome._crx_abcdefghijklmnop");
+        assert_eq!(pins[2].id, "chrome._crx_zyxwvutsrqponmlk");
+    }
+
+    #[test]
+    fn parse_relaunch_and_icon_resource_handle_quotes_and_index() {
+        assert_eq!(
+            parse_relaunch_command(
+                r#""C:\Program Files\Google\Chrome\Application\chrome_proxy.exe" --app-id=abc123"#
+            ),
+            Some((
+                r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe".to_string(),
+                "--app-id=abc123".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_relaunch_command(r"C:\Tools\app.exe --flag"),
+            Some((r"C:\Tools\app.exe".to_string(), "--flag".to_string()))
+        );
+        assert_eq!(parse_relaunch_command("   "), None);
+
+        assert_eq!(
+            clean_icon_resource(r#""C:\Apps\icon.ico",0"#),
+            Some(r"C:\Apps\icon.ico".to_string())
+        );
+        assert_eq!(
+            clean_icon_resource(r"C:\Apps\app.exe,-101"),
+            Some(r"C:\Apps\app.exe".to_string())
+        );
+        assert_eq!(clean_icon_resource("@shell32.dll,-123"), None);
     }
 }

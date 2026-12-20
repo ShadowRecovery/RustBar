@@ -9,6 +9,8 @@ mod d2d;
 #[cfg(windows)]
 mod flyouts;
 #[cfg(windows)]
+mod media;
+#[cfg(windows)]
 mod notifications;
 #[cfg(windows)]
 mod shell_guardian;
@@ -88,6 +90,8 @@ fn main() {
                 show_clock_seconds: cfg.show_clock_seconds,
                 has_battery: true,
                 promoted_tray_count: 0,
+                show_media_player: false,
+                media_compact: false,
             },
         );
         let cal = build_month_grid(2026, 12, (2026, 12, 17));

@@ -40,6 +40,15 @@ pub enum SysCmd {
     AdjustVolumeDelta(f32),
     LoadAudioSessions,
     ToggleAppSessionMute(u32),
+    MediaPlayPause,
+    MediaNext,
+    MediaPrev,
+    RadioPlayStation(usize),
+    RadioTogglePlayPause,
+    RadioNextStation,
+    RadioPrevStation,
+    RadioStop,
+    RadioSetVolume(u8),
     ApplyDisplayTopology(DisplayTopology),
     RefreshNotifications,
     DismissNotification {
@@ -272,6 +281,8 @@ fn run_worker_loop(handle: Arc<SysWorkerHandle>) {
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let mut audio = CachedAudioEndpoint::new();
     let mut bright = CachedBrightness::new();
+    let mut media_ctrl = crate::media::CachedMediaController::new();
+    let mut radio = crate::media::LofiRadioPlayer::new();
     let mut notif_state = NotificationCenterState::new();
 
     let mut last_vol_write: Option<Instant> = None;
@@ -357,12 +368,16 @@ fn run_worker_loop(handle: Arc<SysWorkerHandle>) {
                 }
                 SysCmd::RefreshBarStatus => {
                     let (wifi, aud, bat, kb) = sys_info::query_bar_status_on_worker(&mut audio);
+                    let media = media_ctrl.query();
+                    let radio_st = radio.sync_state();
                     {
                         let mut g = handle.cache.lock();
                         g.snapshot.wifi = wifi;
                         g.snapshot.audio = aud;
                         g.snapshot.battery = bat;
                         g.snapshot.keyboard = kb;
+                        g.snapshot.media = media;
+                        g.snapshot.radio = radio_st;
                     }
                     handle.post_sys_updated();
                     handle.post_sync_bar_status();
@@ -375,7 +390,11 @@ fn run_worker_loop(handle: Arc<SysWorkerHandle>) {
                     );
                     {
                         let mut g = handle.cache.lock();
+                        let prev_media = std::mem::take(&mut g.snapshot.media);
+                        let prev_radio = std::mem::take(&mut g.snapshot.radio);
                         g.snapshot = snap;
+                        g.snapshot.media = prev_media;
+                        g.snapshot.radio = prev_radio;
                     }
                     handle.post_sys_updated();
                     handle.post_sync_bar_status();
@@ -512,6 +531,80 @@ fn run_worker_loop(handle: Arc<SysWorkerHandle>) {
                     }
                     handle.post_sys_updated();
                 }
+                SysCmd::MediaPlayPause => {
+                    media_ctrl.toggle_play_pause();
+                    std::thread::sleep(Duration::from_millis(120));
+                    let media = media_ctrl.query();
+                    {
+                        handle.cache.lock().snapshot.media = media;
+                    }
+                    handle.post_sync_bar_status();
+                }
+                SysCmd::MediaNext => {
+                    media_ctrl.next_track();
+                    std::thread::sleep(Duration::from_millis(120));
+                    let media = media_ctrl.query();
+                    {
+                        handle.cache.lock().snapshot.media = media;
+                    }
+                    handle.post_sync_bar_status();
+                }
+                SysCmd::MediaPrev => {
+                    media_ctrl.prev_track();
+                    std::thread::sleep(Duration::from_millis(120));
+                    let media = media_ctrl.query();
+                    {
+                        handle.cache.lock().snapshot.media = media;
+                    }
+                    handle.post_sync_bar_status();
+                }
+                SysCmd::RadioPlayStation(idx) => {
+                    let st = radio.play_station(idx);
+                    {
+                        handle.cache.lock().snapshot.radio = st;
+                    }
+                    handle.post_sys_updated();
+                    handle.post_sync_bar_status();
+                }
+                SysCmd::RadioTogglePlayPause => {
+                    let st = radio.toggle_play_pause();
+                    {
+                        handle.cache.lock().snapshot.radio = st;
+                    }
+                    handle.post_sys_updated();
+                    handle.post_sync_bar_status();
+                }
+                SysCmd::RadioNextStation => {
+                    let st = radio.next_station();
+                    {
+                        handle.cache.lock().snapshot.radio = st;
+                    }
+                    handle.post_sys_updated();
+                    handle.post_sync_bar_status();
+                }
+                SysCmd::RadioPrevStation => {
+                    let st = radio.prev_station();
+                    {
+                        handle.cache.lock().snapshot.radio = st;
+                    }
+                    handle.post_sys_updated();
+                    handle.post_sync_bar_status();
+                }
+                SysCmd::RadioStop => {
+                    let st = radio.stop();
+                    {
+                        handle.cache.lock().snapshot.radio = st;
+                    }
+                    handle.post_sys_updated();
+                    handle.post_sync_bar_status();
+                }
+                SysCmd::RadioSetVolume(pct) => {
+                    let st = radio.set_volume_pct(pct);
+                    {
+                        handle.cache.lock().snapshot.radio = st;
+                    }
+                    handle.post_sys_updated();
+                }
                 SysCmd::ApplyDisplayTopology(topo) => {
                     let _ = sys_info::set_display_topology(topo);
                     bright.reset_probe();
@@ -628,6 +721,7 @@ fn run_worker_loop(handle: Arc<SysWorkerHandle>) {
         }
 
         if exit_after {
+            let _ = radio.stop();
             break;
         }
     }

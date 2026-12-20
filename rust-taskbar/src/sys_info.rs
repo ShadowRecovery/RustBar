@@ -1333,6 +1333,8 @@ pub fn query_snapshot_on_worker(
         brightness_pct: bright.query_brightness(hwnd),
         power_mode: query_power_mode(),
         keyboard: query_active_keyboard_layout(),
+        media: Default::default(),
+        radio: Default::default(),
         memory_used_pct: mem_pct,
         memory_used_gb: mem_used,
         memory_total_gb: mem_total,

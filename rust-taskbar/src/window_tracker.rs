@@ -1,9 +1,11 @@
-use rust_taskbar::config::canonical_app_key;
+use rust_taskbar::config::{
+    canonical_app_key, canonical_app_key_with_args, clean_icon_resource, parse_relaunch_command,
+};
 use rust_taskbar::model::WindowEntry;
 use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use windows::core::PWSTR;
+use windows::core::{GUID, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
@@ -11,6 +13,9 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -24,6 +29,60 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
 const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
+
+const PKEY_APPUSERMODEL_RELAUNCH_COMMAND: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 2,
+};
+const PKEY_APPUSERMODEL_RELAUNCH_ICON: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 3,
+};
+const PKEY_APPUSERMODEL_RELAUNCH_DISPLAY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 4,
+};
+const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+#[derive(Default)]
+struct WindowAppProps {
+    aumid: Option<String>,
+    display_name: Option<String>,
+    relaunch_cmd: Option<String>,
+    relaunch_icon: Option<String>,
+}
+
+unsafe fn read_prop_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+    let pv = store.GetValue(key).ok()?;
+    let s = pv.to_string();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+unsafe fn read_window_app_props(hwnd: HWND) -> WindowAppProps {
+    let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd) else {
+        return WindowAppProps::default();
+    };
+    let aumid = read_prop_string(&store, &PKEY_APPUSERMODEL_ID);
+    let display_name = read_prop_string(&store, &PKEY_APPUSERMODEL_RELAUNCH_DISPLAY_NAME)
+        .filter(|s| !s.starts_with('@'));
+    let relaunch_cmd = read_prop_string(&store, &PKEY_APPUSERMODEL_RELAUNCH_COMMAND);
+    let relaunch_icon =
+        read_prop_string(&store, &PKEY_APPUSERMODEL_RELAUNCH_ICON).and_then(|s| clean_icon_resource(&s));
+    WindowAppProps {
+        aumid,
+        display_name,
+        relaunch_cmd,
+        relaunch_icon,
+    }
+}
 
 static NOTIFY_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_MSG_ID: AtomicU32 = AtomicU32::new(0);
@@ -327,7 +386,15 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut EnumCtx);
     if let Some((mut pid, cls, title)) = should_include_window(hwnd, ctx.own_pid) {
         let mut exe_path = query_process_exe(pid);
-        let mut app_key = canonical_app_key(&exe_path, None);
+        let props = read_window_app_props(hwnd);
+        let relaunch_args = props
+            .relaunch_cmd
+            .as_deref()
+            .and_then(parse_relaunch_command)
+            .map(|(_, args)| args)
+            .unwrap_or_default();
+        let mut app_key =
+            canonical_app_key_with_args(&exe_path, &relaunch_args, props.aumid.as_deref());
         if cls == "ApplicationFrameWindow" {
             let resolved = resolve_uwp_child_exe(hwnd, pid).and_then(|(child_pid, child_exe)| {
                 let key = canonical_app_key(&child_exe, None);
@@ -360,6 +427,10 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             title,
             exe_path,
             app_key,
+            aumid: props.aumid,
+            display_name: props.display_name,
+            relaunch_cmd: props.relaunch_cmd,
+            relaunch_icon: props.relaunch_icon,
             is_minimized: IsIconic(hwnd).as_bool(),
             is_active: hwnd_raw == ctx.fg_hwnd,
             is_flashing: ctx.flashing.contains(&hwnd_raw),

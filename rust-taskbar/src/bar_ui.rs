@@ -22,8 +22,9 @@ use crate::sys_worker::{
 use crate::tray::{TrayClickKind, TrayClickOutcome, TrayManager};
 use crate::win_util::{
     apply_acrylic_backdrop, apply_pill_window_region, enable_dark_win32_menus, launch_app,
-    load_embedded_app_icon, module_handle, read_system_theme_and_accent, resolve_lnk_target,
-    shell_open, to_wide, toggle_quicksearch_start, trim_working_set, AsyncIconStore,
+    load_embedded_app_icon, module_handle, read_lnk_aumid, read_system_theme_and_accent,
+    resolve_lnk_target, shell_open, to_wide, toggle_quicksearch_start, trim_working_set,
+    AsyncIconStore,
 };
 use crate::window_tracker::{
     activate_or_toggle_window, clear_dirty_flag, clear_fullscreen_flag, clear_native_tray_flag,
@@ -31,17 +32,18 @@ use crate::window_tracker::{
 };
 use parking_lot::Mutex;
 use rust_taskbar::config::{
-    canonical_app_key, deduplicate_pins, discover_default_pins_from_dir, load_pinned,
-    load_tray_prefs, save_pinned, save_tray_prefs, windows_user_pinned_dir, AppAlignment, Config,
-    PinnedApp, TaskbarPosition, TrayMode, TrayPrefs,
+    canonical_app_key_with_args, deduplicate_pins, discover_default_pins_from_dir, load_pinned,
+    load_tray_prefs, parse_relaunch_command, save_pinned, save_tray_prefs,
+    windows_user_pinned_dir, AppAlignment, Config, PinnedApp, TaskbarPosition, TrayMode, TrayPrefs,
 };
 use rust_taskbar::layout::{
     compute_drag_visual_offsets, compute_pin_drop_index, BarHitTarget, BarLayout, LayoutOptions,
     RectF,
 };
 use rust_taskbar::model::{
-    format_clock_time, format_short_date, merge_pins_and_windows, volume_glyph, wifi_glyph,
-    AudioStatus, BatteryStatus, KeyboardLayoutInfo, NotificationSource, TaskbarItem, TrayAppEntry,
+    effective_media_status, format_clock_time, format_media_tooltip, format_short_date,
+    merge_pins_and_windows, volume_glyph, wifi_glyph, AudioStatus, BatteryStatus,
+    KeyboardLayoutInfo, MediaStatus, NotificationSource, RadioStatus, TaskbarItem, TrayAppEntry,
     WifiStatus, WindowEntry,
 };
 use rust_taskbar::theme::{
@@ -134,6 +136,8 @@ struct BarState {
     audio: AudioStatus,
     battery: BatteryStatus,
     keyboard: KeyboardLayoutInfo,
+    media: MediaStatus,
+    radio: RadioStatus,
     renderer: Option<D2dRenderer>,
     icons: Option<Arc<AsyncIconStore>>,
     worker: Option<Arc<SysWorkerHandle>>,
@@ -210,6 +214,8 @@ fn bar_lock() -> &'static Mutex<BarState> {
                     show_clock_seconds: false,
                     has_battery: true,
                     promoted_tray_count: 0,
+                    show_media_player: false,
+                    media_compact: false,
                 },
             ),
             hover: None,
@@ -232,6 +238,8 @@ fn bar_lock() -> &'static Mutex<BarState> {
             audio: AudioStatus::default(),
             battery: BatteryStatus::default(),
             keyboard: KeyboardLayoutInfo::default(),
+            media: MediaStatus::default(),
+            radio: RadioStatus::default(),
             renderer: None,
             icons: None,
             worker: None,
@@ -285,14 +293,11 @@ fn current_clock_strings(use_24h: bool, show_seconds: bool) -> (String, String) 
     )
 }
 
-fn resolve_pin_targets(pins: &mut [PinnedApp]) {
+fn resolve_pin_targets(pins: &mut [PinnedApp]) -> bool {
+    let mut changed = false;
     for pin in pins {
         if pin.target.to_ascii_lowercase().ends_with(".lnk") {
-            if let Some((resolved_exe, args)) = resolve_lnk_target(&pin.target) {
-                let key = canonical_app_key(&resolved_exe, pin.aumid.as_deref());
-                if !key.is_empty() {
-                    pin.id = key;
-                }
+            if let Some((resolved_exe, args, aumid)) = resolve_lnk_target(&pin.target) {
                 if pin.icon_path.is_empty() {
                     pin.icon_path = pin.target.clone();
                 }
@@ -300,9 +305,36 @@ fn resolve_pin_targets(pins: &mut [PinnedApp]) {
                 if pin.args.is_empty() {
                     pin.args = args;
                 }
+                if pin.aumid.is_none() && aumid.is_some() {
+                    pin.aumid = aumid;
+                }
+                let key = canonical_app_key_with_args(&pin.target, &pin.args, pin.aumid.as_deref());
+                if !key.is_empty() {
+                    pin.id = key;
+                }
+                changed = true;
+            }
+        } else if pin.aumid.is_none() && pin.icon_path.to_ascii_lowercase().ends_with(".lnk") {
+            if let Some(aumid) = read_lnk_aumid(&pin.icon_path) {
+                pin.aumid = Some(aumid);
+                let key = canonical_app_key_with_args(&pin.target, &pin.args, pin.aumid.as_deref());
+                if !key.is_empty() && key != pin.id {
+                    pin.id = key;
+                }
+                changed = true;
+            }
+        } else if matches!(
+            pin.id.as_str(),
+            "chrome_proxy" | "msedge_proxy" | "brave_proxy"
+        ) {
+            let key = canonical_app_key_with_args(&pin.target, &pin.args, pin.aumid.as_deref());
+            if !key.is_empty() && key != pin.id {
+                pin.id = key;
+                changed = true;
             }
         }
     }
+    changed
 }
 
 fn compute_effective_promoted_tray(
@@ -332,6 +364,7 @@ fn recompute_items_and_layout(g: &mut BarState) {
     let w = (g.bar_rect.right - g.bar_rect.left).max(1) as f32;
     let h = (g.bar_rect.bottom - g.bar_rect.top).max(1) as f32;
     let promoted_count = promoted_tray_count_for_layout(g);
+    let (eff_media, _) = effective_media_status(&g.media, &g.radio);
     g.layout = BarLayout::compute(
         w,
         h,
@@ -345,6 +378,8 @@ fn recompute_items_and_layout(g: &mut BarState) {
             show_clock_seconds: g.cfg.show_clock_seconds,
             has_battery: g.battery.present,
             promoted_tray_count: promoted_count,
+            show_media_player: g.cfg.show_media_player,
+            media_compact: !eff_media.active,
         },
     );
 }
@@ -416,7 +451,7 @@ fn sync_bar_status_from_worker(hwnd: HWND) {
     let Some(worker) = worker_opt else {
         return;
     };
-    let (wifi, audio, battery, keyboard) = {
+    let (wifi, audio, battery, keyboard, media, radio) = {
         let cache = worker.cache();
         let c = cache.lock();
         (
@@ -424,22 +459,31 @@ fn sync_bar_status_from_worker(hwnd: HWND) {
             c.snapshot.audio.clone(),
             c.snapshot.battery.clone(),
             c.snapshot.keyboard.clone(),
+            c.snapshot.media.clone(),
+            c.snapshot.radio.clone(),
         )
     };
     let (changed, tray_opt, rects) = {
         let mut g = bar_lock().lock();
         let bat_present_changed = g.battery.present != battery.present;
+        let prev_eff_active = effective_media_status(&g.media, &g.radio).0.active;
+        let next_eff_active = effective_media_status(&media, &radio).0.active;
+        let media_active_changed = prev_eff_active != next_eff_active;
         let diff = g.wifi != wifi
             || g.audio != audio
             || g.battery != battery
-            || g.keyboard != keyboard;
+            || g.keyboard != keyboard
+            || g.media != media
+            || g.radio != radio;
         if diff {
             g.wifi = wifi;
             g.audio = audio;
             g.battery = battery;
             g.keyboard = keyboard;
+            g.media = media;
+            g.radio = radio;
         }
-        let rects = if bat_present_changed {
+        let rects = if bat_present_changed || media_active_changed {
             recompute_items_and_layout(&mut g);
             collect_tray_icon_screen_rects(&g)
         } else {
@@ -520,6 +564,8 @@ fn update_secondary_bars_windows(pins: &[PinnedApp], all_items: &[TaskbarItem], 
                     show_clock_seconds: cfg.show_clock_seconds,
                     has_battery: false,
                     promoted_tray_count: 0,
+                    show_media_player: false,
+                    media_compact: false,
                 },
             );
             to_invalidate.push(bar.hwnd);
@@ -819,6 +865,8 @@ fn sync_secondary_bars() {
                 show_clock_seconds: cfg.show_clock_seconds,
                 has_battery: false,
                 promoted_tray_count: 0,
+                show_media_player: false,
+                media_compact: false,
             },
         );
 
@@ -985,6 +1033,30 @@ fn schedule_tooltip_for_hover(bar_hwnd: HWND, hit: BarHitTarget) {
                         _ => None,
                     }
                 }
+                BarHitTarget::MediaBody => g.layout.media_rect.map(|r| {
+                    let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                    let (eff, _) = effective_media_status(&g.media, &g.radio);
+                    let txt = if eff.active {
+                        format_media_tooltip(&eff)
+                    } else {
+                        "Media & Lofi Radio".to_string()
+                    };
+                    (hit, txt, ax)
+                }),
+                BarHitTarget::MediaPrev => g.layout.media_prev_rect.map(|r| {
+                    let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                    (hit, "Previous".to_string(), ax)
+                }),
+                BarHitTarget::MediaPlayPause => g.layout.media_play_rect.map(|r| {
+                    let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                    let (eff, _) = effective_media_status(&g.media, &g.radio);
+                    let lbl = if eff.is_playing { "Pause" } else { "Play" };
+                    (hit, lbl.to_string(), ax)
+                }),
+                BarHitTarget::MediaNext => g.layout.media_next_rect.map(|r| {
+                    let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                    (hit, "Next".to_string(), ax)
+                }),
                 _ => None,
             }
         }
@@ -1563,8 +1635,8 @@ unsafe extern "system" fn secondary_bar_wnd_proc(
 pub fn run_taskbar() {
     let cfg = Config::load_or_create();
     let mut pins = load_pinned();
-    resolve_pin_targets(&mut pins);
-    if deduplicate_pins(&mut pins) {
+    let resolved_changed = resolve_pin_targets(&mut pins);
+    if deduplicate_pins(&mut pins) || resolved_changed {
         save_pinned(&pins);
     }
     let tray_prefs = load_tray_prefs();
@@ -1826,6 +1898,8 @@ fn paint_bar() {
         audio,
         battery,
         keyboard,
+        media,
+        radio,
         cfg,
         pin_count,
         drag_pin,
@@ -1851,6 +1925,8 @@ fn paint_bar() {
             g.audio.clone(),
             g.battery.clone(),
             g.keyboard.clone(),
+            g.media.clone(),
+            g.radio.clone(),
             g.cfg.clone(),
             g.pins.len(),
             g.drag_pin_idx,
@@ -1955,6 +2031,10 @@ fn paint_bar() {
         }
 
         // 4. Right Tray Cluster
+        if cfg.show_media_player {
+            let (eff_media, _) = effective_media_status(&media, &radio);
+            draw_media_widget(&renderer, &layout, &eff_media, hover, &pal, s);
+        }
         // 4a. Tray chevron ^
         if let Some(chev_r) = layout.chevron_rect {
             let active = is_flyout_visible_kind(&FlyoutKind::TrayOverflow);
@@ -2222,6 +2302,159 @@ fn paint_bar() {
     }
 }
 
+fn draw_media_widget(
+    renderer: &D2dRenderer,
+    layout: &BarLayout,
+    media: &MediaStatus,
+    hover: Option<BarHitTarget>,
+    pal: &TaskbarPalette,
+    s: f32,
+) {
+    let Some(m) = layout.media_rect else {
+        return;
+    };
+    let flyout_open = is_flyout_visible_kind(&FlyoutKind::Media);
+
+    // Compact idle [♪] button when nothing is playing yet.
+    let (Some(prev_r), Some(play_r), Some(next_r)) = (
+        layout.media_prev_rect,
+        layout.media_play_rect,
+        layout.media_next_rect,
+    ) else {
+        draw_hover_tile(
+            renderer,
+            m,
+            matches!(hover, Some(BarHitTarget::MediaBody)),
+            flyout_open,
+            pal,
+            s,
+        );
+        renderer.draw_text(
+            "\u{E8D6}",
+            m,
+            15.0 * s,
+            FontKind::Glyph,
+            Align::Center,
+            if flyout_open { pal.accent } else { pal.text },
+            false,
+        );
+        return;
+    };
+
+    let pill_r = (8.0 * s).round();
+    let bg = if flyout_open || matches!(hover, Some(BarHitTarget::MediaBody)) {
+        pal.hover_tile
+    } else {
+        pal.card_top.with_alpha(pal.card_top.a * 0.72)
+    };
+    renderer.fill_rounded_rect(m, pill_r, bg);
+    renderer.stroke_rounded_rect(
+        m.inset(0.5, 0.5),
+        (pill_r - 0.5).max(0.0),
+        if flyout_open {
+            pal.accent.with_alpha(0.65)
+        } else {
+            pal.rim_mid
+        },
+        1.0,
+    );
+
+    let icon_w = (22.0 * s).round();
+    let note_r = RectF::new(m.x + (5.0 * s).round(), m.y, icon_w, m.h);
+    let note_col = if media.is_playing {
+        pal.accent
+    } else {
+        pal.muted
+    };
+    renderer.draw_text(
+        "\u{E8D6}",
+        note_r,
+        13.0 * s,
+        FontKind::Glyph,
+        Align::Center,
+        note_col,
+        false,
+    );
+
+    let text_x = note_r.x + note_r.w + (2.0 * s).round();
+    let text_w = (prev_r.x - (4.0 * s).round() - text_x).max(0.0);
+    if text_w > 12.0 {
+        let title_str = if !media.title.trim().is_empty() {
+            media.title.as_str()
+        } else if !media.source_app.trim().is_empty() {
+            media.source_app.as_str()
+        } else {
+            "Media"
+        };
+        if !media.artist.trim().is_empty() {
+            let line_h = (m.h * 0.44).round();
+            let top_y = m.y + (m.h * 0.08).round();
+            renderer.draw_text(
+                title_str,
+                RectF::new(text_x, top_y, text_w, line_h),
+                11.0 * s,
+                FontKind::SemiBold,
+                Align::Left,
+                pal.text,
+                true,
+            );
+            renderer.draw_text(
+                &media.artist,
+                RectF::new(text_x, top_y + line_h - (1.0 * s).round(), text_w, line_h),
+                9.5 * s,
+                FontKind::Regular,
+                Align::Left,
+                pal.muted,
+                true,
+            );
+        } else {
+            renderer.draw_text(
+                title_str,
+                RectF::new(text_x, m.y, text_w, m.h),
+                11.0 * s,
+                FontKind::SemiBold,
+                Align::Left,
+                pal.text,
+                true,
+            );
+        }
+    }
+
+    let btn_r = (5.0 * s).round();
+    let draw_btn = |r: RectF, glyph: &str, size: f32, hovered: bool, accent_hover: bool| {
+        if hovered {
+            renderer.fill_rounded_rect(r, btn_r, pal.hover_tile);
+        }
+        let col = if hovered && accent_hover {
+            pal.accent
+        } else {
+            pal.text
+        };
+        renderer.draw_text(glyph, r, size * s, FontKind::Glyph, Align::Center, col, false);
+    };
+    draw_btn(
+        prev_r,
+        "\u{E892}",
+        11.0,
+        matches!(hover, Some(BarHitTarget::MediaPrev)),
+        false,
+    );
+    draw_btn(
+        play_r,
+        if media.is_playing { "\u{E769}" } else { "\u{E768}" },
+        12.0,
+        matches!(hover, Some(BarHitTarget::MediaPlayPause)),
+        true,
+    );
+    draw_btn(
+        next_r,
+        "\u{E893}",
+        11.0,
+        matches!(hover, Some(BarHitTarget::MediaNext)),
+        false,
+    );
+}
+
 fn draw_hover_tile(
     renderer: &D2dRenderer,
     rect: RectF,
@@ -2411,6 +2644,9 @@ fn show_bar_context_menu(hwnd: HWND) {
     let cfg = bar_lock().lock().cfg.clone();
     let items = [
         MenuItem::action(IDM_BAR_BASE + 1, "Task Manager").with_glyph("\u{E9D9}"),
+        MenuItem::action(IDM_BAR_BASE + 9, "Music player")
+            .with_glyph("\u{E8D6}")
+            .with_checked(cfg.show_media_player),
         MenuItem::separator(),
         MenuItem::action(IDM_BAR_BASE + 8, "Taskbar settings").with_glyph("\u{E713}"),
     ];
@@ -2457,6 +2693,25 @@ fn show_bar_context_menu(hwnd: HWND) {
         x if x == IDM_BAR_BASE + 6 => unsafe {
             let _ = PostMessageW(hwnd, WM_APP_FLYOUT_COMMAND, WPARAM(CMD_OPEN_CONFIG), LPARAM(0));
         },
+        x if x == IDM_BAR_BASE + 9 => {
+            let (cfg_save, tray_opt, rects) = {
+                let mut g = bar_lock().lock();
+                g.cfg.show_media_player = !g.cfg.show_media_player;
+                recompute_items_and_layout(&mut g);
+                (
+                    g.cfg.clone(),
+                    g.tray.clone(),
+                    collect_tray_icon_screen_rects(&g),
+                )
+            };
+            cfg_save.save();
+            if let Some(tray) = tray_opt {
+                for (entry, screen_rc) in rects {
+                    tray.report_icon_rect(&entry, screen_rc);
+                }
+            }
+            invalidate_hwnd(hwnd);
+        }
         x if x == IDM_BAR_BASE + 8 => {
             if let Some(path) = std::env::current_exe()
                 .ok()
@@ -2521,7 +2776,13 @@ fn show_app_context_menu(hwnd: HWND, item_idx: usize) {
             if let Some(pin) = &item.pinned {
                 launch_app(&pin.target, &pin.args, &cfg);
             } else if let Some(w) = item.windows.first() {
-                launch_app(&w.exe_path, "", &cfg);
+                if let Some((target, args)) =
+                    w.relaunch_cmd.as_deref().and_then(parse_relaunch_command)
+                {
+                    launch_app(&target, &args, &cfg);
+                } else {
+                    launch_app(&w.exe_path, "", &cfg);
+                }
             }
         }
         x if x == IDM_APP_BASE + 2 => {
@@ -2530,14 +2791,24 @@ fn show_app_context_menu(hwnd: HWND, item_idx: usize) {
                 if is_pinned {
                     g.pins.retain(|p| p.id != item.key);
                 } else if let Some(w) = item.windows.first() {
-                    if !w.exe_path.is_empty() {
+                    let (target, args) = w
+                        .relaunch_cmd
+                        .as_deref()
+                        .and_then(parse_relaunch_command)
+                        .unwrap_or_else(|| (w.exe_path.clone(), String::new()));
+                    let icon_path = w
+                        .relaunch_icon
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| w.exe_path.clone());
+                    if !target.is_empty() {
                         g.pins.push(PinnedApp {
                             id: item.key.clone(),
                             name: item.name.clone(),
-                            target: w.exe_path.clone(),
-                            args: String::new(),
-                            icon_path: w.exe_path.clone(),
-                            aumid: None,
+                            target,
+                            args,
+                            icon_path,
+                            aumid: w.aumid.clone(),
                         });
                     }
                 }
@@ -3257,6 +3528,78 @@ unsafe extern "system" fn bar_wnd_proc(
                     let ax = bar_rc.left + (bar_rc.right - bar_rc.left) / 2;
                     toggle_flyout(
                         FlyoutKind::TaskView,
+                        bar_rc,
+                        ax,
+                        cfg.position,
+                        scale,
+                        cfg,
+                        pal,
+                        items,
+                    );
+                }
+                BarHitTarget::MediaPrev => {
+                    let (is_radio, worker_opt) = {
+                        let g = bar_lock().lock();
+                        (
+                            effective_media_status(&g.media, &g.radio).1,
+                            g.worker.clone(),
+                        )
+                    };
+                    if let Some(worker) = worker_opt {
+                        worker.send(if is_radio {
+                            SysCmd::RadioPrevStation
+                        } else {
+                            SysCmd::MediaPrev
+                        });
+                    }
+                }
+                BarHitTarget::MediaPlayPause => {
+                    let (is_radio, worker_opt) = {
+                        let mut g = bar_lock().lock();
+                        let (eff, is_r) = effective_media_status(&g.media, &g.radio);
+                        if is_r {
+                            g.radio.is_playing = !g.radio.is_playing;
+                            g.radio.is_buffering = false;
+                        } else if eff.active {
+                            g.media.is_playing = !g.media.is_playing;
+                        }
+                        (is_r, g.worker.clone())
+                    };
+                    invalidate_hwnd(hwnd);
+                    if let Some(worker) = worker_opt {
+                        worker.send(if is_radio {
+                            SysCmd::RadioTogglePlayPause
+                        } else {
+                            SysCmd::MediaPlayPause
+                        });
+                    }
+                }
+                BarHitTarget::MediaNext => {
+                    let (is_radio, worker_opt) = {
+                        let g = bar_lock().lock();
+                        (
+                            effective_media_status(&g.media, &g.radio).1,
+                            g.worker.clone(),
+                        )
+                    };
+                    if let Some(worker) = worker_opt {
+                        worker.send(if is_radio {
+                            SysCmd::RadioNextStation
+                        } else {
+                            SysCmd::MediaNext
+                        });
+                    }
+                }
+                BarHitTarget::MediaBody => {
+                    let ax = {
+                        let g = bar_lock().lock();
+                        g.layout
+                            .media_rect
+                            .map(|r| bar_rc.left + (r.x + r.w * 0.5).round() as i32)
+                            .unwrap_or(bar_rc.left + x.round() as i32)
+                    };
+                    toggle_flyout(
+                        FlyoutKind::Media,
                         bar_rc,
                         ax,
                         cfg.position,

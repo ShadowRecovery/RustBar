@@ -8,6 +8,10 @@ pub struct WindowEntry {
     pub title: String,
     pub exe_path: String,
     pub app_key: String,
+    pub aumid: Option<String>,
+    pub display_name: Option<String>,
+    pub relaunch_cmd: Option<String>,
+    pub relaunch_icon: Option<String>,
     pub is_minimized: bool,
     pub is_active: bool,
     pub is_flashing: bool,
@@ -33,6 +37,14 @@ impl TaskbarItem {
             if !pin.target.is_empty() {
                 return Some(pin.target.as_str());
             }
+        }
+        if let Some(icon) = self
+            .windows
+            .first()
+            .and_then(|w| w.relaunch_icon.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(icon);
         }
         self.windows
             .first()
@@ -96,6 +108,16 @@ pub fn merge_pins_and_windows(pins: &[PinnedApp], windows: &[WindowEntry]) -> Ve
             let name = wins
                 .first()
                 .map(|w| {
+                    if let Some(dn) = w.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        return dn.to_string();
+                    }
+                    if key.contains("_crx_") || w.relaunch_cmd.is_some() {
+                        let cleaned = clean_web_app_title(&w.title);
+                        if !cleaned.is_empty() {
+                            return cleaned;
+                        }
+                    }
                     let fallback = if !w.title.is_empty() {
                         w.title.as_str()
                     } else {
@@ -273,6 +295,22 @@ pub struct NotificationEntry {
     pub source: NotificationSource,
 }
 
+/// Strips trailing Chromium browser suffixes from web app window titles.
+pub fn clean_web_app_title(title: &str) -> String {
+    let trimmed = title.trim();
+    for suffix in [
+        " - Google Chrome",
+        " - Microsoft Edge",
+        " - Brave",
+        " - Chromium",
+    ] {
+        if let Some(base) = trimmed.strip_suffix(suffix) {
+            return base.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Maps an executable path (or filename) to a clean human-readable app name, falling back to
 /// `fallback_title` when `exe_path` is empty.
 pub fn friendly_app_name(exe_path: &str, fallback_title: &str) -> String {
@@ -382,6 +420,99 @@ pub enum DisplayTopology {
     External,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaStatus {
+    pub active: bool,
+    pub is_playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub source_app: String,
+    pub source_aumid: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LofiStation {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub subtitle: &'static str,
+    pub url: &'static str,
+}
+
+pub const LOFI_STATIONS: &[LofiStation] = &[
+    LofiStation {
+        id: "lofi_beats",
+        name: "Lofi Beats",
+        subtitle: "Chill hip-hop & study beats",
+        url: "https://play.streamafrica.net/lofiradio",
+    },
+    LofiStation {
+        id: "chillhop",
+        name: "Chillhop",
+        subtitle: "Jazzhop & mellow grooves",
+        url: "https://fluxfm.streamabc.net/flx-chillhop-mp3-128-8581707",
+    },
+    LofiStation {
+        id: "groove_salad",
+        name: "Groove Salad",
+        subtitle: "Ambient downtempo · SomaFM",
+        url: "https://ice1.somafm.com/groovesalad-128-mp3",
+    },
+    LofiStation {
+        id: "vaporwaves",
+        name: "Vaporwaves",
+        subtitle: "Late-night synth & chillwave",
+        url: "https://ice1.somafm.com/vaporwaves-128-mp3",
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioStatus {
+    pub active_station: Option<usize>,
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub volume_pct: u8,
+    pub error: String,
+}
+
+impl Default for RadioStatus {
+    fn default() -> Self {
+        Self {
+            active_station: None,
+            is_playing: false,
+            is_buffering: false,
+            volume_pct: 55,
+            error: String::new(),
+        }
+    }
+}
+
+/// Resolves the active media display state, returning `(displayed_media, is_radio_source)`.
+pub fn effective_media_status(smtc: &MediaStatus, radio: &RadioStatus) -> (MediaStatus, bool) {
+    if let Some(idx) = radio.active_station {
+        if let Some(st) = LOFI_STATIONS.get(idx) {
+            if radio.is_playing || radio.is_buffering || !smtc.active {
+                let artist = if radio.is_buffering {
+                    "Connecting...".to_string()
+                } else {
+                    st.subtitle.to_string()
+                };
+                return (
+                    MediaStatus {
+                        active: true,
+                        is_playing: radio.is_playing || radio.is_buffering,
+                        title: st.name.to_string(),
+                        artist,
+                        source_app: "Lofi Radio".to_string(),
+                        source_aumid: String::new(),
+                    },
+                    true,
+                );
+            }
+        }
+    }
+    (smtc.clone(), false)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SystemStatusSnapshot {
     pub wifi: WifiStatus,
@@ -394,9 +525,35 @@ pub struct SystemStatusSnapshot {
     pub brightness_pct: Option<u8>,
     pub power_mode: Option<PowerMode>,
     pub keyboard: KeyboardLayoutInfo,
+    pub media: MediaStatus,
+    pub radio: RadioStatus,
     pub memory_used_pct: u8,
     pub memory_used_gb: f32,
     pub memory_total_gb: f32,
+}
+
+/// Formats a compact hover tooltip for the active SMTC media session.
+pub fn format_media_tooltip(media: &MediaStatus) -> String {
+    let title = media.title.trim();
+    let artist = media.artist.trim();
+    let base = match (title.is_empty(), artist.is_empty()) {
+        (false, false) => format!("{title} — {artist}"),
+        (false, true) => title.to_string(),
+        (true, false) => artist.to_string(),
+        (true, true) => {
+            let app = media.source_app.trim();
+            if !app.is_empty() {
+                app.to_string()
+            } else {
+                "Media".to_string()
+            }
+        }
+    };
+    if media.active && !media.is_playing {
+        format!("{base} (Paused)")
+    } else {
+        base
+    }
 }
 
 pub fn format_clock_time(
@@ -555,6 +712,10 @@ mod tests {
             title: title.into(),
             exe_path: format!("C:\\Apps\\{key}.exe"),
             app_key: key.into(),
+            aumid: None,
+            display_name: None,
+            relaunch_cmd: None,
+            relaunch_icon: None,
             is_minimized: false,
             is_active: active,
             is_flashing: false,
@@ -713,5 +874,87 @@ mod tests {
         let (promoted2, overflow2) = partition_tray_entries(&entries, &prefs, 5, false);
         assert!(promoted2.is_empty());
         assert_eq!(overflow2.len(), 4);
+    }
+
+    #[test]
+    fn unpinned_chrome_pwa_gets_separate_slot_title_and_icon() {
+        let pins = vec![pin("chrome", "Google Chrome")];
+        let mut pwa = win(
+            42,
+            "chrome._crx_abcdefghijklmnop",
+            "Music Player - Google Chrome",
+            true,
+        );
+        pwa.exe_path = r"C:\Program Files\Google\Chrome\Application\chrome.exe".into();
+        pwa.aumid = Some("Chrome._crx_abcdefghijklmnop".into());
+        pwa.relaunch_cmd = Some(
+            r#""C:\Program Files\Google\Chrome\Application\chrome_proxy.exe" --app-id=abcdefghijklmnop"#
+                .into(),
+        );
+        pwa.relaunch_icon = Some(r"C:\Apps\music.ico".into());
+
+        let items = merge_pins_and_windows(&pins, &[pwa]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].key, "chrome");
+        assert!(items[0].windows.is_empty());
+        assert_eq!(items[1].key, "chrome._crx_abcdefghijklmnop");
+        assert_eq!(items[1].name, "Music Player");
+        assert_eq!(items[1].icon_source(), Some(r"C:\Apps\music.ico"));
+    }
+
+    #[test]
+    fn format_media_tooltip_handles_title_artist_and_paused_state() {
+        let mut m = MediaStatus {
+            active: true,
+            is_playing: true,
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            source_app: "Chrome".into(),
+            source_aumid: "Chrome._crx_abc".into(),
+        };
+        assert_eq!(format_media_tooltip(&m), "Midnight City — M83");
+        m.is_playing = false;
+        assert_eq!(format_media_tooltip(&m), "Midnight City — M83 (Paused)");
+        m.artist.clear();
+        assert_eq!(format_media_tooltip(&m), "Midnight City (Paused)");
+        m.title.clear();
+        m.is_playing = true;
+        assert_eq!(format_media_tooltip(&m), "Chrome");
+    }
+
+    #[test]
+    fn effective_media_status_prefers_playing_radio_and_validates_catalog() {
+        assert_eq!(LOFI_STATIONS.len(), 4);
+        for st in LOFI_STATIONS {
+            assert!(st.url.starts_with("https://"));
+            assert!(!st.name.is_empty());
+        }
+        let smtc_idle = MediaStatus::default();
+        let radio_idle = RadioStatus::default();
+        let (eff0, is_r0) = effective_media_status(&smtc_idle, &radio_idle);
+        assert!(!eff0.active && !is_r0);
+
+        let radio_play = RadioStatus {
+            active_station: Some(0),
+            is_playing: true,
+            is_buffering: false,
+            volume_pct: 55,
+            error: String::new(),
+        };
+        let smtc_play = MediaStatus {
+            active: true,
+            is_playing: true,
+            title: "Other".into(),
+            artist: "App".into(),
+            source_app: "Chrome".into(),
+            source_aumid: "Chrome".into(),
+        };
+        let (eff1, is_r1) = effective_media_status(&smtc_play, &radio_play);
+        assert!(is_r1 && eff1.active && eff1.title == "Lofi Beats");
+
+        let mut radio_paused = radio_play.clone();
+        radio_paused.is_playing = false;
+        let (eff2, is_r2) = effective_media_status(&smtc_play, &radio_paused);
+        assert!(!is_r2 && eff2.title == "Other");
     }
 }
