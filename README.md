@@ -60,4 +60,10 @@ Package installer, portable ZIP, and SHA-256 checksums:
 bash scripts/package_release.sh 0.4.1
 ```
 
+Or integrate/restore local builds directly with the reversible PowerShell script (`HKCU`-only):
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install_all.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\install_all.ps1 -Restore
+```
+
 </details>
