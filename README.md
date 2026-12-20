@@ -1,49 +1,63 @@
 # Win-Lite
 
-Unified folder containing our lightweight native Rust replacements for Windows Search, Start Menu, File Explorer, and the Windows 11 Taskbar & remaining shell flyouts (built with Win32 + Direct2D + DirectWrite + DWM Acrylic/Mica).
+Lightweight native Rust replacements for the heaviest Windows 11 shell surfaces — Start Menu, Search, File Explorer, Taskbar, and flyouts — built with Win32, Direct2D/DirectWrite, and DWM backdrops.
 
-## Folder Layout
-- `bin/` — Compiled release executables (`quicksearch.exe`, `rust-explorer.exe`, `rust-taskbar.exe`, `win-lite-settings.exe`)
-- `dist/` — GitHub Release outputs (`WinLite-Setup-v*-x64.exe`, portable `.zip`, `SHA256SUMS.txt`)
-- `quicksearch/` — Source & build scripts for QuickSearch + Start Menu + SearchHost Guardian
-- `rust-explorer/` — Source & build scripts for Rust File Explorer (with OLE drag-and-drop)
-- `rust-taskbar/` — Source & build scripts for Rust Taskbar + Task View + Quick Settings + Calendar/Focus + Tray Overflow + Widgets Guardian
-- `win-lite-settings/` — Standalone Settings & Theme Creator UI
-- `win-lite-installer/` — Native self-contained GUI installer & uninstaller (`WinLite-Setup.exe`)
-- `scripts/` — Suite build (`build_all.sh`), release packager (`package_release.sh`), and Windows HKCU integration (`install_all.ps1`)
-- `backup/` — Automatic HKCU registry backups for clean `-Restore`
+## Install (Recommended)
 
-## Quick Usage
-- **Start Menu**: Click the taskbar Start button or press the `Win` key
-- **Search**: `Alt+Space` or `Win+S`
-- **File Explorer**: `Win+E` or open any folder (`rust-explorer.exe`)
-- **Taskbar & Flyouts**: Launch `rust-taskbar.exe` (use `--restore-native` or tray menu to restore the stock taskbar anytime)
-- **Settings & Theme Creator**: Click the gear icon in Rust Explorer or launch `win-lite-settings.exe`
+1. Download **`WinLite-Setup-vX.Y.Z-x64.exe`** from the [GitHub Releases](https://github.com/Watchdogitsme/Win-lite/releases) page and run it.
+   - Installs per-user under `%LOCALAPPDATA%\WinLite` (**no admin rights required**).
+2. Pick the components you want, whether to start with Windows, and optional Desktop shortcuts.
+3. Uninstall anytime from **Windows Settings → Installed apps → Win-Lite** or the Start Menu **Uninstall Win-Lite** shortcut to restore stock Windows defaults.
 
-## Install from GitHub Releases (Recommended)
-1. Download **`WinLite-Setup-vX.Y.Z-x64.exe`** from the GitHub Releases page and run it (per-user `HKCU` install under `%LOCALAPPDATA%\WinLite`, **no admin rights required**).
-2. Choose which components to enable, whether to start with Windows, and whether to create Desktop shortcuts.
-3. Uninstall cleanly anytime from **Windows Settings → Installed apps → Win-Lite** or the Start Menu **Uninstall Win-Lite** shortcut (automatically restores the native Windows taskbar, search box, and folder associations).
+<details>
+<summary>Silent CLI install & uninstall flags</summary>
 
-Silent CLI flags are also supported:
 ```powershell
 .\WinLite-Setup-v0.4.1-x64.exe --silent [--dir <path>] [--no-taskbar] [--no-explorer] [--no-quicksearch] [--no-autostart] [--desktop-shortcut] [--no-launch]
 .\WinLite-Setup-v0.4.1-x64.exe --uninstall --silent [--remove-data]
 ```
 
-## Build, Package & Script Setup
-Build all suite executables from WSL:
+</details>
+
+## What's Included
+
+- **QuickSearch & Start Menu** — Instant Spotlight launcher (`Alt+Space`), Start Menu (`Win`), built-in calculator, unit conversions, settings palette, and folder-scoped search.
+- **Rust Explorer** — Tabbed native File Explorer (`Win+E`) with dual-pane mode, native shell context menus, archive extract/compress, WSL browsing, and OLE drag-and-drop.
+- **Rust Taskbar** — Minimal taskbar with smooth Quick Settings, Notification Center, collapsible Calendar & Focus bar, system tray overflow with native app context menus, and multi-monitor support.
+- **Win-Lite Settings** — Central settings and theme studio (OLED Obsidian, Adaptive Liquid Glass, Mica, Linear Dark, Catppuccin, Tokyo Night, and Custom themes) synced across all apps.
+
+## Shortcuts & Quick Usage
+
+- **Start Menu:** Press `Win` or click the taskbar Start button
+- **Search / Spotlight:** Press `Alt+Space` or `Win+S`
+- **File Explorer:** Press `Win+E` or open any folder (`rust-explorer.exe`)
+- **Restore stock taskbar:** Run `rust-taskbar.exe --restore-native` or exit from the tray menu
+- **Settings & Themes:** Click the gear icon in Rust Explorer or launch `win-lite-settings.exe`
+
+## Safe & Reversible
+
+- **100% per-user (`HKCU`):** Requires no administrator privileges.
+- **Non-destructive:** Never modifies Windows system files or `Winlogon\Shell`.
+- **Clean uninstall:** Automatically restores the native Windows taskbar, search box, and folder associations.
+
+<details>
+<summary>Building from source (Developers)</summary>
+
+Workspace crates: `win-lite-core`, `quicksearch`, `rust-explorer`, `rust-taskbar`, `win-lite-settings`, `win-lite-installer`.
+
+Run unit tests:
+```bash
+cargo test --workspace --lib
+```
+
+Cross-compile release binaries from WSL/Linux (requires `cargo-zigbuild`):
 ```bash
 bash scripts/build_all.sh
 ```
 
-Build GitHub Release installer + portable ZIP + checksums (outputs to `dist/`):
+Package installer, portable ZIP, and SHA-256 checksums:
 ```bash
 bash scripts/package_release.sh 0.4.1
 ```
 
-Or use the reversible PowerShell script setup directly (`HKCU`-only):
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install_all.ps1
-powershell -ExecutionPolicy Bypass -File .\scripts\install_all.ps1 -Restore
-```
+</details>
