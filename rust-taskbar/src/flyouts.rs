@@ -1,0 +1,4764 @@
+use crate::d2d::{Align, D2dRenderer, FontKind};
+use crate::sys_info;
+use crate::sys_worker::{SysCmd, SysWorkerHandle};
+use crate::tray::{TrayClickKind, TrayClickOutcome, TrayManager};
+use crate::win_util::{
+    apply_acrylic_backdrop, apply_pill_window_region, broadcast_winlite_theme_changed,
+    force_foreground, load_embedded_app_icon, module_handle, send_win_ctrl_key, shell_open,
+    to_wide, toggle_windows_theme_mode, trim_working_set, AsyncIconStore,
+};
+use crate::window_tracker;
+use parking_lot::Mutex;
+use rust_taskbar::anim::FlyoutAnimState;
+use rust_taskbar::calendar::{
+    build_month_grid, day_of_week, month_name, next_month, prev_month, weekday_name,
+    FocusTimerState,
+};
+use rust_taskbar::config::{load_tray_prefs, save_tray_prefs, Config, TaskbarPosition, TrayPrefs};
+use rust_taskbar::layout::RectF;
+use rust_taskbar::model::{
+    battery_summary, volume_glyph, wifi_glyph, AppAudioSession, BatteryStatus, DisplayTopology,
+    KeyboardLayoutInfo, NotificationEntry, NotificationSource, PowerMode, SystemStatusSnapshot,
+    TaskbarItem, TrayAppEntry, WifiNetworkEntry,
+};
+use rust_taskbar::theme::{
+    load_shared_theme_preset, save_shared_theme_preset, Rgba, TaskbarPalette, ThemeMode,
+    ThemePreset,
+};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use win_lite_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
+    SetTimer, SetWindowPos, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE,
+    WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+
+const TIMER_FLYOUT_TICK: usize = 201;
+const TIMER_OSD_HIDE: usize = 202;
+const TIMER_ANIM: usize = 203;
+const TIMER_IDLE_TRIM: usize = 204;
+const TIMER_TRAY_MENU_WATCH: usize = 205;
+
+const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(220);
+const IDLE_TRIM_DELAY_MS: u32 = 15_000;
+const ANIM_FRAME_MS: u32 = 16;
+
+const CAL_WIDTH_DIP: f32 = 356.0;
+const CAL_NOTIF_H_DIP: f32 = 236.0;
+const CAL_GAP_DIP: f32 = 10.0;
+const CAL_CARD_EXPANDED_DIP: f32 = 382.0;
+const CAL_CARD_COLLAPSED_DIP: f32 = 52.0;
+
+pub const WM_APP_FLYOUT_COMMAND: u32 = 0x8000 + 40;
+pub const CMD_RELOAD_PINS: usize = 1;
+pub const CMD_RESTORE_AND_EXIT: usize = 2;
+pub const CMD_TOGGLE_ALIGNMENT: usize = 3;
+pub const CMD_OPEN_CONFIG: usize = 4;
+pub const CMD_REFRESH_WINDOWS: usize = 5;
+pub const CMD_THEME_CHANGED: usize = 6;
+pub const CMD_PEEK_NATIVE_TRAY: usize = 7;
+pub const CMD_TRAY_PREFS_CHANGED: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickSettingsPage {
+    Main,
+    Wifi,
+    Themes,
+    Project,
+    Audio,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlyoutKind {
+    QuickSettings,
+    Calendar,
+    TaskView,
+    WindowGroup { item_key: String },
+    KeyboardLayouts,
+    TrayOverflow,
+}
+
+#[derive(Debug, Clone)]
+enum FlyoutAction {
+    QsBackMain,
+    ToggleWifiRadio,
+    OpenWifiPage,
+    ConnectWifi(String),
+    DisconnectWifi,
+    ToggleBluetoothRadio,
+    ToggleAirplaneInPlace,
+    CyclePowerMode,
+    ToggleNightLight,
+    ToggleTheme,
+    ToggleHotspotInPlace,
+    OpenThemesPage,
+    SelectThemePreset(ThemePreset),
+    OpenProjectPage,
+    ApplyDisplayTopology(DisplayTopology),
+    OpenAudioPage,
+    ToggleAppSessionMute(u32),
+    AppSessionSlider(u32),
+    OpenSettingsApp,
+    ToggleMute,
+    VolumeSlider,
+    BrightnessSlider,
+    ToggleDnd,
+    ClearNotifications,
+    DismissNotification { id: u64, winrt_id: Option<u32> },
+    CalToggleCollapse,
+    CalPrevMonth,
+    CalNextMonth,
+    CalToday,
+    FocusStepMins(i32),
+    FocusToggle,
+    FocusReset,
+    FocusWindow(isize),
+    CloseWindow(isize),
+    DesktopPrev,
+    DesktopNext,
+    DesktopNew,
+    LaunchGroupNew(String),
+    SelectKeyboard(isize),
+    ActivateTrayApp(TrayAppEntry),
+}
+
+struct HitZone {
+    rect: RectF,
+    action: FlyoutAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragSlider {
+    None,
+    Volume,
+    Brightness,
+    AppSession(u32),
+}
+
+struct FlyoutState {
+    hwnd: HWND,
+    bar_hwnd: HWND,
+    worker: Option<Arc<SysWorkerHandle>>,
+    tray: Option<Arc<TrayManager>>,
+    visible: bool,
+    in_context_menu: bool,
+    tray_menu_owner_pid: Option<u32>,
+    tray_menu_started: Option<Instant>,
+    kind: FlyoutKind,
+    qs_page: QuickSettingsPage,
+    active_preset: ThemePreset,
+    palette: TaskbarPalette,
+    scale: f32,
+    width: f32,
+    height: f32,
+    anchor_bar_rect: RECT,
+    position: TaskbarPosition,
+    target_x: i32,
+    target_y: i32,
+    last_applied_y: i32,
+    last_hide_at: Option<Instant>,
+    last_hidden_kind: Option<FlyoutKind>,
+    cfg: Config,
+    tray_prefs: TrayPrefs,
+    snapshot: SystemStatusSnapshot,
+    wifi_networks: Vec<WifiNetworkEntry>,
+    audio_sessions: Vec<AppAudioSession>,
+    notifications: Vec<NotificationEntry>,
+    dnd_enabled: bool,
+    loading_wifi: bool,
+    loading_audio: bool,
+    app_slider_rects: Vec<(u32, RectF)>,
+    items: Vec<TaskbarItem>,
+    layouts: Vec<KeyboardLayoutInfo>,
+    tray_apps: Vec<TrayAppEntry>,
+    tray_icon_rects: Vec<(RectF, TrayAppEntry)>,
+    cal_year: i32,
+    cal_month: u32,
+    calendar_collapsed: bool,
+    cal_hover_cell: Option<usize>,
+    cal_cell_rects: Vec<RectF>,
+    cal_grid_rect: RectF,
+    focus_timer: FocusTimerState,
+    last_badge_status: (usize, bool),
+    hover_idx: Option<usize>,
+    hover_slider: DragSlider,
+    dragging: DragSlider,
+    vol_slider_rect: RectF,
+    bright_slider_rect: RectF,
+    scroll_viewport: RectF,
+    scroll_content_h: f32,
+    scroll_max: f32,
+    zones: Vec<HitZone>,
+    anim: FlyoutAnimState,
+    last_anim_tick: Option<Instant>,
+    tiles_animating: bool,
+    recreate_retry_pending: bool,
+    renderer: Option<D2dRenderer>,
+    icons: Option<Arc<AsyncIconStore>>,
+    tracking_mouse: bool,
+}
+
+unsafe impl Send for FlyoutState {}
+
+static FLYOUT_STATE: OnceLock<Mutex<FlyoutState>> = OnceLock::new();
+
+fn flyout_lock() -> &'static Mutex<FlyoutState> {
+    FLYOUT_STATE.get_or_init(|| {
+        let lt = unsafe { GetLocalTime() };
+        let mut anim = FlyoutAnimState::default();
+        anim.calendar_expand.snap_to(1.0);
+        anim.open_progress.snap_to(1.0);
+        Mutex::new(FlyoutState {
+            hwnd: HWND::default(),
+            bar_hwnd: HWND::default(),
+            worker: None,
+            tray: None,
+            visible: false,
+            in_context_menu: false,
+            tray_menu_owner_pid: None,
+            tray_menu_started: None,
+            kind: FlyoutKind::QuickSettings,
+            qs_page: QuickSettingsPage::Main,
+            active_preset: ThemePreset::AdaptiveLiquidGlass,
+            palette: TaskbarPalette::for_mode(
+                ThemeMode::Dark,
+                rust_taskbar::theme::DEFAULT_ACCENT_RGB,
+            ),
+            scale: 1.0,
+            width: 360.0,
+            height: 360.0,
+            anchor_bar_rect: RECT::default(),
+            position: TaskbarPosition::Bottom,
+            target_x: 0,
+            target_y: 0,
+            last_applied_y: 0,
+            last_hide_at: None,
+            last_hidden_kind: None,
+            cfg: Config::default(),
+            tray_prefs: TrayPrefs::default(),
+            snapshot: SystemStatusSnapshot::default(),
+            wifi_networks: Vec::new(),
+            audio_sessions: Vec::new(),
+            notifications: Vec::new(),
+            dnd_enabled: false,
+            loading_wifi: false,
+            loading_audio: false,
+            app_slider_rects: Vec::new(),
+            items: Vec::new(),
+            layouts: Vec::new(),
+            tray_apps: Vec::new(),
+            tray_icon_rects: Vec::new(),
+            cal_year: lt.wYear as i32,
+            cal_month: lt.wMonth as u32,
+            calendar_collapsed: false,
+            cal_hover_cell: None,
+            cal_cell_rects: Vec::new(),
+            cal_grid_rect: RectF::default(),
+            focus_timer: FocusTimerState::default(),
+            last_badge_status: (0, false),
+            hover_idx: None,
+            hover_slider: DragSlider::None,
+            dragging: DragSlider::None,
+            vol_slider_rect: RectF::default(),
+            bright_slider_rect: RectF::default(),
+            scroll_viewport: RectF::default(),
+            scroll_content_h: 0.0,
+            scroll_max: 0.0,
+            zones: Vec::new(),
+            anim,
+            last_anim_tick: None,
+            tiles_animating: false,
+            recreate_retry_pending: false,
+            renderer: None,
+            icons: None,
+            tracking_mouse: false,
+        })
+    })
+}
+
+#[inline]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+#[inline]
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+fn fade_palette(p: &TaskbarPalette, alpha: f32) -> TaskbarPalette {
+    let a = alpha.clamp(0.0, 1.0);
+    if a >= 0.999 {
+        return *p;
+    }
+    let sc = |c: Rgba| c.with_alpha(c.a * a);
+    TaskbarPalette {
+        bar_tint: sc(p.bar_tint),
+        bar_hairline: sc(p.bar_hairline),
+        hover_tile: sc(p.hover_tile),
+        active_tile: sc(p.active_tile),
+        active_tile_border: sc(p.active_tile_border),
+        pill_active: sc(p.pill_active),
+        pill_inactive: sc(p.pill_inactive),
+        pill_flash: sc(p.pill_flash),
+        text: sc(p.text),
+        muted: sc(p.muted),
+        accent: sc(p.accent),
+        accent_deep: sc(p.accent_deep),
+        accent_text: sc(p.accent_text),
+        flyout_bg: sc(p.flyout_bg),
+        flyout_card: sc(p.flyout_card),
+        flyout_card_hover: sc(p.flyout_card_hover),
+        flyout_border: sc(p.flyout_border),
+        slider_track: sc(p.slider_track),
+        danger: sc(p.danger),
+        bar_top: sc(p.bar_top),
+        bar_bot: sc(p.bar_bot),
+        flyout_top: sc(p.flyout_top),
+        flyout_bot: sc(p.flyout_bot),
+        card_top: sc(p.card_top),
+        card_bot: sc(p.card_bot),
+        selected_top: sc(p.selected_top),
+        selected_bot: sc(p.selected_bot),
+        sheen_top: sc(p.sheen_top),
+        rim_top: sc(p.rim_top),
+        rim_mid: sc(p.rim_mid),
+        rim_bot: sc(p.rim_bot),
+        ..*p
+    }
+}
+
+fn intersect_rect(a: RectF, b: RectF) -> Option<RectF> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    if x1 > x0 && y1 > y0 {
+        Some(RectF::new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+fn calendar_height_dip(expand: f32) -> f32 {
+    let cal_h = lerp_f32(CAL_CARD_COLLAPSED_DIP, CAL_CARD_EXPANDED_DIP, expand);
+    CAL_NOTIF_H_DIP + CAL_GAP_DIP + cal_h
+}
+
+fn compute_flyout_y(anchor_bar_rect: RECT, position: TaskbarPosition, h_px: i32, s: f32) -> i32 {
+    let gap = (8.0 * s).round() as i32;
+    match position {
+        TaskbarPosition::Bottom => anchor_bar_rect.top - h_px - gap,
+        TaskbarPosition::Top => anchor_bar_rect.bottom + gap,
+    }
+}
+
+fn start_anim_timer(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_ANIM, ANIM_FRAME_MS, None);
+        }
+    }
+}
+
+fn stop_anim_timer(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+        }
+    }
+}
+
+fn invalidate_flyout(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+fn push_clipped_zone(zones: &mut Vec<HitZone>, viewport: RectF, rect: RectF, action: FlyoutAction) {
+    if let Some(clipped) = intersect_rect(rect, viewport) {
+        zones.push(HitZone {
+            rect: clipped,
+            action,
+        });
+    }
+}
+
+fn resize_flyout_renderer(w_px: u32, h_px: u32) {
+    let opt_r = flyout_lock().lock().renderer.take();
+    if let Some(mut r) = opt_r {
+        let _ = r.resize(w_px.max(1), h_px.max(1));
+        let mut g = flyout_lock().lock();
+        if g.renderer.is_none() {
+            g.renderer = Some(r);
+        }
+    }
+}
+
+fn release_flyout_renderer_if_hidden() -> bool {
+    let opt_r = {
+        let mut g = flyout_lock().lock();
+        if !g.visible {
+            g.renderer.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut r) = opt_r {
+        r.release_target();
+        let mut g = flyout_lock().lock();
+        if g.renderer.is_none() {
+            g.renderer = Some(r);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn resize_osd_renderer(w_px: u32, h_px: u32) {
+    let opt_r = osd_lock().lock().renderer.take();
+    if let Some(mut r) = opt_r {
+        let _ = r.resize(w_px.max(1), h_px.max(1));
+        let mut g = osd_lock().lock();
+        if g.renderer.is_none() {
+            g.renderer = Some(r);
+        }
+    }
+}
+
+fn release_osd_renderer() {
+    let opt_r = osd_lock().lock().renderer.take();
+    if let Some(mut r) = opt_r {
+        r.release_target();
+        let mut g = osd_lock().lock();
+        if g.renderer.is_none() {
+            g.renderer = Some(r);
+        }
+    }
+}
+
+fn draw_scrollbar(
+    renderer: &D2dRenderer,
+    viewport: RectF,
+    content_h: f32,
+    scroll_y: f32,
+    pal: &TaskbarPalette,
+    s: f32,
+) {
+    if content_h <= viewport.h + 1.0 || viewport.h <= 12.0 {
+        return;
+    }
+    let bar_w = (3.5 * s).max(2.5);
+    let track_pad = (2.0 * s).max(1.5);
+    let track_h = (viewport.h - track_pad * 2.0).max(8.0);
+    let ratio = (viewport.h / content_h).clamp(0.12, 1.0);
+    let thumb_h = (track_h * ratio).max(20.0 * s).min(track_h);
+    let max_scroll = (content_h - viewport.h).max(1.0);
+    let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let tx = viewport.x + viewport.w - bar_w - (1.5 * s);
+    let ty = viewport.y + track_pad + (track_h - thumb_h) * frac;
+    renderer.fill_rounded_rect(
+        RectF::new(tx, ty, bar_w, thumb_h),
+        bar_w * 0.5,
+        pal.muted.with_alpha(pal.muted.a * 0.42),
+    );
+}
+
+fn qs_height_dip(page: QuickSettingsPage, has_brightness: bool) -> f32 {
+    match page {
+        QuickSettingsPage::Main => {
+            if has_brightness {
+                436.0
+            } else {
+                392.0
+            }
+        }
+        QuickSettingsPage::Wifi
+        | QuickSettingsPage::Themes
+        | QuickSettingsPage::Project
+        | QuickSettingsPage::Audio => 436.0,
+    }
+}
+
+pub fn create_flyout_window(
+    bar_hwnd: HWND,
+    icons: Arc<AsyncIconStore>,
+    palette: TaskbarPalette,
+    worker: Arc<SysWorkerHandle>,
+    tray: Arc<TrayManager>,
+) -> HWND {
+    let class_w = to_wide("RustTaskbarFlyoutClass");
+    let title_w = to_wide("RustTaskbarFlyout");
+    unsafe {
+        let hinst = module_handle();
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(flyout_wnd_proc),
+            hInstance: hinst.into(),
+            hIcon: load_embedded_app_icon(32),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(class_w.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            360,
+            360,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+
+        apply_acrylic_backdrop(
+            hwnd,
+            palette.mode,
+            palette.backdrop,
+            true,
+            palette.dwm_border_colorref,
+        );
+
+        worker.set_flyout_hwnd(hwnd);
+
+        let renderer = D2dRenderer::new(hwnd).ok();
+        {
+            let mut g = flyout_lock().lock();
+            g.hwnd = hwnd;
+            g.bar_hwnd = bar_hwnd;
+            g.worker = Some(worker);
+            g.tray = Some(tray);
+            g.palette = palette;
+            g.renderer = renderer;
+            g.icons = Some(icons);
+        }
+        hwnd
+    }
+}
+
+pub fn update_flyout_theme(palette: TaskbarPalette) {
+    let hwnd = {
+        let mut g = flyout_lock().lock();
+        g.palette = palette;
+        g.hwnd
+    };
+    if !hwnd.0.is_null() {
+        apply_acrylic_backdrop(
+            hwnd,
+            palette.mode,
+            palette.backdrop,
+            true,
+            palette.dwm_border_colorref,
+        );
+        invalidate_flyout(hwnd);
+    }
+    let osd_hwnd = {
+        let mut g = osd_lock().lock();
+        g.palette = palette;
+        g.hwnd
+    };
+    if !osd_hwnd.0.is_null() {
+        apply_acrylic_backdrop(
+            osd_hwnd,
+            palette.mode,
+            palette.backdrop,
+            true,
+            palette.dwm_border_colorref,
+        );
+        invalidate_flyout(osd_hwnd);
+    }
+}
+
+pub fn is_flyout_visible_kind(kind: &FlyoutKind) -> bool {
+    let g = flyout_lock().lock();
+    g.visible && &g.kind == kind
+}
+
+pub fn hide_flyout() {
+    let hwnd = {
+        let mut g = flyout_lock().lock();
+        if !g.visible {
+            return;
+        }
+        g.visible = false;
+        g.in_context_menu = false;
+        g.tray_menu_owner_pid = None;
+        g.tray_menu_started = None;
+        g.dragging = DragSlider::None;
+        g.hover_slider = DragSlider::None;
+        g.hover_idx = None;
+        g.cal_hover_cell = None;
+        g.last_hide_at = Some(Instant::now());
+        g.last_hidden_kind = Some(g.kind.clone());
+        g.last_anim_tick = None;
+        g.tiles_animating = false;
+        g.hwnd
+    };
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_FLYOUT_TICK);
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+            let _ = KillTimer(hwnd, TIMER_TRAY_MENU_WATCH);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetTimer(hwnd, TIMER_IDLE_TRIM, IDLE_TRIM_DELAY_MS, None);
+        }
+    }
+}
+
+pub fn toggle_flyout(
+    kind: FlyoutKind,
+    anchor_bar_rect: RECT,
+    anchor_x: i32,
+    position: TaskbarPosition,
+    scale: f32,
+    cfg: Config,
+    _palette: TaskbarPalette,
+    items: Vec<TaskbarItem>,
+) {
+    let (hwnd, worker, tray, calendar_collapsed) = {
+        let g = flyout_lock().lock();
+        if g.visible && g.kind == kind {
+            drop(g);
+            hide_flyout();
+            return;
+        }
+        if !g.visible {
+            if let (Some(prev_t), Some(prev_k)) = (g.last_hide_at, g.last_hidden_kind.as_ref()) {
+                if prev_k == &kind && prev_t.elapsed() < TOGGLE_DEBOUNCE {
+                    return;
+                }
+            }
+        }
+        (
+            g.hwnd,
+            g.worker.clone(),
+            g.tray.clone(),
+            g.calendar_collapsed,
+        )
+    };
+    if hwnd.0.is_null() {
+        return;
+    }
+
+    // Cancel deferred idle trim since user re-opened the flyout.
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
+    }
+
+    let preset = load_shared_theme_preset().unwrap_or_default();
+    let (sys_mode, accent_rgb) = crate::win_util::read_system_theme_and_accent();
+    let palette = TaskbarPalette::from_preset(preset, sys_mode, accent_rgb);
+
+    // Zero-lag warm cache read (no synchronous COM/WinRT/WLAN/DDC-CI on UI thread!).
+    let cache = worker
+        .as_ref()
+        .map(|w| w.cache().lock().clone())
+        .unwrap_or_default();
+
+    let layouts = if matches!(kind, FlyoutKind::KeyboardLayouts) {
+        sys_info::list_keyboard_layouts()
+    } else {
+        Vec::new()
+    };
+
+    let tray_prefs = if matches!(kind, FlyoutKind::TrayOverflow) {
+        load_tray_prefs()
+    } else {
+        TrayPrefs::default()
+    };
+    let tray_apps = if matches!(kind, FlyoutKind::TrayOverflow) {
+        tray.as_ref()
+            .map(|t| t.overflow_entries(&cfg, &tray_prefs))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let s = scale.max(0.75);
+    let expand_val = if calendar_collapsed { 0.0 } else { 1.0 };
+    let (w_dip, h_dip) = match &kind {
+        FlyoutKind::QuickSettings => (
+            368.0,
+            qs_height_dip(QuickSettingsPage::Main, cache.snapshot.brightness_pct.is_some()),
+        ),
+        FlyoutKind::Calendar => (CAL_WIDTH_DIP, calendar_height_dip(expand_val)),
+        FlyoutKind::TaskView => {
+            let total: usize = items.iter().map(|i| i.windows.len()).sum();
+            let rows = ((total.max(1) + 1) / 2).clamp(1, 3);
+            (560.0, 128.0 + rows as f32 * 104.0)
+        }
+        FlyoutKind::WindowGroup { item_key } => {
+            let count = items
+                .iter()
+                .find(|i| &i.key == item_key)
+                .map(|i| i.windows.len())
+                .unwrap_or(1)
+                .clamp(1, 6);
+            (320.0, 62.0 + count as f32 * 44.0)
+        }
+        FlyoutKind::KeyboardLayouts => {
+            let count = layouts.len().clamp(1, 6);
+            (280.0, 56.0 + count as f32 * 44.0)
+        }
+        FlyoutKind::TrayOverflow => tray_overflow_size_dip(tray_apps.len()),
+    };
+
+    let w_px = (w_dip * s).round() as i32;
+    let h_px = (h_dip * s).round() as i32;
+
+    let mon_left = anchor_bar_rect.left;
+    let mon_right = anchor_bar_rect.right;
+    let x = match &kind {
+        FlyoutKind::QuickSettings | FlyoutKind::Calendar | FlyoutKind::KeyboardLayouts => {
+            (mon_right - w_px - (12.0 * s).round() as i32).max(mon_left + 8)
+        }
+        FlyoutKind::TrayOverflow | FlyoutKind::TaskView | FlyoutKind::WindowGroup { .. } => {
+            (anchor_x - w_px / 2).clamp(mon_left + 8, (mon_right - w_px - 8).max(mon_left + 8))
+        }
+    };
+    let target_y = compute_flyout_y(anchor_bar_rect, position, h_px, s);
+    let smooth = cfg.smooth_animations;
+    let slide_offset = if smooth {
+        let dir = if position == TaskbarPosition::Bottom {
+            1
+        } else {
+            -1
+        };
+        dir * (12.0 * s).round() as i32
+    } else {
+        0
+    };
+    let initial_y = target_y + slide_offset;
+
+    let lt = unsafe { GetLocalTime() };
+    let is_calendar = matches!(kind, FlyoutKind::Calendar);
+    let is_qs = matches!(kind, FlyoutKind::QuickSettings);
+    let is_tray = matches!(kind, FlyoutKind::TrayOverflow);
+
+    {
+        let mut g = flyout_lock().lock();
+        g.visible = true;
+        g.in_context_menu = false;
+        g.kind = kind;
+        g.qs_page = QuickSettingsPage::Main;
+        g.active_preset = preset;
+        g.palette = palette;
+        g.scale = s;
+        g.width = w_px as f32;
+        g.height = h_px as f32;
+        g.anchor_bar_rect = anchor_bar_rect;
+        g.position = position;
+        g.target_x = x;
+        g.target_y = target_y;
+        g.last_applied_y = initial_y;
+        g.cfg = cfg;
+        g.tray_prefs = tray_prefs;
+        g.snapshot = cache.snapshot;
+        g.wifi_networks = cache.wifi_networks;
+        g.audio_sessions = cache.audio_sessions;
+        g.notifications = cache.notifications;
+        g.dnd_enabled = cache.dnd_enabled;
+        g.loading_wifi = cache.loading_wifi;
+        g.loading_audio = cache.loading_audio;
+        g.app_slider_rects.clear();
+        g.tray_icon_rects.clear();
+        g.items = items;
+        g.layouts = layouts;
+        g.tray_apps = tray_apps;
+        g.cal_year = lt.wYear as i32;
+        g.cal_month = lt.wMonth as u32;
+        g.cal_hover_cell = None;
+        g.cal_cell_rects.clear();
+        g.cal_grid_rect = RectF::default();
+        g.hover_idx = None;
+        g.hover_slider = DragSlider::None;
+        g.dragging = DragSlider::None;
+        g.scroll_viewport = RectF::default();
+        g.scroll_content_h = 0.0;
+        g.scroll_max = 0.0;
+        g.last_badge_status = (g.notifications.len(), g.dnd_enabled);
+        g.recreate_retry_pending = false;
+
+        // Initialize animations cleanly.
+        let vol_frac = g.snapshot.audio.volume_pct as f32 / 100.0;
+        let bright_frac = g.snapshot.brightness_pct.unwrap_or(50) as f32 / 100.0;
+        g.anim.slider_vol.snap_to(vol_frac);
+        g.anim.slider_bright.snap_to(bright_frac);
+        g.anim.page_slide.snap_to(0.0);
+        g.anim.scroll_y.snap_to(0.0);
+        g.anim.knob_scale.snap_to(1.0);
+        g.anim.calendar_expand.snap_to(expand_val);
+        g.anim.tile_hover.clear();
+        g.anim.tile_active.clear();
+        g.tiles_animating = false;
+        if smooth {
+            g.anim.open_progress.snap_to(0.0);
+            g.anim.open_progress.animate_to(1.0, 170.0);
+            g.last_anim_tick = Some(Instant::now());
+        } else {
+            g.anim.open_progress.snap_to(1.0);
+            g.last_anim_tick = None;
+        }
+    }
+    resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
+
+    apply_acrylic_backdrop(
+        hwnd,
+        palette.mode,
+        palette.backdrop,
+        true,
+        palette.dwm_border_colorref,
+    );
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            initial_y,
+            w_px,
+            h_px,
+            SWP_SHOWWINDOW,
+        );
+        if is_calendar {
+            let _ = SetTimer(hwnd, TIMER_FLYOUT_TICK, 1000, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_FLYOUT_TICK);
+        }
+        if smooth {
+            let _ = SetTimer(hwnd, TIMER_ANIM, ANIM_FRAME_MS, None);
+        }
+        force_foreground(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    // Trigger non-blocking background refreshes after window is already on screen!
+    if is_qs {
+        if let Some(w) = worker {
+            w.send(SysCmd::RefreshQuickSettingsSnapshot(hwnd.0 as isize));
+        }
+    } else if is_calendar {
+        if let Some(w) = worker {
+            w.send(SysCmd::RefreshNotifications);
+        }
+    } else if is_tray {
+        if let Some(t) = tray {
+            t.refresh_async();
+        }
+    }
+}
+
+pub fn notify_flyout_icon_ready() {
+    let (hwnd, vis) = {
+        let g = flyout_lock().lock();
+        (g.hwnd, g.visible)
+    };
+    if vis && !hwnd.0.is_null() {
+        invalidate_flyout(hwnd);
+    }
+}
+
+pub fn refresh_flyout_windows(items: Vec<TaskbarItem>) {
+    let (hwnd, vis, relevant) = {
+        let mut g = flyout_lock().lock();
+        let rel = matches!(g.kind, FlyoutKind::TaskView | FlyoutKind::WindowGroup { .. });
+        if g.visible && rel {
+            g.items = items;
+        }
+        (g.hwnd, g.visible, rel)
+    };
+    if vis && relevant && !hwnd.0.is_null() {
+        invalidate_flyout(hwnd);
+    }
+}
+
+pub fn on_flyout_sys_updated() {
+    let worker = { flyout_lock().lock().worker.clone() };
+    let Some(w) = worker else {
+        return;
+    };
+    let cache = w.cache().lock().clone();
+
+    let (hwnd, vis, need_anim) = {
+        let mut g = flyout_lock().lock();
+        if !g.visible {
+            return;
+        }
+        let dragging = g.dragging;
+        let smooth = g.cfg.smooth_animations;
+        let prev_vol = g.snapshot.audio.volume_pct;
+        let prev_bright = g.snapshot.brightness_pct;
+        let prev_sessions = g.audio_sessions.clone();
+
+        g.snapshot = cache.snapshot;
+        g.wifi_networks = cache.wifi_networks;
+        g.loading_wifi = cache.loading_wifi;
+        g.loading_audio = cache.loading_audio;
+
+        // Preserve active slider drags so background refreshes never fight the user's cursor.
+        if dragging == DragSlider::Volume {
+            g.snapshot.audio.volume_pct = prev_vol;
+            g.anim.slider_vol.snap_to(prev_vol as f32 / 100.0);
+        } else if prev_vol != g.snapshot.audio.volume_pct {
+            let tgt = g.snapshot.audio.volume_pct as f32 / 100.0;
+            if smooth {
+                g.anim.slider_vol.animate_to(tgt, 120.0);
+            } else {
+                g.anim.slider_vol.snap_to(tgt);
+            }
+        }
+
+        if dragging == DragSlider::Brightness {
+            g.snapshot.brightness_pct = prev_bright;
+            if let Some(p) = prev_bright {
+                g.anim.slider_bright.snap_to(p as f32 / 100.0);
+            }
+        } else if prev_bright != g.snapshot.brightness_pct {
+            if let Some(p) = g.snapshot.brightness_pct {
+                let tgt = p as f32 / 100.0;
+                if smooth {
+                    g.anim.slider_bright.animate_to(tgt, 120.0);
+                } else {
+                    g.anim.slider_bright.snap_to(tgt);
+                }
+            }
+        }
+
+        g.audio_sessions = cache.audio_sessions;
+        if let DragSlider::AppSession(pid) = dragging {
+            if let Some(old_s) = prev_sessions.iter().find(|s| s.pid == pid) {
+                if let Some(cur_s) = g.audio_sessions.iter_mut().find(|s| s.pid == pid) {
+                    cur_s.volume_pct = old_s.volume_pct;
+                    cur_s.muted = old_s.muted;
+                }
+            }
+        }
+
+        let rel = matches!(g.kind, FlyoutKind::QuickSettings);
+        let anim_needed = rel && g.anim.is_animating();
+        if anim_needed && g.last_anim_tick.is_none() {
+            g.last_anim_tick = Some(Instant::now());
+        }
+        (g.hwnd, rel, anim_needed)
+    };
+
+    if need_anim {
+        start_anim_timer(hwnd);
+    }
+    if vis && !hwnd.0.is_null() {
+        invalidate_flyout(hwnd);
+    }
+}
+
+fn tray_overflow_size_dip(count: usize) -> (f32, f32) {
+    let cols = count.clamp(1, 4);
+    let rows = ((count.max(1) + 3) / 4).clamp(1, 4);
+    let cell_sz = 34.0;
+    let gap = 4.0;
+    let pad = 8.0;
+    let tip_h = 18.0;
+    let w = (cols as f32 * cell_sz + cols.saturating_sub(1) as f32 * gap + pad * 2.0).max(96.0);
+    let h = rows as f32 * cell_sz + rows.saturating_sub(1) as f32 * gap + pad * 2.0 + tip_h;
+    (w, h)
+}
+
+pub fn on_flyout_tray_updated() {
+    let (tray, cfg, prefs, vis, hwnd) = {
+        let g = flyout_lock().lock();
+        (
+            g.tray.clone(),
+            g.cfg.clone(),
+            g.tray_prefs.clone(),
+            g.visible && matches!(g.kind, FlyoutKind::TrayOverflow),
+            g.hwnd,
+        )
+    };
+    if !vis {
+        return;
+    }
+    let Some(t) = tray else {
+        return;
+    };
+    let entries = t.overflow_entries(&cfg, &prefs);
+    let resize_info = {
+        let mut g = flyout_lock().lock();
+        if !g.visible || !matches!(g.kind, FlyoutKind::TrayOverflow) {
+            return;
+        }
+        g.tray_apps = entries;
+        let s = g.scale;
+        let (w_dip, h_dip) = tray_overflow_size_dip(g.tray_apps.len());
+        let w_px = (w_dip * s).round() as i32;
+        let h_px = (h_dip * s).round() as i32;
+        if (w_px as f32 - g.width).abs() > 1.0 || (h_px as f32 - g.height).abs() > 1.0 {
+            let new_x = (g.target_x + g.width.round() as i32 / 2 - w_px / 2).max(g.anchor_bar_rect.left + 8);
+            let new_y = compute_flyout_y(g.anchor_bar_rect, g.position, h_px, s);
+            g.width = w_px as f32;
+            g.height = h_px as f32;
+            g.target_x = new_x;
+            g.target_y = new_y;
+            g.last_applied_y = new_y;
+            Some((new_x, new_y, w_px, h_px))
+        } else {
+            None
+        }
+    };
+    if let Some((x, y, w_px, h_px)) = resize_info {
+        resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOACTIVATE);
+        }
+    }
+    invalidate_flyout(hwnd);
+}
+
+pub fn on_flyout_notifs_updated() {
+    let worker = { flyout_lock().lock().worker.clone() };
+    let Some(w) = worker else {
+        return;
+    };
+    let (notifs, dnd) = {
+        let cache = w.cache();
+        let c = cache.lock();
+        (c.notifications.clone(), c.dnd_enabled)
+    };
+    let (hwnd, bar_hwnd, vis_cal, badge_changed) = {
+        let mut g = flyout_lock().lock();
+        g.notifications = notifs;
+        g.dnd_enabled = dnd;
+        let new_badge = (g.notifications.len(), g.dnd_enabled);
+        let changed = new_badge != g.last_badge_status;
+        g.last_badge_status = new_badge;
+        (
+            g.hwnd,
+            g.bar_hwnd,
+            g.visible && matches!(g.kind, FlyoutKind::Calendar),
+            changed,
+        )
+    };
+    if vis_cal && !hwnd.0.is_null() {
+        invalidate_flyout(hwnd);
+    }
+    if badge_changed && !bar_hwnd.0.is_null() {
+        unsafe {
+            let _ = InvalidateRect(bar_hwnd, None, false);
+        }
+    }
+}
+
+pub fn tick_background_focus_timer(bar_hwnd: HWND) {
+    let (completed_mins, worker, hwnd, cal_visible) = {
+        let mut g = flyout_lock().lock();
+        let finished = g.focus_timer.tick();
+        let mins = if finished {
+            Some(g.focus_timer.preset_mins)
+        } else {
+            None
+        };
+        (
+            mins,
+            g.worker.clone(),
+            g.hwnd,
+            g.visible && matches!(g.kind, FlyoutKind::Calendar),
+        )
+    };
+
+    if let Some(mins) = completed_mins {
+        if let Some(w) = worker {
+            w.send(SysCmd::PushLocalNotification {
+                app_name: "Focus Timer".to_string(),
+                title: "Focus session complete".to_string(),
+                body: format!("{mins} minute session finished."),
+                source: NotificationSource::FocusTimer,
+            });
+        }
+        if !bar_hwnd.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(bar_hwnd, None, false);
+            }
+        }
+    }
+    if cal_visible && !hwnd.0.is_null() {
+        invalidate_flyout(hwnd);
+    }
+}
+
+pub fn notification_badge_status() -> (usize, bool) {
+    let worker = { flyout_lock().lock().worker.clone() };
+    let Some(w) = worker else {
+        return (0, false);
+    };
+    let cache = w.cache();
+    let c = cache.lock();
+    (c.notifications.len(), c.dnd_enabled)
+}
+
+fn step_animations(hwnd: HWND) {
+    let now = Instant::now();
+    let (
+        should_redraw,
+        keep_running,
+        pos_update,
+        size_update,
+    ) = {
+        let mut g = flyout_lock().lock();
+        if !g.visible {
+            g.last_anim_tick = None;
+            return;
+        }
+        let dt_ms = g
+            .last_anim_tick
+            .map(|prev| (now.saturating_duration_since(prev).as_secs_f32() * 1000.0).clamp(1.0, 50.0))
+            .unwrap_or(16.0);
+        g.last_anim_tick = Some(now);
+
+        let mut moving = g.anim.step(dt_ms);
+
+        // Step per-tile hover/active smoothing for Quick Settings Main page.
+        if matches!(g.kind, FlyoutKind::QuickSettings) && g.qs_page == QuickSettingsPage::Main {
+            let active_flags = [
+                g.snapshot.wifi.connected,
+                g.snapshot.bluetooth_on,
+                g.snapshot.airplane_mode,
+                matches!(g.snapshot.power_mode, Some(PowerMode::HighPerformance)),
+                g.snapshot.night_light_on,
+                g.palette.mode == ThemeMode::Dark,
+                g.snapshot.hotspot_on,
+                false,
+                false,
+            ];
+            let hovered_tile = g.hover_idx.and_then(|idx| {
+                g.zones.get(idx).and_then(|z| match z.action {
+                    FlyoutAction::ToggleWifiRadio | FlyoutAction::OpenWifiPage => Some(0),
+                    FlyoutAction::ToggleBluetoothRadio => Some(1),
+                    FlyoutAction::ToggleAirplaneInPlace => Some(2),
+                    FlyoutAction::CyclePowerMode => Some(3),
+                    FlyoutAction::ToggleNightLight => Some(4),
+                    FlyoutAction::ToggleTheme => Some(5),
+                    FlyoutAction::ToggleHotspotInPlace => Some(6),
+                    FlyoutAction::OpenThemesPage => Some(7),
+                    FlyoutAction::OpenProjectPage => Some(8),
+                    _ => None,
+                })
+            });
+            let tiles_moving = g.anim.step_tiles(dt_ms, hovered_tile, &active_flags);
+            g.tiles_animating = tiles_moving;
+            moving |= tiles_moving;
+        } else {
+            g.tiles_animating = false;
+        }
+
+        let s = g.scale;
+        let mut sz_dims = None;
+        if matches!(g.kind, FlyoutKind::Calendar) {
+            let h_px = (calendar_height_dip(g.anim.calendar_expand.current) * s).round() as i32;
+            if (h_px as f32 - g.height).abs() >= 1.0 {
+                let w_px = g.width.round() as i32;
+                let new_target_y = compute_flyout_y(g.anchor_bar_rect, g.position, h_px, s);
+                g.height = h_px as f32;
+                g.target_y = new_target_y;
+                sz_dims = Some((g.target_x, w_px, h_px));
+            }
+        }
+
+        let open_p = g.anim.open_progress.current;
+        let dir = if g.position == TaskbarPosition::Bottom {
+            1.0
+        } else {
+            -1.0
+        };
+        let desired_y = g.target_y + ((1.0 - open_p) * 12.0 * s * dir).round() as i32;
+        let sz_upd = sz_dims.map(|(x, w_px, h_px)| {
+            g.last_applied_y = desired_y;
+            (x, desired_y, w_px, h_px)
+        });
+        let pos_upd = if sz_upd.is_none() && desired_y != g.last_applied_y {
+            g.last_applied_y = desired_y;
+            Some((g.target_x, desired_y))
+        } else {
+            None
+        };
+
+        let still_anim = moving || g.anim.is_animating();
+        if !still_anim {
+            g.last_anim_tick = None;
+        }
+        (true, still_anim, pos_upd, sz_upd)
+    };
+
+    if let Some((x, y, w_px, h_px)) = size_update {
+        resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    } else if let Some((x, y)) = pos_update {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    if !keep_running {
+        stop_anim_timer(hwnd);
+    }
+    if should_redraw {
+        invalidate_flyout(hwnd);
+    }
+}
+
+fn paint_flyout(hwnd: HWND) {
+    let (
+        mut renderer,
+        icons,
+        tray,
+        kind,
+        qs_page,
+        active_preset,
+        base_pal,
+        s,
+        w,
+        h,
+        snapshot,
+        wifi_networks,
+        audio_sessions,
+        notifications,
+        dnd_enabled,
+        loading_wifi,
+        loading_audio,
+        items,
+        layouts,
+        tray_apps,
+        cal_year,
+        cal_month,
+        cal_collapsed,
+        cal_hover_cell,
+        focus_timer,
+        hover_idx,
+        anim_open,
+        anim_page_slide,
+        anim_cal_expand,
+        anim_vol,
+        anim_bright,
+        anim_knob_scale,
+        anim_scroll_y,
+        dragging_slider,
+        tile_hover,
+        tile_active,
+        prev_retry,
+    ) = {
+        let mut g = flyout_lock().lock();
+        let Some(r) = g.renderer.take() else {
+            return;
+        };
+        (
+            r,
+            g.icons.clone(),
+            g.tray.clone(),
+            g.kind.clone(),
+            g.qs_page,
+            g.active_preset,
+            g.palette,
+            g.scale,
+            g.width,
+            g.height,
+            g.snapshot.clone(),
+            g.wifi_networks.clone(),
+            g.audio_sessions.clone(),
+            g.notifications.clone(),
+            g.dnd_enabled,
+            g.loading_wifi,
+            g.loading_audio,
+            g.items.clone(),
+            g.layouts.clone(),
+            g.tray_apps.clone(),
+            g.cal_year,
+            g.cal_month,
+            g.calendar_collapsed,
+            g.cal_hover_cell,
+            g.focus_timer,
+            g.hover_idx,
+            g.anim.open_progress.current,
+            g.anim.page_slide.current,
+            g.anim.calendar_expand.current,
+            g.anim.slider_vol.current,
+            g.anim.slider_bright.current,
+            g.anim.knob_scale.current,
+            g.anim.scroll_y.current,
+            g.dragging,
+            g.anim.tile_hover.clone(),
+            g.anim.tile_active.clone(),
+            g.recreate_retry_pending,
+        )
+    };
+
+    let pal = fade_palette(&base_pal, anim_open);
+    let mut zones: Vec<HitZone> = Vec::new();
+    let mut vol_slider_rect = RectF::default();
+    let mut bright_slider_rect = RectF::default();
+    let mut app_slider_rects: Vec<(u32, RectF)> = Vec::new();
+    let mut tray_icon_rects: Vec<(RectF, TrayAppEntry)> = Vec::new();
+    let mut cal_cell_rects: Vec<RectF> = Vec::new();
+    let mut cal_grid_rect = RectF::default();
+    let mut scroll_viewport = RectF::default();
+    let mut scroll_content_h: f32 = 0.0;
+    let mut scroll_max: f32 = 0.0;
+    let mut target_recreated = false;
+
+    if renderer.begin_draw().is_ok() {
+        renderer.set_use_squircles(pal.use_squircles);
+        renderer.clear(Rgba::rgb_u8(0, 0, 0, 0.0));
+
+        // On Calendar flyout, draw two independent glass cards separated by a transparent 10 DIP gap.
+        let is_dual_card = matches!(kind, FlyoutKind::Calendar);
+        if !is_dual_card {
+            renderer.draw_liquid_glass_panel(
+                RectF::new(0.5, 0.5, w - 1.0, h - 1.0),
+                14.0 * s,
+                pal.flyout_top,
+                pal.flyout_bot,
+                pal.sheen_top,
+                pal.rim_top,
+                pal.rim_mid,
+                pal.rim_bot,
+            );
+        }
+
+        let pad = (14.0 * s).round();
+
+        match &kind {
+            FlyoutKind::QuickSettings => {
+                let slide_dx = anim_page_slide * 36.0 * s;
+                let clip_panel = RectF::new(1.0, 1.0, (w - 2.0).max(1.0), (h - 2.0).max(1.0));
+                renderer.push_clip(clip_panel);
+
+                match qs_page {
+                    QuickSettingsPage::Main => {
+                        renderer.draw_text(
+                            "Quick Settings",
+                            RectF::new(pad + slide_dx, pad - 2.0, w - pad * 2.0, 22.0 * s),
+                            14.0 * s,
+                            FontKind::SemiBold,
+                            Align::Left,
+                            pal.text,
+                            true,
+                        );
+
+                        let cols = 3;
+                        let gap = (8.0 * s).round();
+                        let tile_w = ((w - pad * 2.0 - gap * 2.0) / 3.0).floor();
+                        let tile_h = (64.0 * s).round();
+                        let grid_y = pad + (28.0 * s).round();
+
+                        let wifi_label = if snapshot.wifi.connected && !snapshot.wifi.ssid.is_empty()
+                        {
+                            snapshot.wifi.ssid.clone()
+                        } else if snapshot.wifi.available {
+                            "Wi-Fi Off".to_string()
+                        } else {
+                            "Wi-Fi".to_string()
+                        };
+                        let bt_label = if snapshot.bluetooth_on {
+                            "Bluetooth".to_string()
+                        } else {
+                            "BT Off".to_string()
+                        };
+                        let power_label = snapshot
+                            .power_mode
+                            .map(PowerMode::label)
+                            .unwrap_or("Power")
+                            .to_string();
+                        let theme_label = if base_pal.mode == ThemeMode::Dark {
+                            "Dark Mode".to_string()
+                        } else {
+                            "Light Mode".to_string()
+                        };
+
+                        struct TileSpec {
+                            glyph: &'static str,
+                            label: String,
+                            active: bool,
+                            primary: FlyoutAction,
+                            chevron: Option<FlyoutAction>,
+                        }
+
+                        let tiles = [
+                            TileSpec {
+                                glyph: wifi_glyph(&snapshot.wifi),
+                                label: wifi_label,
+                                active: snapshot.wifi.connected,
+                                primary: FlyoutAction::ToggleWifiRadio,
+                                chevron: Some(FlyoutAction::OpenWifiPage),
+                            },
+                            TileSpec {
+                                glyph: "\u{E702}",
+                                label: bt_label,
+                                active: snapshot.bluetooth_on,
+                                primary: FlyoutAction::ToggleBluetoothRadio,
+                                chevron: None,
+                            },
+                            TileSpec {
+                                glyph: "\u{E709}",
+                                label: "Airplane".to_string(),
+                                active: snapshot.airplane_mode,
+                                primary: FlyoutAction::ToggleAirplaneInPlace,
+                                chevron: None,
+                            },
+                            TileSpec {
+                                glyph: match snapshot.power_mode {
+                                    Some(PowerMode::PowerSaver) => "\u{EC48}",
+                                    Some(PowerMode::HighPerformance) => "\u{EC4A}",
+                                    Some(PowerMode::Balanced) | None => "\u{EC49}",
+                                },
+                                label: power_label,
+                                active: matches!(
+                                    snapshot.power_mode,
+                                    Some(PowerMode::HighPerformance | PowerMode::PowerSaver)
+                                ),
+                                primary: FlyoutAction::CyclePowerMode,
+                                chevron: None,
+                            },
+                            TileSpec {
+                                glyph: "\u{E708}",
+                                label: "Night light".to_string(),
+                                active: snapshot.night_light_on,
+                                primary: FlyoutAction::ToggleNightLight,
+                                chevron: None,
+                            },
+                            TileSpec {
+                                glyph: "\u{E793}",
+                                label: theme_label,
+                                active: base_pal.mode == ThemeMode::Dark,
+                                primary: FlyoutAction::ToggleTheme,
+                                chevron: None,
+                            },
+                            TileSpec {
+                                glyph: "\u{E704}",
+                                label: "Hotspot".to_string(),
+                                active: snapshot.hotspot_on,
+                                primary: FlyoutAction::ToggleHotspotInPlace,
+                                chevron: None,
+                            },
+                            TileSpec {
+                                glyph: "\u{E790}",
+                                label: "Themes".to_string(),
+                                active: false,
+                                primary: FlyoutAction::OpenThemesPage,
+                                chevron: Some(FlyoutAction::OpenThemesPage),
+                            },
+                            TileSpec {
+                                glyph: "\u{E7F4}",
+                                label: "Project".to_string(),
+                                active: false,
+                                primary: FlyoutAction::OpenProjectPage,
+                                chevron: Some(FlyoutAction::OpenProjectPage),
+                            },
+                        ];
+
+                        for (i, tile) in tiles.into_iter().enumerate() {
+                            let row = i / cols;
+                            let col = i % cols;
+                            let rx = pad + slide_dx + col as f32 * (tile_w + gap);
+                            let ry = grid_y + row as f32 * (tile_h + gap);
+                            let rect = RectF::new(rx, ry, tile_w, tile_h);
+
+                            let base_idx = zones.len();
+                            let chev_w = (26.0 * s).round();
+                            let chev_r = RectF::new(rx + tile_w - chev_w, ry, chev_w, tile_h);
+                            let hovered = hover_idx == Some(base_idx)
+                                || (tile.chevron.is_some() && hover_idx == Some(base_idx + 1));
+
+                            let h_amt = tile_hover
+                                .get(i)
+                                .copied()
+                                .unwrap_or(if hovered { 1.0 } else { 0.0 });
+                            let a_amt = tile_active
+                                .get(i)
+                                .copied()
+                                .unwrap_or(if tile.active { 1.0 } else { 0.0 });
+
+                            let base_top = lerp_rgba(pal.card_top, pal.flyout_card_hover, h_amt);
+                            let base_bot = lerp_rgba(
+                                pal.card_bot,
+                                pal.flyout_card_hover.with_alpha(pal.flyout_card_hover.a * 0.72),
+                                h_amt,
+                            );
+                            let top = lerp_rgba(base_top, pal.accent, a_amt);
+                            let bot = lerp_rgba(base_bot, pal.accent_deep, a_amt);
+                            let sheen = pal.sheen_top.with_alpha(
+                                pal.sheen_top.a * lerp_f32(0.50, 0.85, h_amt.max(a_amt)),
+                            );
+                            let fg = lerp_rgba(pal.text, pal.accent_text, a_amt);
+
+                            renderer.draw_liquid_glass_panel(
+                                rect,
+                                12.0 * s,
+                                top,
+                                bot,
+                                sheen,
+                                pal.rim_top,
+                                pal.rim_mid,
+                                pal.rim_bot,
+                            );
+                            renderer.draw_text(
+                                tile.glyph,
+                                RectF::new(rx, ry + 8.0 * s, tile_w, 24.0 * s),
+                                16.0 * s,
+                                FontKind::Glyph,
+                                Align::Center,
+                                fg,
+                                false,
+                            );
+                            renderer.draw_text(
+                                &tile.label,
+                                RectF::new(rx + 4.0 * s, ry + 34.0 * s, tile_w - 8.0 * s, 22.0 * s),
+                                11.0 * s,
+                                FontKind::Medium,
+                                Align::Center,
+                                fg,
+                                true,
+                            );
+                            if tile.chevron.is_some() {
+                                renderer.draw_text(
+                                    "\u{E76C}",
+                                    RectF::new(
+                                        rx + tile_w - 18.0 * s,
+                                        ry + 6.0 * s,
+                                        14.0 * s,
+                                        16.0 * s,
+                                    ),
+                                    9.0 * s,
+                                    FontKind::Glyph,
+                                    Align::Center,
+                                    fg.with_alpha(fg.a * 0.80),
+                                    false,
+                                );
+                            }
+
+                            zones.push(HitZone {
+                                rect,
+                                action: tile.primary,
+                            });
+                            if let Some(chev_act) = tile.chevron {
+                                zones.push(HitZone {
+                                    rect: chev_r,
+                                    action: chev_act,
+                                });
+                            }
+                        }
+
+                        // Sliders (Brightness above Volume)
+                        let mut cur_y = grid_y + 3.0 * (tile_h + gap) + (12.0 * s).round();
+                        let icon_btn_w = (32.0 * s).round();
+                        let row_h = (32.0 * s).round();
+                        let pct_w = (38.0 * s).round();
+                        let mixer_btn_w = (28.0 * s).round();
+                        let track_x = pad + slide_dx + icon_btn_w + (8.0 * s).round();
+                        let track_w =
+                            (w - (pad + icon_btn_w + 8.0 * s) - pad - pct_w - mixer_btn_w - 8.0 * s)
+                                .max(40.0);
+
+                        if let Some(bpct) = snapshot.brightness_pct {
+                            let b_icon_rect = RectF::new(pad + slide_dx, cur_y, icon_btn_w, row_h);
+                            renderer.draw_text(
+                                "\u{E706}",
+                                b_icon_rect,
+                                15.0 * s,
+                                FontKind::Glyph,
+                                Align::Center,
+                                pal.text,
+                                false,
+                            );
+                            bright_slider_rect = RectF::new(track_x, cur_y, track_w, row_h);
+                            draw_slider(
+                                &renderer,
+                                bright_slider_rect,
+                                anim_bright,
+                                anim_knob_scale,
+                                &pal,
+                                s,
+                            );
+                            zones.push(HitZone {
+                                rect: bright_slider_rect,
+                                action: FlyoutAction::BrightnessSlider,
+                            });
+                            renderer.draw_text(
+                                &format!("{bpct}%"),
+                                RectF::new(track_x + track_w + 4.0 * s, cur_y, pct_w, row_h),
+                                12.0 * s,
+                                FontKind::Medium,
+                                Align::Right,
+                                pal.muted,
+                                false,
+                            );
+                            cur_y += row_h + (8.0 * s).round();
+                        }
+
+                        let mute_rect = RectF::new(pad + slide_dx, cur_y, icon_btn_w, row_h);
+                        let mute_hov = hover_idx == Some(zones.len());
+                        if mute_hov {
+                            draw_glass_card(&renderer, mute_rect, 9.0 * s, true, false, &pal);
+                        }
+                        renderer.draw_text(
+                            volume_glyph(&snapshot.audio),
+                            mute_rect,
+                            15.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            pal.text,
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: mute_rect,
+                            action: FlyoutAction::ToggleMute,
+                        });
+
+                        vol_slider_rect = RectF::new(track_x, cur_y, track_w, row_h);
+                        draw_slider(
+                            &renderer,
+                            vol_slider_rect,
+                            anim_vol,
+                            anim_knob_scale,
+                            &pal,
+                            s,
+                        );
+                        zones.push(HitZone {
+                            rect: vol_slider_rect,
+                            action: FlyoutAction::VolumeSlider,
+                        });
+                        renderer.draw_text(
+                            &format!("{}%", snapshot.audio.volume_pct),
+                            RectF::new(track_x + track_w + 4.0 * s, cur_y, pct_w, row_h),
+                            12.0 * s,
+                            FontKind::Medium,
+                            Align::Right,
+                            pal.muted,
+                            false,
+                        );
+                        let mixer_r = RectF::new(
+                            w - pad - mixer_btn_w + slide_dx,
+                            cur_y + 2.0 * s,
+                            mixer_btn_w,
+                            row_h - 4.0 * s,
+                        );
+                        let mixer_hov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, mixer_r, 7.0 * s, mixer_hov, false, &pal);
+                        renderer.draw_text(
+                            "\u{E9E9}",
+                            mixer_r,
+                            13.5 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            pal.text,
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: mixer_r,
+                            action: FlyoutAction::OpenAudioPage,
+                        });
+
+                        // Footer status strip
+                        let foot_y = h - (40.0 * s).round();
+                        renderer.draw_line(
+                            pad + slide_dx,
+                            foot_y,
+                            w - pad + slide_dx,
+                            foot_y,
+                            pal.flyout_border,
+                            1.0,
+                        );
+                        draw_vector_battery(
+                            &renderer,
+                            RectF::new(pad + slide_dx + 2.0 * s, foot_y + 6.0 * s, 24.0 * s, 26.0 * s),
+                            &snapshot.battery,
+                            &pal,
+                            s,
+                        );
+                        renderer.draw_text(
+                            &battery_summary(&snapshot.battery),
+                            RectF::new(
+                                pad + slide_dx + 30.0 * s,
+                                foot_y + 6.0 * s,
+                                w - pad * 2.0 - 68.0 * s,
+                                26.0 * s,
+                            ),
+                            12.0 * s,
+                            FontKind::Regular,
+                            Align::Left,
+                            pal.muted,
+                            true,
+                        );
+                        let foot_btn = (30.0 * s).round();
+                        let set_r = RectF::new(
+                            w - pad - foot_btn + slide_dx,
+                            foot_y + 5.0 * s,
+                            foot_btn,
+                            foot_btn,
+                        );
+                        let set_hov = hover_idx == Some(zones.len());
+                        if set_hov {
+                            draw_glass_card(&renderer, set_r, 7.0 * s, true, false, &pal);
+                        }
+                        renderer.draw_text(
+                            "\u{E713}",
+                            set_r,
+                            14.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            pal.muted,
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: set_r,
+                            action: FlyoutAction::OpenSettingsApp,
+                        });
+                    }
+                    QuickSettingsPage::Wifi => {
+                        draw_subpage_header(
+                            &renderer,
+                            "Wi-Fi Networks",
+                            pad + slide_dx,
+                            w,
+                            s,
+                            &pal,
+                            hover_idx,
+                            &mut zones,
+                        );
+                        let toggle_r = RectF::new(
+                            w - pad - 62.0 * s + slide_dx,
+                            pad - 4.0,
+                            62.0 * s,
+                            26.0 * s,
+                        );
+                        let thov = hover_idx == Some(zones.len());
+                        draw_glass_card(
+                            &renderer,
+                            toggle_r,
+                            8.0 * s,
+                            thov,
+                            snapshot.wifi.connected,
+                            &pal,
+                        );
+                        renderer.draw_text(
+                            if snapshot.wifi.connected { "On" } else { "Off" },
+                            toggle_r,
+                            11.5 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            pal.text,
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: toggle_r,
+                            action: FlyoutAction::ToggleWifiRadio,
+                        });
+
+                        let vp = RectF::new(
+                            pad,
+                            pad + 34.0 * s,
+                            w - pad * 2.0,
+                            (h - pad * 2.0 - 34.0 * s).max(24.0),
+                        );
+                        scroll_viewport = vp;
+                        let step_h = 50.0 * s;
+                        let content_h = if wifi_networks.is_empty() {
+                            0.0
+                        } else {
+                            wifi_networks.len() as f32 * step_h - 6.0 * s
+                        };
+                        scroll_content_h = content_h;
+                        scroll_max = (content_h - vp.h).max(0.0);
+                        let eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+
+                        renderer.push_clip(vp);
+                        if loading_wifi && wifi_networks.is_empty() {
+                            renderer.draw_text(
+                                "Scanning Wi-Fi networks…",
+                                RectF::new(vp.x + slide_dx, vp.y + 18.0 * s, vp.w, 36.0 * s),
+                                12.0 * s,
+                                FontKind::Regular,
+                                Align::Center,
+                                pal.muted,
+                                false,
+                            );
+                        } else if wifi_networks.is_empty() {
+                            renderer.draw_text(
+                                "No Wi-Fi networks found (or Location Privacy blocked SSID scan)",
+                                RectF::new(vp.x + slide_dx, vp.y + 16.0 * s, vp.w, 44.0 * s),
+                                12.0 * s,
+                                FontKind::Regular,
+                                Align::Center,
+                                pal.muted,
+                                false,
+                            );
+                        } else {
+                            let row_w = if scroll_max > 0.0 {
+                                vp.w - 8.0 * s
+                            } else {
+                                vp.w
+                            };
+                            let mut ry = vp.y - eff_scroll;
+                            for net in &wifi_networks {
+                                let row_r = RectF::new(vp.x + slide_dx, ry, row_w, 44.0 * s);
+                                if ry + 44.0 * s >= vp.y && ry <= vp.y + vp.h {
+                                    let hov = hover_idx == Some(zones.len());
+                                    draw_glass_card(
+                                        &renderer,
+                                        row_r,
+                                        10.0 * s,
+                                        hov,
+                                        net.connected,
+                                        &pal,
+                                    );
+                                    let w_glyph = if net.signal_quality >= 75 {
+                                        "\u{E701}"
+                                    } else if net.signal_quality >= 40 {
+                                        "\u{E874}"
+                                    } else {
+                                        "\u{E873}"
+                                    };
+                                    renderer.draw_text(
+                                        w_glyph,
+                                        RectF::new(row_r.x + 10.0 * s, ry, 24.0 * s, 44.0 * s),
+                                        15.0 * s,
+                                        FontKind::Glyph,
+                                        Align::Center,
+                                        if net.connected { pal.accent } else { pal.text },
+                                        false,
+                                    );
+                                    renderer.draw_text(
+                                        &net.ssid,
+                                        RectF::new(
+                                            row_r.x + 42.0 * s,
+                                            ry + 4.0 * s,
+                                            row_r.w - 110.0 * s,
+                                            20.0 * s,
+                                        ),
+                                        12.5 * s,
+                                        FontKind::SemiBold,
+                                        Align::Left,
+                                        pal.text,
+                                        true,
+                                    );
+                                    let sub = if net.connected {
+                                        format!("Connected · {}%", net.signal_quality)
+                                    } else if net.secured {
+                                        format!("Secured · {}%", net.signal_quality)
+                                    } else {
+                                        format!("Open · {}%", net.signal_quality)
+                                    };
+                                    renderer.draw_text(
+                                        &sub,
+                                        RectF::new(
+                                            row_r.x + 42.0 * s,
+                                            ry + 23.0 * s,
+                                            row_r.w - 110.0 * s,
+                                            16.0 * s,
+                                        ),
+                                        10.5 * s,
+                                        FontKind::Regular,
+                                        Align::Left,
+                                        pal.muted,
+                                        true,
+                                    );
+                                    let act_lbl = if net.connected {
+                                        "Disconnect"
+                                    } else {
+                                        "Connect"
+                                    };
+                                    renderer.draw_text(
+                                        act_lbl,
+                                        RectF::new(
+                                            row_r.x + row_r.w - 76.0 * s,
+                                            ry,
+                                            66.0 * s,
+                                            44.0 * s,
+                                        ),
+                                        11.0 * s,
+                                        FontKind::Medium,
+                                        Align::Right,
+                                        if net.connected { pal.accent } else { pal.muted },
+                                        false,
+                                    );
+                                    push_clipped_zone(
+                                        &mut zones,
+                                        vp,
+                                        row_r,
+                                        if net.connected {
+                                            FlyoutAction::DisconnectWifi
+                                        } else {
+                                            FlyoutAction::ConnectWifi(net.ssid.clone())
+                                        },
+                                    );
+                                }
+                                ry += step_h;
+                            }
+                        }
+                        draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
+                        renderer.pop_clip();
+                    }
+                    QuickSettingsPage::Themes => {
+                        draw_subpage_header(
+                            &renderer,
+                            "Win-Lite Themes",
+                            pad + slide_dx,
+                            w,
+                            s,
+                            &pal,
+                            hover_idx,
+                            &mut zones,
+                        );
+                        let vp = RectF::new(
+                            pad,
+                            pad + 36.0 * s,
+                            w - pad * 2.0,
+                            (h - pad * 2.0 - 36.0 * s).max(24.0),
+                        );
+                        scroll_viewport = vp;
+                        let gap = 8.0 * s;
+                        let card_h = 56.0 * s;
+                        let rows = (ThemePreset::ALL.len() + 1) / 2;
+                        let content_h = rows as f32 * (card_h + gap) - gap;
+                        scroll_content_h = content_h;
+                        scroll_max = (content_h - vp.h).max(0.0);
+                        let eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+                        let usable_w = if scroll_max > 0.0 {
+                            vp.w - 8.0 * s
+                        } else {
+                            vp.w
+                        };
+                        let card_w = ((usable_w - gap) * 0.5).floor();
+
+                        renderer.push_clip(vp);
+                        for (idx, &preset) in ThemePreset::ALL.iter().enumerate() {
+                            let col = idx % 2;
+                            let row = idx / 2;
+                            let cx = vp.x + slide_dx + col as f32 * (card_w + gap);
+                            let cy = vp.y - eff_scroll + row as f32 * (card_h + gap);
+                            if cy + card_h < vp.y || cy > vp.y + vp.h {
+                                continue;
+                            }
+                            let r = RectF::new(cx, cy, card_w, card_h);
+                            let is_cur = preset == active_preset;
+                            let hov = hover_idx == Some(zones.len());
+                            draw_glass_card(&renderer, r, 10.0 * s, hov, is_cur, &pal);
+                            let preview_pal = TaskbarPalette::from_preset(
+                                preset,
+                                base_pal.mode,
+                                rust_taskbar::theme::DEFAULT_ACCENT_RGB,
+                            );
+                            renderer.fill_circle(
+                                cx + 20.0 * s,
+                                cy + card_h * 0.5,
+                                9.0 * s,
+                                preview_pal.accent.with_alpha(anim_open),
+                            );
+                            renderer.draw_text(
+                                preset.label(),
+                                RectF::new(cx + 36.0 * s, cy, card_w - 44.0 * s, card_h),
+                                12.0 * s,
+                                if is_cur {
+                                    FontKind::SemiBold
+                                } else {
+                                    FontKind::Medium
+                                },
+                                Align::Left,
+                                pal.text,
+                                true,
+                            );
+                            push_clipped_zone(
+                                &mut zones,
+                                vp,
+                                r,
+                                FlyoutAction::SelectThemePreset(preset),
+                            );
+                        }
+                        draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
+                        renderer.pop_clip();
+                    }
+                    QuickSettingsPage::Project => {
+                        draw_subpage_header(
+                            &renderer,
+                            "Project Display",
+                            pad + slide_dx,
+                            w,
+                            s,
+                            &pal,
+                            hover_idx,
+                            &mut zones,
+                        );
+                        let items_p = [
+                            (
+                                "\u{E7F4}",
+                                "PC screen only",
+                                "Show only on primary display",
+                                DisplayTopology::Internal,
+                            ),
+                            (
+                                "\u{E7F3}",
+                                "Duplicate",
+                                "Mirror primary screen across displays",
+                                DisplayTopology::Clone,
+                            ),
+                            (
+                                "\u{EA69}",
+                                "Extend",
+                                "Span desktop across all displays",
+                                DisplayTopology::Extend,
+                            ),
+                            (
+                                "\u{E977}",
+                                "Second screen only",
+                                "Use external display only",
+                                DisplayTopology::External,
+                            ),
+                        ];
+                        let mut ry = pad + 40.0 * s;
+                        for (glyph, title, desc, topo) in items_p {
+                            let r = RectF::new(pad + slide_dx, ry, w - pad * 2.0, 56.0 * s);
+                            let hov = hover_idx == Some(zones.len());
+                            draw_glass_card(&renderer, r, 10.0 * s, hov, false, &pal);
+                            renderer.draw_text(
+                                glyph,
+                                RectF::new(r.x + 12.0 * s, ry, 28.0 * s, 56.0 * s),
+                                17.0 * s,
+                                FontKind::Glyph,
+                                Align::Center,
+                                pal.accent,
+                                false,
+                            );
+                            renderer.draw_text(
+                                title,
+                                RectF::new(r.x + 48.0 * s, ry + 8.0 * s, r.w - 58.0 * s, 20.0 * s),
+                                13.0 * s,
+                                FontKind::SemiBold,
+                                Align::Left,
+                                pal.text,
+                                true,
+                            );
+                            renderer.draw_text(
+                                desc,
+                                RectF::new(r.x + 48.0 * s, ry + 29.0 * s, r.w - 58.0 * s, 18.0 * s),
+                                11.0 * s,
+                                FontKind::Regular,
+                                Align::Left,
+                                pal.muted,
+                                true,
+                            );
+                            zones.push(HitZone {
+                                rect: r,
+                                action: FlyoutAction::ApplyDisplayTopology(topo),
+                            });
+                            ry += 64.0 * s;
+                        }
+                    }
+                    QuickSettingsPage::Audio => {
+                        draw_subpage_header(
+                            &renderer,
+                            "App Volume Mixer",
+                            pad + slide_dx,
+                            w,
+                            s,
+                            &pal,
+                            hover_idx,
+                            &mut zones,
+                        );
+                        let vp = RectF::new(
+                            pad,
+                            pad + 36.0 * s,
+                            w - pad * 2.0,
+                            (h - pad * 2.0 - 36.0 * s).max(24.0),
+                        );
+                        scroll_viewport = vp;
+                        let row_h = 56.0 * s;
+                        let gap = 8.0 * s;
+                        let content_h = if audio_sessions.is_empty() {
+                            0.0
+                        } else {
+                            audio_sessions.len() as f32 * (row_h + gap) - gap
+                        };
+                        scroll_content_h = content_h;
+                        scroll_max = (content_h - vp.h).max(0.0);
+                        let eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+
+                        renderer.push_clip(vp);
+                        if loading_audio && audio_sessions.is_empty() {
+                            renderer.draw_text(
+                                "Loading audio sessions…",
+                                RectF::new(vp.x + slide_dx, vp.y + 20.0 * s, vp.w, 40.0 * s),
+                                12.0 * s,
+                                FontKind::Regular,
+                                Align::Center,
+                                pal.muted,
+                                false,
+                            );
+                        } else if audio_sessions.is_empty() {
+                            renderer.draw_text(
+                                "No active per-app audio streams right now",
+                                RectF::new(vp.x + slide_dx, vp.y + 20.0 * s, vp.w, 40.0 * s),
+                                12.0 * s,
+                                FontKind::Regular,
+                                Align::Center,
+                                pal.muted,
+                                false,
+                            );
+                        } else {
+                            let card_w = if scroll_max > 0.0 {
+                                vp.w - 8.0 * s
+                            } else {
+                                vp.w
+                            };
+                            let mut ry = vp.y - eff_scroll;
+                            for sess in &audio_sessions {
+                                let card_r = RectF::new(vp.x + slide_dx, ry, card_w, row_h);
+                                if ry + row_h >= vp.y && ry <= vp.y + vp.h {
+                                    draw_glass_card(&renderer, card_r, 10.0 * s, false, false, &pal);
+                                    renderer.draw_text(
+                                        &sess.name,
+                                        RectF::new(
+                                            card_r.x + 12.0 * s,
+                                            ry + 5.0 * s,
+                                            card_r.w - 64.0 * s,
+                                            18.0 * s,
+                                        ),
+                                        12.0 * s,
+                                        FontKind::SemiBold,
+                                        Align::Left,
+                                        pal.text,
+                                        true,
+                                    );
+                                    renderer.draw_text(
+                                        &format!("{}%", sess.volume_pct),
+                                        RectF::new(
+                                            card_r.x + card_r.w - 50.0 * s,
+                                            ry + 5.0 * s,
+                                            38.0 * s,
+                                            18.0 * s,
+                                        ),
+                                        11.5 * s,
+                                        FontKind::Medium,
+                                        Align::Right,
+                                        pal.muted,
+                                        false,
+                                    );
+
+                                    let mute_r = RectF::new(
+                                        card_r.x + 8.0 * s,
+                                        ry + 24.0 * s,
+                                        28.0 * s,
+                                        26.0 * s,
+                                    );
+                                    let mute_hov = hover_idx == Some(zones.len());
+                                    if mute_hov {
+                                        draw_glass_card(
+                                            &renderer, mute_r, 6.0 * s, true, false, &pal,
+                                        );
+                                    }
+                                    let g_txt = if sess.muted || sess.volume_pct == 0 {
+                                        "\u{E74F}"
+                                    } else {
+                                        "\u{E767}"
+                                    };
+                                    renderer.draw_text(
+                                        g_txt,
+                                        mute_r,
+                                        13.5 * s,
+                                        FontKind::Glyph,
+                                        Align::Center,
+                                        pal.text,
+                                        false,
+                                    );
+                                    push_clipped_zone(
+                                        &mut zones,
+                                        vp,
+                                        mute_r,
+                                        FlyoutAction::ToggleAppSessionMute(sess.pid),
+                                    );
+
+                                    let sl_r = RectF::new(
+                                        card_r.x + 42.0 * s,
+                                        ry + 23.0 * s,
+                                        card_r.w - 56.0 * s,
+                                        28.0 * s,
+                                    );
+                                    let ks = if dragging_slider == DragSlider::AppSession(sess.pid) {
+                                        anim_knob_scale
+                                    } else {
+                                        1.0
+                                    };
+                                    draw_slider(
+                                        &renderer,
+                                        sl_r,
+                                        sess.volume_pct as f32 / 100.0,
+                                        ks,
+                                        &pal,
+                                        s,
+                                    );
+                                    if let Some(clipped) = intersect_rect(sl_r, vp) {
+                                        app_slider_rects.push((sess.pid, sl_r));
+                                        zones.push(HitZone {
+                                            rect: clipped,
+                                            action: FlyoutAction::AppSessionSlider(sess.pid),
+                                        });
+                                    }
+                                }
+                                ry += row_h + gap;
+                            }
+                        }
+                        draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
+                        renderer.pop_clip();
+                    }
+                }
+                renderer.pop_clip();
+            }
+            FlyoutKind::Calendar => {
+                // Windows 11-style Dual-Card Layout:
+                // 1) Top Card: Notifications (~356 x 236 DIP)
+                // 2) 10 DIP transparent gap
+                // 3) Bottom Card: Collapsible Calendar & Focus (~356 x 382 expanded / 52 collapsed)
+                let notif_h = CAL_NOTIF_H_DIP * s;
+                let gap = CAL_GAP_DIP * s;
+                let notif_card = RectF::new(0.5, 0.5, w - 1.0, notif_h - 1.0);
+
+                // Outer full-window panel is skipped for Calendar so the 10 DIP gap between the
+                // Notifications and Calendar cards stays distinct (and truly transparent on ClearGlass).
+                renderer.draw_liquid_glass_panel(
+                    notif_card,
+                    14.0 * s,
+                    pal.flyout_top,
+                    pal.flyout_bot,
+                    pal.sheen_top,
+                    pal.rim_top,
+                    pal.rim_mid,
+                    pal.rim_bot,
+                );
+
+                // Notifications header
+                let hdr_y = 12.0 * s;
+                let hdr_h = 28.0 * s;
+                renderer.draw_text(
+                    "Notifications",
+                    RectF::new(pad, hdr_y, 140.0 * s, hdr_h),
+                    13.5 * s,
+                    FontKind::SemiBold,
+                    Align::Left,
+                    pal.text,
+                    true,
+                );
+
+                // DND toggle button top-right
+                let dnd_w = 32.0 * s;
+                let dnd_r = RectF::new(w - pad - dnd_w, hdr_y, dnd_w, hdr_h);
+                let dnd_hov = hover_idx == Some(zones.len());
+                if dnd_enabled {
+                    renderer.draw_liquid_glass_panel(
+                        dnd_r,
+                        8.0 * s,
+                        pal.accent,
+                        pal.accent_deep,
+                        pal.sheen_top.with_alpha(pal.sheen_top.a * 0.24),
+                        pal.rim_top,
+                        pal.rim_mid,
+                        pal.rim_bot,
+                    );
+                } else {
+                    draw_glass_card(&renderer, dnd_r, 8.0 * s, dnd_hov, false, &pal);
+                }
+                renderer.draw_text(
+                    if dnd_enabled { "\u{EA8F}" } else { "\u{E7ED}" },
+                    dnd_r,
+                    13.5 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    if dnd_enabled {
+                        pal.accent_text
+                    } else {
+                        pal.muted
+                    },
+                    false,
+                );
+                zones.push(HitZone {
+                    rect: dnd_r,
+                    action: FlyoutAction::ToggleDnd,
+                });
+
+                // Clear all pill button (only when notifications exist)
+                if !notifications.is_empty() {
+                    let clr_w = 62.0 * s;
+                    let clr_r = RectF::new(dnd_r.x - clr_w - 6.0 * s, hdr_y + 1.0 * s, clr_w, hdr_h - 2.0 * s);
+                    let clr_hov = hover_idx == Some(zones.len());
+                    draw_glass_card(&renderer, clr_r, 8.0 * s, clr_hov, false, &pal);
+                    renderer.draw_text(
+                        "Clear all",
+                        clr_r,
+                        11.0 * s,
+                        FontKind::Medium,
+                        Align::Center,
+                        pal.text,
+                        false,
+                    );
+                    zones.push(HitZone {
+                        rect: clr_r,
+                        action: FlyoutAction::ClearNotifications,
+                    });
+                }
+
+                // Notifications body (scrollable)
+                let vp = RectF::new(pad, hdr_y + hdr_h + 6.0 * s, w - pad * 2.0, notif_h - (hdr_y + hdr_h + 16.0 * s));
+                scroll_viewport = vp;
+                let n_card_h = 64.0 * s;
+                let n_gap = 6.0 * s;
+                let content_h = if notifications.is_empty() {
+                    0.0
+                } else {
+                    notifications.len() as f32 * (n_card_h + n_gap) - n_gap
+                };
+                scroll_content_h = content_h;
+                scroll_max = (content_h - vp.h).max(0.0);
+                let eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+
+                renderer.push_clip(vp);
+                if notifications.is_empty() {
+                    renderer.draw_text(
+                        if dnd_enabled {
+                            "Do not disturb is on"
+                        } else {
+                            "No new notifications"
+                        },
+                        RectF::new(vp.x, vp.y + (vp.h - 24.0 * s) * 0.5, vp.w, 24.0 * s),
+                        12.0 * s,
+                        FontKind::Regular,
+                        Align::Center,
+                        pal.muted,
+                        false,
+                    );
+                } else {
+                    let row_w = if scroll_max > 0.0 {
+                        vp.w - 8.0 * s
+                    } else {
+                        vp.w
+                    };
+                    let mut ry = vp.y - eff_scroll;
+                    for n in &notifications {
+                        if ry + n_card_h >= vp.y && ry <= vp.y + vp.h {
+                            let cr = RectF::new(vp.x, ry, row_w, n_card_h);
+                            draw_glass_card(&renderer, cr, 10.0 * s, false, false, &pal);
+
+                            // App name + time + dismiss ×
+                            let dis_r = RectF::new(
+                                cr.x + cr.w - 24.0 * s,
+                                cr.y + 5.0 * s,
+                                18.0 * s,
+                                18.0 * s,
+                            );
+                            let dis_hov = hover_idx == Some(zones.len());
+                            if dis_hov {
+                                renderer.fill_rounded_rect(dis_r, 5.0 * s, pal.danger);
+                            }
+                            renderer.draw_text(
+                                "×",
+                                dis_r,
+                                12.5 * s,
+                                FontKind::SemiBold,
+                                Align::Center,
+                                if dis_hov { pal.accent_text } else { pal.muted },
+                                false,
+                            );
+                            push_clipped_zone(
+                                &mut zones,
+                                vp,
+                                dis_r,
+                                FlyoutAction::DismissNotification {
+                                    id: n.id,
+                                    winrt_id: n.winrt_id,
+                                },
+                            );
+
+                            renderer.draw_text(
+                                &n.app_name,
+                                RectF::new(cr.x + 10.0 * s, cr.y + 5.0 * s, cr.w - 94.0 * s, 16.0 * s),
+                                10.5 * s,
+                                FontKind::Medium,
+                                Align::Left,
+                                pal.muted,
+                                true,
+                            );
+                            renderer.draw_text(
+                                &n.time_label,
+                                RectF::new(cr.x + cr.w - 82.0 * s, cr.y + 5.0 * s, 54.0 * s, 16.0 * s),
+                                10.0 * s,
+                                FontKind::Regular,
+                                Align::Right,
+                                pal.muted,
+                                false,
+                            );
+                            renderer.draw_text(
+                                &n.title,
+                                RectF::new(cr.x + 10.0 * s, cr.y + 22.0 * s, cr.w - 20.0 * s, 18.0 * s),
+                                12.0 * s,
+                                FontKind::SemiBold,
+                                Align::Left,
+                                pal.text,
+                                true,
+                            );
+                            if !n.body.is_empty() {
+                                renderer.draw_text_multiline(
+                                    &n.body,
+                                    RectF::new(cr.x + 10.0 * s, cr.y + 39.0 * s, cr.w - 20.0 * s, 22.0 * s),
+                                    10.8 * s,
+                                    FontKind::Regular,
+                                    pal.muted,
+                                );
+                            }
+                        }
+                        ry += n_card_h + n_gap;
+                    }
+                }
+                draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
+                renderer.pop_clip();
+
+                // Bottom Card: Collapsible Calendar & Focus
+                let cal_y = notif_h + gap;
+                let cal_h = (h - cal_y - 0.5).max(CAL_CARD_COLLAPSED_DIP * s - 1.0);
+                let cal_card = RectF::new(0.5, cal_y, w - 1.0, cal_h);
+                renderer.draw_liquid_glass_panel(
+                    cal_card,
+                    14.0 * s,
+                    pal.flyout_top,
+                    pal.flyout_bot,
+                    pal.sheen_top,
+                    pal.rim_top,
+                    pal.rim_mid,
+                    pal.rim_bot,
+                );
+
+                let lt = unsafe { GetLocalTime() };
+                let today = (lt.wYear as i32, lt.wMonth as u32, lt.wDay as u32);
+                let dow = day_of_week(today.0, today.1, today.2);
+                let date_str = format!(
+                    "{}, {} {}",
+                    weekday_name(dow),
+                    month_name(today.1),
+                    today.2
+                );
+
+                let cal_hdr_y = cal_y + 10.0 * s;
+                let cal_hdr_h = 32.0 * s;
+                let date_btn_r = RectF::new(pad, cal_hdr_y, w - pad * 2.0 - 40.0 * s, cal_hdr_h);
+                let date_hov = hover_idx == Some(zones.len());
+                renderer.draw_text(
+                    &date_str,
+                    date_btn_r,
+                    13.5 * s,
+                    FontKind::SemiBold,
+                    Align::Left,
+                    if date_hov { pal.accent } else { pal.text },
+                    true,
+                );
+                zones.push(HitZone {
+                    rect: date_btn_r,
+                    action: FlyoutAction::CalToday,
+                });
+
+                let chev_sz = 28.0 * s;
+                let chev_r = RectF::new(
+                    w - pad - chev_sz,
+                    cal_hdr_y + (cal_hdr_h - chev_sz) * 0.5,
+                    chev_sz,
+                    chev_sz,
+                );
+                let chev_hov = hover_idx == Some(zones.len());
+                draw_glass_card(&renderer, chev_r, 8.0 * s, chev_hov, false, &pal);
+                renderer.draw_text(
+                    if cal_collapsed { "\u{E70E}" } else { "\u{E70D}" },
+                    chev_r,
+                    11.0 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    pal.text,
+                    false,
+                );
+                zones.push(HitZone {
+                    rect: chev_r,
+                    action: FlyoutAction::CalToggleCollapse,
+                });
+
+                if anim_cal_expand > 0.04 {
+                    let body_pal = fade_palette(&pal, anim_cal_expand);
+                    let body_clip = RectF::new(
+                        1.0,
+                        cal_y + 44.0 * s,
+                        (w - 2.0).max(1.0),
+                        (cal_h - 46.0 * s).max(1.0),
+                    );
+                    renderer.push_clip(body_clip);
+
+                    // Month row + ▲/▼ buttons
+                    let nav_y = cal_y + 48.0 * s;
+                    renderer.draw_text(
+                        &format!("{} {}", month_name(cal_month), cal_year),
+                        RectF::new(pad, nav_y, 200.0 * s, 28.0 * s),
+                        14.0 * s,
+                        FontKind::SemiBold,
+                        Align::Left,
+                        body_pal.text,
+                        true,
+                    );
+
+                    let btn_sz = 26.0 * s;
+                    let prev_r = RectF::new(w - pad - btn_sz * 2.0 - 6.0 * s, nav_y, btn_sz, btn_sz);
+                    let next_r = RectF::new(w - pad - btn_sz, nav_y, btn_sz, btn_sz);
+                    for (r, glyph, act) in [
+                        (prev_r, "\u{E70E}", FlyoutAction::CalPrevMonth),
+                        (next_r, "\u{E70D}", FlyoutAction::CalNextMonth),
+                    ] {
+                        let hov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, r, 7.0 * s, hov, false, &body_pal);
+                        renderer.draw_text(
+                            glyph,
+                            r,
+                            10.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            body_pal.text,
+                            false,
+                        );
+                        push_clipped_zone(&mut zones, body_clip, r, act);
+                    }
+
+                    // Weekday headers + 7x6 Sunday-first grid
+                    let cell_w = ((w - pad * 2.0) / 7.0).floor();
+                    let wk_y = nav_y + 34.0 * s;
+                    for (col, wd) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].iter().enumerate() {
+                        renderer.draw_text(
+                            wd,
+                            RectF::new(pad + col as f32 * cell_w, wk_y, cell_w, 20.0 * s),
+                            11.5 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            body_pal.muted,
+                            false,
+                        );
+                    }
+
+                    let grid = build_month_grid(cal_year, cal_month, today);
+                    let grid_y = wk_y + 24.0 * s;
+                    let cell_h = 33.0 * s;
+                    cal_grid_rect = RectF::new(pad, grid_y, cell_w * 7.0, cell_h * 6.0);
+                    for (idx, cell) in grid.iter().enumerate() {
+                        let r = idx / 7;
+                        let c = idx % 7;
+                        let cx = pad + c as f32 * cell_w;
+                        let cy = grid_y + r as f32 * cell_h;
+                        let cr = RectF::new(cx, cy, cell_w, cell_h);
+                        cal_cell_rects.push(cr);
+
+                        let cx_mid = cx + cell_w * 0.5;
+                        let cy_mid = cy + cell_h * 0.5;
+                        let rad_c = (cell_h * 0.42).min(cell_w * 0.42);
+                        if cell.is_today {
+                            renderer.fill_radial_glow(
+                                cx_mid,
+                                cy_mid,
+                                rad_c * 1.55,
+                                rad_c * 1.55,
+                                body_pal.accent.with_alpha(body_pal.accent.a * 0.32),
+                                body_pal.accent.with_alpha(0.0),
+                            );
+                            renderer.fill_circle(cx_mid, cy_mid, rad_c, body_pal.accent);
+                        } else if cal_hover_cell == Some(idx) {
+                            renderer.fill_circle(
+                                cx_mid,
+                                cy_mid,
+                                rad_c,
+                                body_pal.flyout_card_hover,
+                            );
+                        }
+                        let fg = if cell.is_today {
+                            body_pal.accent_text
+                        } else if cell.in_current_month {
+                            body_pal.text
+                        } else {
+                            body_pal.muted.with_alpha(body_pal.muted.a * 0.65)
+                        };
+                        renderer.draw_text(
+                            &cell.day.to_string(),
+                            cr,
+                            12.0 * s,
+                            if cell.is_today {
+                                FontKind::SemiBold
+                            } else {
+                                FontKind::Regular
+                            },
+                            Align::Center,
+                            fg,
+                            false,
+                        );
+                    }
+
+                    // Bottom Focus Bar inside Calendar card
+                    let fbar_y = cal_y + CAL_CARD_EXPANDED_DIP * s - 56.0 * s;
+                    renderer.draw_line(
+                        pad,
+                        fbar_y,
+                        w - pad,
+                        fbar_y,
+                        body_pal.flyout_border,
+                        1.0,
+                    );
+
+                    let session_active = focus_timer.running
+                        || focus_timer.remaining_secs < focus_timer.preset_mins * 60
+                        || focus_timer.completed;
+                    let row_y = fbar_y + 13.0 * s;
+                    let row_h = 30.0 * s;
+
+                    if session_active {
+                        // Slim progress bar right under hairline
+                        let prog_r = RectF::new(pad, fbar_y + 4.0 * s, w - pad * 2.0, 3.0 * s);
+                        renderer.fill_rounded_rect(prog_r, 1.5 * s, body_pal.slider_track);
+                        let prog = focus_timer.progress();
+                        let fill_w = (prog_r.w * prog).max(if prog > 0.0 { 3.0 * s } else { 0.0 });
+                        if fill_w > 0.0 {
+                            renderer.fill_rounded_rect(
+                                RectF::new(prog_r.x, prog_r.y, fill_w, prog_r.h),
+                                1.5 * s,
+                                body_pal.accent,
+                            );
+                        }
+
+                        renderer.draw_text(
+                            &focus_timer.format_remaining(),
+                            RectF::new(pad, row_y, 110.0 * s, row_h),
+                            17.0 * s,
+                            FontKind::Bold,
+                            Align::Left,
+                            if focus_timer.running {
+                                body_pal.accent
+                            } else {
+                                body_pal.text
+                            },
+                            false,
+                        );
+
+                        let rst_w = 56.0 * s;
+                        let rst_r = RectF::new(w - pad - rst_w, row_y, rst_w, row_h);
+                        let rst_hov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, rst_r, 8.0 * s, rst_hov, false, &body_pal);
+                        renderer.draw_text(
+                            "Reset",
+                            rst_r,
+                            11.5 * s,
+                            FontKind::Medium,
+                            Align::Center,
+                            body_pal.text,
+                            false,
+                        );
+                        push_clipped_zone(&mut zones, body_clip, rst_r, FlyoutAction::FocusReset);
+
+                        let tog_w = 76.0 * s;
+                        let tog_r = RectF::new(rst_r.x - tog_w - 6.0 * s, row_y, tog_w, row_h);
+                        renderer.draw_liquid_glass_panel(
+                            tog_r,
+                            8.0 * s,
+                            body_pal.accent,
+                            body_pal.accent_deep,
+                            body_pal.sheen_top.with_alpha(body_pal.sheen_top.a * 0.24),
+                            body_pal.rim_top,
+                            body_pal.rim_mid,
+                            body_pal.rim_bot,
+                        );
+                        renderer.draw_text(
+                            if focus_timer.running { "Pause" } else { "Resume" },
+                            tog_r,
+                            11.5 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            body_pal.accent_text,
+                            false,
+                        );
+                        push_clipped_zone(&mut zones, body_clip, tog_r, FlyoutAction::FocusToggle);
+                    } else {
+                        // [-]  30 mins  [+]   [▶ Focus]
+                        let step_sz = 28.0 * s;
+                        let minus_r = RectF::new(pad, row_y + 1.0 * s, step_sz, row_h - 2.0 * s);
+                        let m_hov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, minus_r, 7.0 * s, m_hov, false, &body_pal);
+                        renderer.draw_text(
+                            "-",
+                            minus_r,
+                            15.0 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            body_pal.text,
+                            false,
+                        );
+                        push_clipped_zone(
+                            &mut zones,
+                            body_clip,
+                            minus_r,
+                            FlyoutAction::FocusStepMins(-5),
+                        );
+
+                        let lbl_r = RectF::new(minus_r.x + step_sz + 4.0 * s, row_y, 70.0 * s, row_h);
+                        renderer.draw_text(
+                            &format!("{} mins", focus_timer.preset_mins),
+                            lbl_r,
+                            12.5 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            body_pal.text,
+                            false,
+                        );
+
+                        let plus_r = RectF::new(lbl_r.x + lbl_r.w + 4.0 * s, row_y + 1.0 * s, step_sz, row_h - 2.0 * s);
+                        let p_hov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, plus_r, 7.0 * s, p_hov, false, &body_pal);
+                        renderer.draw_text(
+                            "+",
+                            plus_r,
+                            14.0 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            body_pal.text,
+                            false,
+                        );
+                        push_clipped_zone(
+                            &mut zones,
+                            body_clip,
+                            plus_r,
+                            FlyoutAction::FocusStepMins(5),
+                        );
+
+                        let foc_w = 88.0 * s;
+                        let foc_r = RectF::new(w - pad - foc_w, row_y, foc_w, row_h);
+                        renderer.draw_liquid_glass_panel(
+                            foc_r,
+                            8.0 * s,
+                            body_pal.accent,
+                            body_pal.accent_deep,
+                            body_pal.sheen_top.with_alpha(body_pal.sheen_top.a * 0.24),
+                            body_pal.rim_top,
+                            body_pal.rim_mid,
+                            body_pal.rim_bot,
+                        );
+                        renderer.draw_text(
+                            "\u{E768}",
+                            RectF::new(foc_r.x + 12.0 * s, foc_r.y, 14.0 * s, foc_r.h),
+                            10.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            body_pal.accent_text,
+                            false,
+                        );
+                        renderer.draw_text(
+                            "Focus",
+                            RectF::new(foc_r.x + 26.0 * s, foc_r.y, foc_r.w - 34.0 * s, foc_r.h),
+                            12.0 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            body_pal.accent_text,
+                            false,
+                        );
+                        push_clipped_zone(&mut zones, body_clip, foc_r, FlyoutAction::FocusToggle);
+                    }
+
+                    renderer.pop_clip();
+                }
+            }
+            FlyoutKind::TaskView => {
+                renderer.draw_text(
+                    "Task View & Virtual Desktops",
+                    RectF::new(pad, pad, 260.0 * s, 26.0 * s),
+                    14.0 * s,
+                    FontKind::SemiBold,
+                    Align::Left,
+                    pal.text,
+                    true,
+                );
+
+                // Desktop controls top-right
+                let d_btns = [
+                    ("< Prev", 68.0 * s, FlyoutAction::DesktopPrev),
+                    ("+ New Desktop", 104.0 * s, FlyoutAction::DesktopNew),
+                    ("Next >", 68.0 * s, FlyoutAction::DesktopNext),
+                ];
+                let mut dx = w - pad;
+                for (label, bw, act) in d_btns.into_iter().rev() {
+                    dx -= bw;
+                    let r = RectF::new(dx, pad, bw, 26.0 * s);
+                    let hov = hover_idx == Some(zones.len());
+                    draw_glass_card(&renderer, r, 8.0 * s, hov, false, &pal);
+                    renderer.draw_text(
+                        label,
+                        r,
+                        11.5 * s,
+                        FontKind::Medium,
+                        Align::Center,
+                        pal.text,
+                        false,
+                    );
+                    zones.push(HitZone { rect: r, action: act });
+                    dx -= 6.0 * s;
+                }
+
+                let mut flat_wins = Vec::new();
+                for item in &items {
+                    for win in &item.windows {
+                        flat_wins.push((item.key.clone(), win.clone()));
+                    }
+                }
+
+                let vp = RectF::new(pad, pad + 38.0 * s, w - pad * 2.0, (h - pad * 2.0 - 38.0 * s).max(24.0));
+                scroll_viewport = vp;
+
+                if flat_wins.is_empty() {
+                    renderer.draw_text(
+                        "No open windows",
+                        RectF::new(vp.x, vp.y + 12.0 * s, vp.w, 40.0 * s),
+                        13.0 * s,
+                        FontKind::Regular,
+                        Align::Center,
+                        pal.muted,
+                        false,
+                    );
+                } else {
+                    let gap = 10.0 * s;
+                    let card_h = 92.0 * s;
+                    let rows = (flat_wins.len() + 1) / 2;
+                    let content_h = rows as f32 * (card_h + gap) - gap;
+                    scroll_content_h = content_h;
+                    scroll_max = (content_h - vp.h).max(0.0);
+                    let eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+                    let usable_w = if scroll_max > 0.0 {
+                        vp.w - 8.0 * s
+                    } else {
+                        vp.w
+                    };
+                    let card_w = ((usable_w - gap) * 0.5).floor();
+
+                    renderer.push_clip(vp);
+                    for (idx, (key, win)) in flat_wins.iter().enumerate() {
+                        let col = idx % 2;
+                        let row = idx / 2;
+                        let cx = vp.x + col as f32 * (card_w + gap);
+                        let cy = vp.y - eff_scroll + row as f32 * (card_h + gap);
+                        if cy + card_h < vp.y || cy > vp.y + vp.h {
+                            continue;
+                        }
+                        let card_r = RectF::new(cx, cy, card_w, card_h);
+                        let hov = hover_idx == Some(zones.len());
+
+                        draw_glass_card(&renderer, card_r, 12.0 * s, hov, win.is_active, &pal);
+
+                        // Close button top-right of card
+                        let close_r =
+                            RectF::new(cx + card_w - 28.0 * s, cy + 6.0 * s, 22.0 * s, 22.0 * s);
+                        let close_hov = hover_idx == Some(zones.len() + 1);
+                        if close_hov {
+                            renderer.fill_rounded_rect(close_r, 6.0 * s, pal.danger);
+                        }
+                        renderer.draw_text(
+                            "×",
+                            close_r,
+                            14.0 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            if close_hov { pal.accent_text } else { pal.muted },
+                            false,
+                        );
+
+                        // App icon + title
+                        if let Some(store) = &icons {
+                            if let Some((ckey, px)) =
+                                store.get_or_queue(key, &win.exe_path, Some(win.hwnd), 32)
+                            {
+                                if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
+                                    renderer.draw_bitmap(
+                                        &bmp,
+                                        RectF::new(cx + 12.0 * s, cy + 14.0 * s, 28.0 * s, 28.0 * s),
+                                        anim_open,
+                                    );
+                                }
+                            }
+                        }
+
+                        renderer.draw_text(
+                            &win.title,
+                            RectF::new(cx + 48.0 * s, cy + 12.0 * s, card_w - 80.0 * s, 32.0 * s),
+                            12.5 * s,
+                            FontKind::SemiBold,
+                            Align::Left,
+                            pal.text,
+                            true,
+                        );
+                        renderer.draw_text(
+                            if win.is_minimized {
+                                "Minimized"
+                            } else if win.is_active {
+                                "Active Window"
+                            } else {
+                                "Running"
+                            },
+                            RectF::new(cx + 12.0 * s, cy + 56.0 * s, card_w - 24.0 * s, 20.0 * s),
+                            11.0 * s,
+                            FontKind::Regular,
+                            Align::Left,
+                            pal.muted,
+                            true,
+                        );
+
+                        push_clipped_zone(
+                            &mut zones,
+                            vp,
+                            card_r,
+                            FlyoutAction::FocusWindow(win.hwnd),
+                        );
+                        push_clipped_zone(
+                            &mut zones,
+                            vp,
+                            close_r,
+                            FlyoutAction::CloseWindow(win.hwnd),
+                        );
+                    }
+                    draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
+                    renderer.pop_clip();
+                }
+            }
+            FlyoutKind::WindowGroup { item_key } => {
+                let item = items.iter().find(|i| &i.key == item_key);
+                let title = item.map(|i| i.name.as_str()).unwrap_or("Windows");
+                renderer.draw_text(
+                    title,
+                    RectF::new(pad, pad - 2.0, w - pad * 2.0 - 70.0 * s, 24.0 * s),
+                    13.5 * s,
+                    FontKind::SemiBold,
+                    Align::Left,
+                    pal.text,
+                    true,
+                );
+
+                let new_r = RectF::new(w - pad - 64.0 * s, pad - 2.0, 64.0 * s, 24.0 * s);
+                let new_hov = hover_idx == Some(zones.len());
+                draw_glass_card(&renderer, new_r, 8.0 * s, new_hov, false, &pal);
+                renderer.draw_text(
+                    "+ New",
+                    new_r,
+                    11.5 * s,
+                    FontKind::Medium,
+                    Align::Center,
+                    pal.text,
+                    false,
+                );
+                zones.push(HitZone {
+                    rect: new_r,
+                    action: FlyoutAction::LaunchGroupNew(item_key.clone()),
+                });
+
+                let mut ry = pad + 30.0 * s;
+                if let Some(it) = item {
+                    for win in it.windows.iter().take(6) {
+                        let row_r = RectF::new(pad, ry, w - pad * 2.0, 38.0 * s);
+                        let hov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, row_r, 9.0 * s, hov, win.is_active, &pal);
+                        if win.is_active {
+                            renderer.fill_rounded_rect(
+                                RectF::new(pad + 2.0 * s, ry + 9.0 * s, 3.0 * s, 20.0 * s),
+                                1.5 * s,
+                                pal.accent,
+                            );
+                        }
+                        renderer.draw_text(
+                            &win.title,
+                            RectF::new(pad + 12.0 * s, ry, row_r.w - 42.0 * s, 38.0 * s),
+                            12.0 * s,
+                            FontKind::Regular,
+                            Align::Left,
+                            pal.text,
+                            true,
+                        );
+                        let cls_r = RectF::new(
+                            row_r.x + row_r.w - 28.0 * s,
+                            ry + 8.0 * s,
+                            22.0 * s,
+                            22.0 * s,
+                        );
+                        let cls_hov = hover_idx == Some(zones.len() + 1);
+                        if cls_hov {
+                            renderer.fill_rounded_rect(cls_r, 6.0 * s, pal.danger);
+                        }
+                        renderer.draw_text(
+                            "×",
+                            cls_r,
+                            13.0 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            pal.muted,
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: row_r,
+                            action: FlyoutAction::FocusWindow(win.hwnd),
+                        });
+                        zones.push(HitZone {
+                            rect: cls_r,
+                            action: FlyoutAction::CloseWindow(win.hwnd),
+                        });
+                        ry += 44.0 * s;
+                    }
+                }
+            }
+            FlyoutKind::KeyboardLayouts => {
+                renderer.draw_text(
+                    "Keyboard Layout",
+                    RectF::new(pad, pad - 2.0, w - pad * 2.0, 22.0 * s),
+                    13.5 * s,
+                    FontKind::SemiBold,
+                    Align::Left,
+                    pal.text,
+                    true,
+                );
+                let mut ry = pad + 28.0 * s;
+                for lay in layouts.iter().take(6) {
+                    let r = RectF::new(pad, ry, w - pad * 2.0, 38.0 * s);
+                    let is_cur = lay.hkl == snapshot.keyboard.hkl;
+                    let hov = hover_idx == Some(zones.len());
+                    draw_glass_card(&renderer, r, 9.0 * s, hov, is_cur, &pal);
+                    if is_cur {
+                        renderer.fill_rounded_rect(
+                            RectF::new(pad + 3.0 * s, ry + 9.0 * s, 3.0 * s, 20.0 * s),
+                            1.5 * s,
+                            pal.accent,
+                        );
+                    }
+                    renderer.draw_text(
+                        &lay.lang_short,
+                        RectF::new(pad + 12.0 * s, ry, 40.0 * s, 38.0 * s),
+                        12.0 * s,
+                        FontKind::SemiBold,
+                        Align::Left,
+                        pal.accent,
+                        false,
+                    );
+                    renderer.draw_text(
+                        &lay.display_name,
+                        RectF::new(pad + 54.0 * s, ry, r.w - 64.0 * s, 38.0 * s),
+                        12.0 * s,
+                        FontKind::Regular,
+                        Align::Left,
+                        pal.text,
+                        true,
+                    );
+                    zones.push(HitZone {
+                        rect: r,
+                        action: FlyoutAction::SelectKeyboard(lay.hkl),
+                    });
+                    ry += 44.0 * s;
+                }
+            }
+            FlyoutKind::TrayOverflow => {
+                let pad_t = (8.0 * s).round();
+                let cell_sz = (34.0 * s).round();
+                let gap = (4.0 * s).round();
+                let tip_h = (18.0 * s).round();
+                let cols = 4usize;
+                let eff_cols = tray_apps.len().clamp(1, cols);
+                let total_grid_w =
+                    eff_cols as f32 * cell_sz + eff_cols.saturating_sub(1) as f32 * gap;
+                let grid_x0 = ((w - total_grid_w) * 0.5).round().max(pad_t);
+                let grid_y = pad_t;
+                let mut hovered_label: Option<String> = None;
+
+                if !tray_apps.is_empty() {
+                    for (idx, app) in tray_apps.iter().take(16).enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let cx = grid_x0 + col as f32 * (cell_sz + gap);
+                        let cy = grid_y + row as f32 * (cell_sz + gap);
+                        let r = RectF::new(cx, cy, cell_sz, cell_sz);
+                        let hov = hover_idx == Some(zones.len());
+                        if hov {
+                            let tip = app.tooltip.trim();
+                            hovered_label = Some(if !tip.is_empty() {
+                                tip.to_string()
+                            } else {
+                                app.name.clone()
+                            });
+                            renderer.fill_rounded_rect(r, 7.0 * s, pal.flyout_card_hover);
+                        }
+
+                        let isz = (18.0 * s).round();
+                        let icon_r = RectF::new(
+                            (cx + (cell_sz - isz) * 0.5).round(),
+                            (cy + (cell_sz - isz) * 0.5).round(),
+                            isz,
+                            isz,
+                        );
+                        let live_px = tray.as_ref().and_then(|t| t.get_live_icon_pixels(app));
+                        let drawn_live = if let Some((ckey, px)) = live_px {
+                            if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
+                                renderer.draw_bitmap(&bmp, icon_r, anim_open);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !drawn_live {
+                            if let Some(store) = &icons {
+                                if let Some((ckey, px)) =
+                                    store.get_or_queue(&app.key, &app.exe_path, None, 24)
+                                {
+                                    if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
+                                        renderer.draw_bitmap(&bmp, icon_r, anim_open);
+                                    }
+                                }
+                            }
+                        }
+                        tray_icon_rects.push((r, app.clone()));
+                        zones.push(HitZone {
+                            rect: r,
+                            action: FlyoutAction::ActivateTrayApp(app.clone()),
+                        });
+                    }
+                }
+
+                // Slim hover tooltip line — blank when nothing is hovered for a clean minimal look.
+                let foot_txt = if tray_apps.is_empty() {
+                    Some("No hidden icons")
+                } else {
+                    hovered_label.as_deref()
+                };
+                if let Some(txt) = foot_txt {
+                    let foot_y = h - tip_h - (2.0 * s).round();
+                    renderer.draw_text(
+                        txt,
+                        RectF::new(pad_t, foot_y, (w - pad_t * 2.0).max(1.0), tip_h),
+                        10.0 * s,
+                        FontKind::Regular,
+                        Align::Center,
+                        pal.muted,
+                        true,
+                    );
+                }
+            }
+        }
+
+        if let Ok(recreated) = renderer.end_draw() {
+            target_recreated = recreated;
+        }
+    }
+
+    let (need_recreate_repaint, report_rects, tray_for_rects) = {
+        let mut g = flyout_lock().lock();
+        g.renderer = Some(renderer);
+        g.zones = zones;
+        g.vol_slider_rect = vol_slider_rect;
+        g.bright_slider_rect = bright_slider_rect;
+        g.app_slider_rects = app_slider_rects;
+        let report_rects = if matches!(g.kind, FlyoutKind::TrayOverflow) && !tray_icon_rects.is_empty() {
+            let tx = g.target_x;
+            let ty = g.target_y;
+            tray_icon_rects
+                .iter()
+                .map(|(r, app)| {
+                    (
+                        app.clone(),
+                        RECT {
+                            left: tx + r.x.round() as i32,
+                            top: ty + r.y.round() as i32,
+                            right: tx + (r.x + r.w).round() as i32,
+                            bottom: ty + (r.y + r.h).round() as i32,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        g.tray_icon_rects = tray_icon_rects;
+        g.cal_cell_rects = cal_cell_rects;
+        g.cal_grid_rect = cal_grid_rect;
+        g.scroll_viewport = scroll_viewport;
+        g.scroll_content_h = scroll_content_h;
+        g.scroll_max = scroll_max;
+        let retry = if target_recreated {
+            if !prev_retry {
+                g.recreate_retry_pending = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            g.recreate_retry_pending = false;
+            false
+        };
+        (retry, report_rects, g.tray.clone())
+    };
+    if !report_rects.is_empty() {
+        if let Some(t) = tray_for_rects {
+            for (app, rc) in report_rects {
+                t.report_icon_rect(&app, rc);
+            }
+        }
+    }
+    if need_recreate_repaint {
+        invalidate_flyout(hwnd);
+    }
+}
+
+fn draw_subpage_header(
+    renderer: &D2dRenderer,
+    title: &str,
+    left_x: f32,
+    w: f32,
+    s: f32,
+    pal: &TaskbarPalette,
+    hover_idx: Option<usize>,
+    zones: &mut Vec<HitZone>,
+) {
+    let top_y = (14.0 * s).round() - 4.0;
+    let back_r = RectF::new(left_x, top_y, 28.0 * s, 26.0 * s);
+    let hov = hover_idx == Some(zones.len());
+    draw_glass_card(renderer, back_r, 7.0 * s, hov, false, pal);
+    renderer.draw_text(
+        "\u{E72B}",
+        back_r,
+        12.5 * s,
+        FontKind::Glyph,
+        Align::Center,
+        pal.text,
+        false,
+    );
+    zones.push(HitZone {
+        rect: back_r,
+        action: FlyoutAction::QsBackMain,
+    });
+    renderer.draw_text(
+        title,
+        RectF::new(left_x + 34.0 * s, top_y + 2.0, w - 120.0 * s, 22.0 * s),
+        14.0 * s,
+        FontKind::SemiBold,
+        Align::Left,
+        pal.text,
+        true,
+    );
+}
+
+fn draw_glass_card(
+    renderer: &D2dRenderer,
+    rect: RectF,
+    radius: f32,
+    hovered: bool,
+    active: bool,
+    pal: &TaskbarPalette,
+) {
+    let (top, bot, rim_t) = if active {
+        (pal.selected_top, pal.selected_bot, pal.accent.with_alpha(pal.accent.a * 0.72))
+    } else if hovered {
+        (
+            pal.flyout_card_hover,
+            pal.flyout_card_hover.with_alpha(pal.flyout_card_hover.a * 0.72),
+            pal.rim_top,
+        )
+    } else {
+        (pal.card_top, pal.card_bot, pal.rim_top)
+    };
+    renderer.draw_liquid_glass_panel(
+        rect,
+        radius,
+        top,
+        bot,
+        pal.sheen_top.with_alpha(pal.sheen_top.a * if active || hovered { 0.85 } else { 0.50 }),
+        rim_t,
+        pal.rim_mid,
+        pal.rim_bot,
+    );
+}
+
+/// Draws a crisp proportional Direct2D battery icon (outline + terminal cap + charge fill +
+/// charging bolt when plugged in) so battery status stays legible across DPI scales and themes.
+pub fn draw_vector_battery(
+    renderer: &D2dRenderer,
+    rect: RectF,
+    bat: &BatteryStatus,
+    pal: &TaskbarPalette,
+    s: f32,
+) {
+    if !bat.present {
+        renderer.draw_text(
+            "\u{EA16}",
+            rect,
+            13.5 * s,
+            FontKind::Glyph,
+            Align::Center,
+            pal.text,
+            false,
+        );
+        return;
+    }
+
+    let body_w = (18.5 * s).round();
+    let body_h = (10.5 * s).round();
+    let cap_w = (2.0 * s).round().max(1.5);
+    let cap_h = (4.5 * s).round().max(3.0);
+    let total_w = body_w + cap_w + 1.0 * s;
+
+    let bx = rect.x + (rect.w - total_w) * 0.5;
+    let by = rect.y + (rect.h - body_h) * 0.5;
+    let body_r = RectF::new(bx, by, body_w, body_h);
+    let rad = (2.2 * s).max(1.5);
+
+    renderer.stroke_rounded_rect(body_r, rad, pal.text.with_alpha(pal.text.a * 0.92), (1.3 * s).max(1.0));
+    renderer.fill_rounded_rect(
+        RectF::new(
+            bx + body_w + 0.8 * s,
+            by + (body_h - cap_h) * 0.5,
+            cap_w,
+            cap_h,
+        ),
+        1.0 * s,
+        pal.text.with_alpha(pal.text.a * 0.85),
+    );
+
+    let inset = (2.2 * s).max(1.8);
+    let max_fill_w = (body_w - inset * 2.0).max(2.0);
+    let pct_frac = (bat.percent.min(100) as f32) / 100.0;
+    let fill_w = (max_fill_w * pct_frac).max(if bat.percent > 0 { 2.0 * s } else { 0.0 });
+    let plugged_or_charging = bat.charging || bat.on_ac;
+    let fill_col = if bat.charging {
+        pal.accent
+    } else if bat.percent <= 20 && !bat.on_ac {
+        pal.pill_flash
+    } else {
+        pal.text
+    };
+    if fill_w > 0.0 {
+        renderer.fill_rounded_rect(
+            RectF::new(bx + inset, by + inset, fill_w, (body_h - inset * 2.0).max(2.0)),
+            1.0 * s,
+            fill_col,
+        );
+    }
+
+    if plugged_or_charging {
+        let bolt_x = bx - 3.5 * s;
+        let bolt_y = by - 4.5 * s;
+        let bolt_sz = 11.0 * s;
+        let badge_col = if pal.mode == ThemeMode::Dark {
+            Rgba::rgb_u8(16, 20, 28, 0.92)
+        } else {
+            Rgba::rgb_u8(245, 248, 252, 0.92)
+        };
+        renderer.fill_circle(
+            bolt_x + bolt_sz * 0.5,
+            bolt_y + bolt_sz * 0.5,
+            5.2 * s,
+            badge_col,
+        );
+        renderer.draw_text(
+            "\u{E945}",
+            RectF::new(bolt_x, bolt_y, bolt_sz, bolt_sz),
+            9.5 * s,
+            FontKind::Glyph,
+            Align::Center,
+            pal.accent,
+            false,
+        );
+    }
+}
+
+fn draw_slider(
+    renderer: &D2dRenderer,
+    rect: RectF,
+    frac: f32,
+    knob_scale: f32,
+    pal: &TaskbarPalette,
+    s: f32,
+) {
+    let f = frac.clamp(0.0, 1.0);
+    let ks = knob_scale.clamp(0.85, 1.4);
+    let track_h = (4.0 * s).round();
+    let cy = rect.y + rect.h * 0.5;
+    renderer.fill_rounded_rect(
+        RectF::new(rect.x, cy - track_h * 0.5, rect.w, track_h),
+        track_h * 0.5,
+        pal.slider_track,
+    );
+    let fill_w = (rect.w * f).max(0.0);
+    if fill_w > 0.0 {
+        renderer.fill_rounded_gradient_v(
+            RectF::new(rect.x, cy - track_h * 0.5, fill_w, track_h),
+            track_h * 0.5,
+            pal.accent,
+            pal.accent_deep,
+        );
+    }
+    let knob_x = rect.x + fill_w;
+    renderer.fill_radial_glow(
+        knob_x,
+        cy,
+        12.0 * s * ks,
+        12.0 * s * ks,
+        pal.accent.with_alpha(pal.accent.a * 0.32),
+        pal.accent.with_alpha(0.0),
+    );
+    renderer.fill_circle(knob_x, cy, 8.0 * s * ks, pal.text);
+    renderer.fill_circle(knob_x, cy, 4.5 * s * ks, pal.accent);
+}
+
+fn handle_slider_drag(x: f32) {
+    let (hwnd, drag, vr, br, app_rects, worker) = {
+        let g = flyout_lock().lock();
+        (
+            g.hwnd,
+            g.dragging,
+            g.vol_slider_rect,
+            g.bright_slider_rect,
+            g.app_slider_rects.clone(),
+            g.worker.clone(),
+        )
+    };
+    match drag {
+        DragSlider::Volume if vr.w > 1.0 => {
+            let frac = ((x - vr.x) / vr.w).clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u8;
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.audio.volume_pct = pct;
+                if pct > 0 {
+                    g.snapshot.audio.muted = false;
+                }
+                g.anim.slider_vol.snap_to(frac);
+            }
+            if let Some(w) = worker {
+                w.set_volume_drag(frac);
+            }
+            invalidate_flyout(hwnd);
+        }
+        DragSlider::Brightness if br.w > 1.0 => {
+            let frac = ((x - br.x) / br.w).clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u8;
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.brightness_pct = Some(pct);
+                g.anim.slider_bright.snap_to(frac);
+            }
+            if let Some(w) = worker {
+                w.set_brightness_drag(hwnd, pct);
+            }
+            invalidate_flyout(hwnd);
+        }
+        DragSlider::AppSession(pid) => {
+            if let Some((_, rect)) = app_rects.iter().find(|(p, _)| *p == pid) {
+                if rect.w > 1.0 {
+                    let frac = ((x - rect.x) / rect.w).clamp(0.0, 1.0);
+                    let pct = (frac * 100.0).round() as u8;
+                    {
+                        let mut g = flyout_lock().lock();
+                        if let Some(s) = g.audio_sessions.iter_mut().find(|a| a.pid == pid) {
+                            s.volume_pct = pct;
+                            if pct > 0 {
+                                s.muted = false;
+                            }
+                        }
+                    }
+                    if let Some(w) = worker {
+                        w.set_app_session_drag(pid, frac);
+                    }
+                    invalidate_flyout(hwnd);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn switch_qs_page(hwnd: HWND, page: QuickSettingsPage, forward: bool) {
+    let smooth = {
+        let mut g = flyout_lock().lock();
+        g.qs_page = page;
+        g.hover_idx = None;
+        g.anim.scroll_y.snap_to(0.0);
+        g.scroll_max = 0.0;
+        g.scroll_content_h = 0.0;
+        let sm = g.cfg.smooth_animations;
+        if sm {
+            let from = if forward { 1.0 } else { -1.0 };
+            g.anim.page_slide.snap_to(from);
+            g.anim.page_slide.animate_to(0.0, 180.0);
+            g.last_anim_tick = Some(Instant::now());
+        } else {
+            g.anim.page_slide.snap_to(0.0);
+        }
+        sm
+    };
+    if smooth {
+        start_anim_timer(hwnd);
+    }
+    invalidate_flyout(hwnd);
+}
+
+fn execute_flyout_action(action: FlyoutAction) {
+    let (hwnd, bar_hwnd, cfg, snapshot, worker, tray) = {
+        let g = flyout_lock().lock();
+        (
+            g.hwnd,
+            g.bar_hwnd,
+            g.cfg.clone(),
+            g.snapshot.clone(),
+            g.worker.clone(),
+            g.tray.clone(),
+        )
+    };
+    match action {
+        FlyoutAction::QsBackMain => {
+            switch_qs_page(hwnd, QuickSettingsPage::Main, false);
+            if let Some(w) = worker {
+                w.send(SysCmd::RefreshQuickSettingsSnapshot(hwnd.0 as isize));
+            }
+        }
+        FlyoutAction::ToggleWifiRadio => {
+            {
+                let mut g = flyout_lock().lock();
+                if g.snapshot.wifi.available {
+                    g.snapshot.wifi.connected = !g.snapshot.wifi.connected;
+                }
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::ToggleWifi);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::OpenWifiPage => {
+            switch_qs_page(hwnd, QuickSettingsPage::Wifi, true);
+            if let Some(w) = worker {
+                w.send(SysCmd::LoadWifiNetworks);
+            }
+        }
+        FlyoutAction::ConnectWifi(ssid) => {
+            if let Some(w) = worker {
+                w.send(SysCmd::ConnectWifi(ssid));
+            }
+        }
+        FlyoutAction::DisconnectWifi => {
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.wifi.connected = false;
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::DisconnectWifi);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::ToggleBluetoothRadio => {
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.bluetooth_on = !g.snapshot.bluetooth_on;
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::ToggleBluetooth);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::ToggleAirplaneInPlace => {
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.airplane_mode = !g.snapshot.airplane_mode;
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::ToggleAirplane);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::CyclePowerMode => {
+            let next = snapshot.power_mode.unwrap_or(PowerMode::Balanced).next();
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.power_mode = Some(next);
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::CyclePowerMode);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::ToggleNightLight => {
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.night_light_on = !g.snapshot.night_light_on;
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::ToggleNightLight);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::ToggleTheme => {
+            let cur_preset = load_shared_theme_preset().unwrap_or_default();
+            let new_mode = toggle_windows_theme_mode();
+            if !matches!(
+                cur_preset,
+                ThemePreset::AdaptiveLiquidGlass
+                    | ThemePreset::OriginalFluentMica
+                    | ThemePreset::VisionFrostedGlass
+            ) {
+                let next_preset = match new_mode {
+                    ThemeMode::Dark => ThemePreset::AdaptiveLiquidGlass,
+                    ThemeMode::Light => ThemePreset::CatppuccinLatte,
+                };
+                let _ = save_shared_theme_preset(next_preset);
+                broadcast_winlite_theme_changed();
+            }
+            let preset = load_shared_theme_preset().unwrap_or_default();
+            let (sys_mode, accent) = crate::win_util::read_system_theme_and_accent();
+            let pal = TaskbarPalette::from_preset(preset, sys_mode, accent);
+            {
+                let mut g = flyout_lock().lock();
+                g.active_preset = preset;
+                g.palette = pal;
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    bar_hwnd,
+                    WM_APP_FLYOUT_COMMAND,
+                    WPARAM(CMD_THEME_CHANGED),
+                    LPARAM(0),
+                );
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::ToggleHotspotInPlace => {
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.hotspot_on = !g.snapshot.hotspot_on;
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::ToggleHotspot);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::OpenThemesPage => {
+            let cur = load_shared_theme_preset().unwrap_or_default();
+            {
+                flyout_lock().lock().active_preset = cur;
+            }
+            switch_qs_page(hwnd, QuickSettingsPage::Themes, true);
+        }
+        FlyoutAction::SelectThemePreset(preset) => {
+            let _ = save_shared_theme_preset(preset);
+            broadcast_winlite_theme_changed();
+            let (sys_mode, accent) = crate::win_util::read_system_theme_and_accent();
+            let pal = TaskbarPalette::from_preset(preset, sys_mode, accent);
+            {
+                let mut g = flyout_lock().lock();
+                g.active_preset = preset;
+                g.palette = pal;
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    bar_hwnd,
+                    WM_APP_FLYOUT_COMMAND,
+                    WPARAM(CMD_THEME_CHANGED),
+                    LPARAM(0),
+                );
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::OpenProjectPage => {
+            switch_qs_page(hwnd, QuickSettingsPage::Project, true);
+        }
+        FlyoutAction::ApplyDisplayTopology(topo) => {
+            if let Some(w) = worker {
+                w.send(SysCmd::ApplyDisplayTopology(topo));
+            }
+        }
+        FlyoutAction::OpenAudioPage => {
+            switch_qs_page(hwnd, QuickSettingsPage::Audio, true);
+            if let Some(w) = worker {
+                w.send(SysCmd::LoadAudioSessions);
+            }
+        }
+        FlyoutAction::ToggleAppSessionMute(pid) => {
+            {
+                let mut g = flyout_lock().lock();
+                if let Some(s) = g.audio_sessions.iter_mut().find(|a| a.pid == pid) {
+                    s.muted = !s.muted;
+                }
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::ToggleAppSessionMute(pid));
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::AppSessionSlider(_) => {}
+        FlyoutAction::OpenSettingsApp => {
+            hide_flyout();
+            shell_open("ms-settings:", "");
+        }
+        FlyoutAction::ToggleMute => {
+            {
+                let mut g = flyout_lock().lock();
+                g.snapshot.audio.muted = !g.snapshot.audio.muted;
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::ToggleMute);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::VolumeSlider | FlyoutAction::BrightnessSlider => {}
+        FlyoutAction::ToggleDnd => {
+            let next_dnd = {
+                let mut g = flyout_lock().lock();
+                g.dnd_enabled = !g.dnd_enabled;
+                g.dnd_enabled
+            };
+            if let Some(w) = worker {
+                w.send(SysCmd::SetDnd(next_dnd));
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::ClearNotifications => {
+            {
+                let mut g = flyout_lock().lock();
+                g.notifications.clear();
+                g.anim.scroll_y.snap_to(0.0);
+                g.scroll_max = 0.0;
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::ClearNotifications);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::DismissNotification { id, winrt_id } => {
+            {
+                let mut g = flyout_lock().lock();
+                g.notifications.retain(|n| n.id != id);
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::DismissNotification { id, winrt_id });
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::CalToggleCollapse => {
+            let (smooth, snap_geom) = {
+                let mut g = flyout_lock().lock();
+                g.calendar_collapsed = !g.calendar_collapsed;
+                let tgt = if g.calendar_collapsed { 0.0 } else { 1.0 };
+                let sm = g.cfg.smooth_animations;
+                if sm {
+                    g.anim.calendar_expand.animate_to(tgt, 200.0);
+                    g.last_anim_tick = Some(Instant::now());
+                    (true, None)
+                } else {
+                    g.anim.calendar_expand.snap_to(tgt);
+                    let s = g.scale;
+                    let w_px = g.width.round() as i32;
+                    let h_px = (calendar_height_dip(tgt) * s).round() as i32;
+                    let new_y = compute_flyout_y(g.anchor_bar_rect, g.position, h_px, s);
+                    g.height = h_px as f32;
+                    g.target_y = new_y;
+                    g.last_applied_y = new_y;
+                    (false, Some((g.target_x, new_y, w_px, h_px)))
+                }
+            };
+            if smooth {
+                start_anim_timer(hwnd);
+            } else if let Some((x, y, w_px, h_px)) = snap_geom {
+                resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
+                unsafe {
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOACTIVATE);
+                }
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::CalPrevMonth => {
+            let mut g = flyout_lock().lock();
+            let (ny, nm) = prev_month(g.cal_year, g.cal_month);
+            g.cal_year = ny;
+            g.cal_month = nm;
+            drop(g);
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::CalNextMonth => {
+            let mut g = flyout_lock().lock();
+            let (ny, nm) = next_month(g.cal_year, g.cal_month);
+            g.cal_year = ny;
+            g.cal_month = nm;
+            drop(g);
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::CalToday => {
+            let lt = unsafe { GetLocalTime() };
+            let mut g = flyout_lock().lock();
+            g.cal_year = lt.wYear as i32;
+            g.cal_month = lt.wMonth as u32;
+            drop(g);
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::FocusStepMins(delta) => {
+            let mut g = flyout_lock().lock();
+            g.focus_timer.step_mins(delta);
+            drop(g);
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::FocusToggle => {
+            let mut g = flyout_lock().lock();
+            g.focus_timer.toggle();
+            drop(g);
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::FocusReset => {
+            let mut g = flyout_lock().lock();
+            g.focus_timer.reset();
+            drop(g);
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::FocusWindow(target_hwnd) => {
+            hide_flyout();
+            window_tracker::activate_or_toggle_window(target_hwnd, false, false);
+        }
+        FlyoutAction::CloseWindow(target_hwnd) => {
+            window_tracker::close_window(target_hwnd);
+            unsafe {
+                let _ = PostMessageW(
+                    bar_hwnd,
+                    WM_APP_FLYOUT_COMMAND,
+                    WPARAM(CMD_REFRESH_WINDOWS),
+                    LPARAM(0),
+                );
+            }
+        }
+        FlyoutAction::DesktopPrev => {
+            hide_flyout();
+            send_win_ctrl_key(0x25); // VK_LEFT
+        }
+        FlyoutAction::DesktopNext => {
+            hide_flyout();
+            send_win_ctrl_key(0x27); // VK_RIGHT
+        }
+        FlyoutAction::DesktopNew => {
+            hide_flyout();
+            send_win_ctrl_key(0x44); // 'D'
+        }
+        FlyoutAction::LaunchGroupNew(key) => {
+            let target = {
+                let g = flyout_lock().lock();
+                g.items
+                    .iter()
+                    .find(|i| i.key == key)
+                    .and_then(|i| {
+                        i.pinned
+                            .as_ref()
+                            .map(|p| (p.target.clone(), p.args.clone()))
+                            .or_else(|| {
+                                i.windows
+                                    .first()
+                                    .map(|w| (w.exe_path.clone(), String::new()))
+                            })
+                    })
+            };
+            hide_flyout();
+            if let Some((t, a)) = target {
+                crate::win_util::launch_app(&t, &a, &cfg);
+            }
+        }
+        FlyoutAction::SelectKeyboard(hkl) => {
+            hide_flyout();
+            sys_info::switch_keyboard_layout(hkl);
+        }
+        FlyoutAction::ActivateTrayApp(entry) => {
+            let mut cursor = POINT::default();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
+            }
+            hide_flyout();
+            if let Some(t) = tray {
+                let _ = t.dispatch_click(bar_hwnd, &entry, TrayClickKind::Left, cursor);
+            } else {
+                sys_info::activate_tray_app(entry.running_pid, &entry.exe_path);
+            }
+        }
+    }
+}
+
+fn handle_tray_right_click(hwnd: HWND, x: f32, y: f32) {
+    let (entry_opt, tray, bar_hwnd, preset, sys_mode, mut prefs) = {
+        let g = flyout_lock().lock();
+        if !matches!(g.kind, FlyoutKind::TrayOverflow) {
+            return;
+        }
+        let ent = g
+            .tray_icon_rects
+            .iter()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, e)| e.clone());
+        (
+            ent,
+            g.tray.clone(),
+            g.bar_hwnd,
+            g.active_preset,
+            g.palette.mode,
+            g.tray_prefs.clone(),
+        )
+    };
+
+    let mut cursor = POINT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
+    }
+
+    // Right-click on empty space inside TrayOverflow: tiny 1-item menu for native Windows tray.
+    let Some(entry) = entry_opt else {
+        const ID_NATIVE_EMPTY: usize = 10;
+        let (_, accent_rgb) = crate::win_util::read_system_theme_and_accent();
+        let items = [MenuItem::action(ID_NATIVE_EMPTY, "Open native Windows tray").with_glyph("\u{E70E}")];
+        {
+            flyout_lock().lock().in_context_menu = true;
+        }
+        let choice = unsafe {
+            show_popup_menu(
+                hwnd,
+                cursor,
+                MenuAlign::BottomLeft,
+                preset,
+                sys_mode,
+                accent_rgb,
+                &items,
+            )
+        };
+        {
+            flyout_lock().lock().in_context_menu = false;
+        }
+        if choice == Some(ID_NATIVE_EMPTY) {
+            hide_flyout();
+            unsafe {
+                let _ = PostMessageW(
+                    bar_hwnd,
+                    WM_APP_FLYOUT_COMMAND,
+                    WPARAM(CMD_PEEK_NATIVE_TRAY),
+                    LPARAM(0),
+                );
+            }
+        }
+        return;
+    };
+
+    let Some(t) = tray else {
+        return;
+    };
+
+    let shift_held = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0 };
+    let menu_entry = if shift_held {
+        entry
+    } else if entry.source == rust_taskbar::model::TrayEntrySource::Server {
+        {
+            let mut g = flyout_lock().lock();
+            g.in_context_menu = true;
+            g.tray_menu_owner_pid = entry.running_pid;
+            g.tray_menu_started = Some(Instant::now());
+        }
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_TRAY_MENU_WATCH, 120, None);
+        }
+        let _ = t.dispatch_click(bar_hwnd, &entry, TrayClickKind::Right, cursor);
+        return;
+    } else {
+        match t.dispatch_click(bar_hwnd, &entry, TrayClickKind::Right, cursor) {
+            TrayClickOutcome::Handled => {
+                hide_flyout();
+                return;
+            }
+            TrayClickOutcome::ShowContextMenu(ent) => ent,
+        }
+    };
+
+    let (_, accent_rgb) = crate::win_util::read_system_theme_and_accent();
+    let is_promoted = prefs
+        .is_promoted_override(&menu_entry.key)
+        .unwrap_or(menu_entry.is_promoted);
+    let pin_label = if is_promoted {
+        "Unpin from taskbar"
+    } else {
+        "Pin to taskbar"
+    };
+
+    const ID_OPEN: usize = 1;
+    const ID_PIN: usize = 2;
+    const ID_NATIVE: usize = 3;
+    const ID_QUIT: usize = 4;
+
+    let items = [
+        MenuItem::header(menu_entry.name.clone()),
+        MenuItem::separator(),
+        MenuItem::action(ID_OPEN, "Open / Restore").with_glyph("\u{E8A7}"),
+        MenuItem::action(ID_PIN, pin_label).with_glyph("\u{E718}"),
+        MenuItem::action(ID_NATIVE, "Open native tray").with_glyph("\u{E70E}"),
+        MenuItem::separator(),
+        MenuItem::action(ID_QUIT, "Quit")
+            .with_glyph("\u{E711}")
+            .with_danger(true),
+    ];
+
+    {
+        flyout_lock().lock().in_context_menu = true;
+    }
+    let choice = unsafe {
+        show_popup_menu(
+            hwnd,
+            cursor,
+            MenuAlign::BottomLeft,
+            preset,
+            sys_mode,
+            accent_rgb,
+            &items,
+        )
+    };
+    {
+        flyout_lock().lock().in_context_menu = false;
+    }
+
+    match choice {
+        Some(ID_OPEN) => {
+            hide_flyout();
+            let _ = t.dispatch_click(bar_hwnd, &menu_entry, TrayClickKind::Left, cursor);
+        }
+        Some(ID_PIN) => {
+            prefs.set_promoted(&menu_entry.key, !is_promoted);
+            save_tray_prefs(&prefs);
+            {
+                flyout_lock().lock().tray_prefs = prefs;
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    bar_hwnd,
+                    WM_APP_FLYOUT_COMMAND,
+                    WPARAM(CMD_TRAY_PREFS_CHANGED),
+                    LPARAM(0),
+                );
+            }
+            on_flyout_tray_updated();
+        }
+        Some(ID_NATIVE) => {
+            hide_flyout();
+            unsafe {
+                let _ = PostMessageW(
+                    bar_hwnd,
+                    WM_APP_FLYOUT_COMMAND,
+                    WPARAM(CMD_PEEK_NATIVE_TRAY),
+                    LPARAM(0),
+                );
+            }
+        }
+        Some(ID_QUIT) => {
+            TrayManager::close_tray_app(menu_entry.running_pid);
+            hide_flyout();
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn flyout_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            let w = (lparam.0 & 0xFFFF) as u32;
+            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            resize_flyout_renderer(w, h);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+            let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            paint_flyout(hwnd);
+            let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let in_menu = flyout_lock().lock().in_context_menu;
+                if !in_menu {
+                    hide_flyout();
+                }
+            } else {
+                {
+                    let mut g = flyout_lock().lock();
+                    g.in_context_menu = false;
+                    g.tray_menu_owner_pid = None;
+                    g.tray_menu_started = None;
+                }
+                let _ = KillTimer(hwnd, TIMER_TRAY_MENU_WATCH);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == 0x1B {
+                // VK_ESCAPE
+                hide_flyout();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_FLYOUT_TICK => {
+                    let cal_vis = {
+                        let g = flyout_lock().lock();
+                        g.visible && matches!(g.kind, FlyoutKind::Calendar)
+                    };
+                    if cal_vis {
+                        invalidate_flyout(hwnd);
+                    }
+                }
+                TIMER_ANIM => {
+                    step_animations(hwnd);
+                }
+                TIMER_IDLE_TRIM => {
+                    let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
+                    if release_flyout_renderer_if_hidden() {
+                        trim_working_set();
+                    }
+                }
+                TIMER_TRAY_MENU_WATCH => {
+                    let (started, owner_pid, bar_hwnd, bar_rc, vis, in_menu) = {
+                        let g = flyout_lock().lock();
+                        (
+                            g.tray_menu_started,
+                            g.tray_menu_owner_pid,
+                            g.bar_hwnd,
+                            g.anchor_bar_rect,
+                            g.visible,
+                            g.in_context_menu,
+                        )
+                    };
+                    if !vis || !in_menu {
+                        let _ = KillTimer(hwnd, TIMER_TRAY_MENU_WATCH);
+                        return LRESULT(0);
+                    }
+                    let Some(st) = started else {
+                        let _ = KillTimer(hwnd, TIMER_TRAY_MENU_WATCH);
+                        return LRESULT(0);
+                    };
+                    let elapsed = st.elapsed();
+                    if elapsed > Duration::from_secs(30) {
+                        let _ = KillTimer(hwnd, TIMER_TRAY_MENU_WATCH);
+                        {
+                            let mut g = flyout_lock().lock();
+                            g.in_context_menu = false;
+                            g.tray_menu_owner_pid = None;
+                            g.tray_menu_started = None;
+                        }
+                        return LRESULT(0);
+                    }
+                    if elapsed < Duration::from_millis(450) {
+                        return LRESULT(0);
+                    }
+                    let popup_open = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                        windows::core::PCWSTR(crate::win_util::to_wide("#32768").as_ptr()),
+                        windows::core::PCWSTR::null(),
+                    )
+                    .map(|h| {
+                        !h.0.is_null()
+                            && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool()
+                    })
+                    .unwrap_or(false);
+                    if popup_open {
+                        return LRESULT(0);
+                    }
+                    let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                    let mut fg_pid = 0u32;
+                    if !fg.0.is_null() {
+                        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                            fg,
+                            Some(&mut fg_pid),
+                        );
+                    }
+                    let fg_is_related = fg.0 == hwnd.0
+                        || fg.0 == bar_hwnd.0
+                        || owner_pid.map(|p| p == fg_pid).unwrap_or(false);
+
+                    let mut click_outside = false;
+                    if windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x01) < 0 {
+                        let mut pt = POINT::default();
+                        let mut fly_rc = RECT::default();
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                            hwnd,
+                            &mut fly_rc,
+                        );
+                        let in_fly = pt.x >= fly_rc.left
+                            && pt.x < fly_rc.right
+                            && pt.y >= fly_rc.top
+                            && pt.y < fly_rc.bottom;
+                        let in_bar = pt.x >= bar_rc.left
+                            && pt.x < bar_rc.right
+                            && pt.y >= bar_rc.top
+                            && pt.y < bar_rc.bottom;
+                        if !in_fly && !in_bar {
+                            click_outside = true;
+                        }
+                    }
+
+                    if !fg_is_related || click_outside {
+                        let _ = KillTimer(hwnd, TIMER_TRAY_MENU_WATCH);
+                        hide_flyout();
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let px = pt.x as f32;
+            let py = pt.y as f32;
+
+            enum WheelOutcome {
+                None,
+                Redraw,
+                StartAnim,
+            }
+            let outcome = {
+                let mut g = flyout_lock().lock();
+                if matches!(g.kind, FlyoutKind::Calendar) && g.cal_grid_rect.contains(px, py) {
+                    if delta > 0.0 {
+                        let (ny, nm) = prev_month(g.cal_year, g.cal_month);
+                        g.cal_year = ny;
+                        g.cal_month = nm;
+                    } else if delta < 0.0 {
+                        let (ny, nm) = next_month(g.cal_year, g.cal_month);
+                        g.cal_year = ny;
+                        g.cal_month = nm;
+                    }
+                    WheelOutcome::Redraw
+                } else if g.scroll_max > 0.0 {
+                    let step = -(delta / 120.0) * 48.0 * g.scale;
+                    let target = (g.anim.scroll_y.target + step).clamp(0.0, g.scroll_max);
+                    if g.cfg.smooth_animations {
+                        g.anim.scroll_y.animate_to(target, 140.0);
+                        g.last_anim_tick = Some(Instant::now());
+                        WheelOutcome::StartAnim
+                    } else {
+                        g.anim.scroll_y.snap_to(target);
+                        WheelOutcome::Redraw
+                    }
+                } else {
+                    WheelOutcome::None
+                }
+            };
+            match outcome {
+                WheelOutcome::StartAnim => {
+                    start_anim_timer(hwnd);
+                    invalidate_flyout(hwnd);
+                }
+                WheelOutcome::Redraw => invalidate_flyout(hwnd),
+                WheelOutcome::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let drag = {
+                let mut g = flyout_lock().lock();
+                if !g.tracking_mouse {
+                    g.tracking_mouse = true;
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                g.dragging
+            };
+            if drag != DragSlider::None {
+                handle_slider_drag(x);
+                return LRESULT(0);
+            }
+
+            let (changed, start_anim) = {
+                let mut g = flyout_lock().lock();
+                let hit = g.zones.iter().rposition(|z| z.rect.contains(x, y));
+                let cal_hit = if matches!(g.kind, FlyoutKind::Calendar) {
+                    g.cal_cell_rects.iter().position(|r| r.contains(x, y))
+                } else {
+                    None
+                };
+                let slider_hit = if g.vol_slider_rect.contains(x, y) {
+                    DragSlider::Volume
+                } else if g.bright_slider_rect.contains(x, y) {
+                    DragSlider::Brightness
+                } else {
+                    DragSlider::None
+                };
+                let hover_changed = hit != g.hover_idx;
+                let cal_changed = cal_hit != g.cal_hover_cell;
+                let slider_changed = slider_hit != g.hover_slider;
+                g.hover_idx = hit;
+                g.cal_hover_cell = cal_hit;
+                g.hover_slider = slider_hit;
+
+                let mut anim_now = false;
+                if slider_changed {
+                    let tgt = if slider_hit != DragSlider::None {
+                        1.22
+                    } else {
+                        1.0
+                    };
+                    if g.cfg.smooth_animations {
+                        g.anim.knob_scale.animate_to(tgt, 110.0);
+                        g.last_anim_tick = Some(Instant::now());
+                        anim_now = true;
+                    } else {
+                        g.anim.knob_scale.snap_to(tgt);
+                    }
+                }
+                if hover_changed
+                    && matches!(g.kind, FlyoutKind::QuickSettings)
+                    && g.qs_page == QuickSettingsPage::Main
+                    && g.cfg.smooth_animations
+                {
+                    g.last_anim_tick = Some(Instant::now());
+                    anim_now = true;
+                }
+                (hover_changed || cal_changed || slider_changed, anim_now)
+            };
+            if start_anim {
+                start_anim_timer(hwnd);
+            }
+            if changed {
+                invalidate_flyout(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let start_anim = {
+                let mut g = flyout_lock().lock();
+                g.tracking_mouse = false;
+                g.hover_idx = None;
+                g.cal_hover_cell = None;
+                let was_slider = g.hover_slider != DragSlider::None;
+                g.hover_slider = DragSlider::None;
+                if g.dragging == DragSlider::None && was_slider && g.cfg.smooth_animations {
+                    g.anim.knob_scale.animate_to(1.0, 110.0);
+                    g.last_anim_tick = Some(Instant::now());
+                    true
+                } else if g.dragging == DragSlider::None {
+                    g.anim.knob_scale.snap_to(1.0);
+                    false
+                } else {
+                    false
+                }
+            };
+            if start_anim {
+                start_anim_timer(hwnd);
+            }
+            invalidate_flyout(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let (matched, expand_knob) = {
+                let mut g = flyout_lock().lock();
+                let found = g
+                    .zones
+                    .iter()
+                    .rev()
+                    .find(|z| z.rect.contains(x, y))
+                    .map(|z| z.action.clone());
+                let mut expand = false;
+                match found {
+                    Some(FlyoutAction::VolumeSlider) => {
+                        g.dragging = DragSlider::Volume;
+                        expand = true;
+                    }
+                    Some(FlyoutAction::BrightnessSlider) => {
+                        g.dragging = DragSlider::Brightness;
+                        expand = true;
+                    }
+                    Some(FlyoutAction::AppSessionSlider(pid)) => {
+                        g.dragging = DragSlider::AppSession(pid);
+                        expand = true;
+                    }
+                    _ => {}
+                }
+                if expand {
+                    if g.cfg.smooth_animations {
+                        g.anim.knob_scale.animate_to(1.22, 90.0);
+                        g.last_anim_tick = Some(Instant::now());
+                    } else {
+                        g.anim.knob_scale.snap_to(1.22);
+                    }
+                }
+                (found, expand && g.cfg.smooth_animations)
+            };
+            if expand_knob {
+                start_anim_timer(hwnd);
+            }
+            match matched {
+                Some(FlyoutAction::VolumeSlider)
+                | Some(FlyoutAction::BrightnessSlider)
+                | Some(FlyoutAction::AppSessionSlider(_)) => {
+                    SetCapture(hwnd);
+                    handle_slider_drag(x);
+                }
+                Some(act) => execute_flyout_action(act),
+                None => {}
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let found = {
+                let g = flyout_lock().lock();
+                if matches!(g.kind, FlyoutKind::TrayOverflow) {
+                    g.tray_icon_rects
+                        .iter()
+                        .find(|(r, _)| r.contains(x, y))
+                        .map(|(_, e)| (e.clone(), g.tray.clone(), g.bar_hwnd))
+                } else {
+                    None
+                }
+            };
+            if let Some((entry, Some(tray), bar_hwnd)) = found {
+                let mut cursor = POINT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
+                hide_flyout();
+                let _ = tray.dispatch_click(bar_hwnd, &entry, TrayClickKind::DoubleLeft, cursor);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (was_dragging, worker, start_anim) = {
+                let mut g = flyout_lock().lock();
+                let d = g.dragging != DragSlider::None;
+                g.dragging = DragSlider::None;
+                let mut anim_now = false;
+                if d {
+                    let tgt = if g.hover_slider != DragSlider::None {
+                        1.22
+                    } else {
+                        1.0
+                    };
+                    if g.cfg.smooth_animations {
+                        g.anim.knob_scale.animate_to(tgt, 110.0);
+                        g.last_anim_tick = Some(Instant::now());
+                        anim_now = true;
+                    } else {
+                        g.anim.knob_scale.snap_to(tgt);
+                    }
+                }
+                (d, g.worker.clone(), anim_now)
+            };
+            if was_dragging {
+                let _ = ReleaseCapture();
+                if let Some(w) = worker {
+                    w.send(SysCmd::FlushSliders);
+                }
+                if start_anim {
+                    start_anim_timer(hwnd);
+                }
+                invalidate_flyout(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            handle_tray_right_click(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_DESTROY => LRESULT(0),
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-activating Acrylic Volume / Brightness OSD HUD
+// ---------------------------------------------------------------------------
+
+struct OsdState {
+    hwnd: HWND,
+    palette: TaskbarPalette,
+    scale: f32,
+    glyph: &'static str,
+    label: String,
+    percent: u8,
+    recreate_retry_pending: bool,
+    renderer: Option<D2dRenderer>,
+}
+
+unsafe impl Send for OsdState {}
+
+static OSD_STATE: OnceLock<Mutex<OsdState>> = OnceLock::new();
+
+fn osd_lock() -> &'static Mutex<OsdState> {
+    OSD_STATE.get_or_init(|| {
+        Mutex::new(OsdState {
+            hwnd: HWND::default(),
+            palette: TaskbarPalette::for_mode(
+                ThemeMode::Dark,
+                rust_taskbar::theme::DEFAULT_ACCENT_RGB,
+            ),
+            scale: 1.0,
+            glyph: "\u{E767}",
+            label: "50%".to_string(),
+            percent: 50,
+            recreate_retry_pending: false,
+            renderer: None,
+        })
+    })
+}
+
+pub fn create_osd_window(palette: TaskbarPalette) -> HWND {
+    let class_w = to_wide("RustTaskbarOsdClass");
+    let title_w = to_wide("RustTaskbarOsd");
+    unsafe {
+        let hinst = module_handle();
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(osd_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(class_w.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            220,
+            52,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+
+        apply_acrylic_backdrop(
+            hwnd,
+            palette.mode,
+            palette.backdrop,
+            true,
+            palette.dwm_border_colorref,
+        );
+        apply_pill_window_region(hwnd, 224, 52);
+        let renderer = D2dRenderer::new(hwnd).ok();
+        let mut g = osd_lock().lock();
+        g.hwnd = hwnd;
+        g.palette = palette;
+        g.renderer = renderer;
+        hwnd
+    }
+}
+
+pub fn show_volume_osd(
+    anchor_bar_rect: RECT,
+    pos: TaskbarPosition,
+    scale: f32,
+    palette: TaskbarPalette,
+    glyph: &'static str,
+    percent: u8,
+    muted: bool,
+) {
+    let s = scale.max(0.75);
+    let w_px = (224.0 * s).round() as i32;
+    let h_px = (52.0 * s).round() as i32;
+    let x = anchor_bar_rect.left + ((anchor_bar_rect.right - anchor_bar_rect.left) - w_px) / 2;
+    let y = match pos {
+        TaskbarPosition::Bottom => anchor_bar_rect.top - h_px - (18.0 * s).round() as i32,
+        TaskbarPosition::Top => anchor_bar_rect.bottom + (18.0 * s).round() as i32,
+    };
+
+    let hwnd = {
+        let mut g = osd_lock().lock();
+        g.palette = palette;
+        g.scale = s;
+        g.glyph = glyph;
+        g.percent = if muted { 0 } else { percent.min(100) };
+        g.label = if muted {
+            "Muted".to_string()
+        } else {
+            format!("{percent}%")
+        };
+        g.recreate_retry_pending = false;
+        g.hwnd
+    };
+    resize_osd_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
+
+    if hwnd.0.is_null() {
+        return;
+    }
+    apply_acrylic_backdrop(
+        hwnd,
+        palette.mode,
+        palette.backdrop,
+        true,
+        palette.dwm_border_colorref,
+    );
+    apply_pill_window_region(hwnd, w_px, h_px);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w_px,
+            h_px,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = SetTimer(hwnd, TIMER_OSD_HIDE, 1500, None);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+unsafe extern "system" fn osd_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+            let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            let (mut renderer, pal, s, glyph, label, pct, prev_retry) = {
+                let mut g = osd_lock().lock();
+                let Some(r) = g.renderer.take() else {
+                    let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                    return LRESULT(0);
+                };
+                (
+                    r,
+                    g.palette,
+                    g.scale,
+                    g.glyph,
+                    g.label.clone(),
+                    g.percent,
+                    g.recreate_retry_pending,
+                )
+            };
+            let w = (224.0 * s).round();
+            let h = (52.0 * s).round();
+            let mut recreated = false;
+            if renderer.begin_draw().is_ok() {
+                renderer.set_use_squircles(pal.use_squircles);
+                renderer.clear(Rgba::rgb_u8(0, 0, 0, 0.0));
+                let pill = RectF::new(0.5, 0.5, w - 1.0, h - 1.0);
+                renderer.draw_liquid_glass_panel(
+                    pill,
+                    pill.h * 0.5,
+                    pal.flyout_top,
+                    pal.flyout_bot,
+                    pal.sheen_top,
+                    pal.rim_top,
+                    pal.rim_mid,
+                    pal.rim_bot,
+                );
+                renderer.draw_text(
+                    glyph,
+                    RectF::new(14.0 * s, 0.0, 26.0 * s, h),
+                    16.0 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    pal.text,
+                    false,
+                );
+                let track = RectF::new(46.0 * s, 0.0, w - 102.0 * s, h);
+                draw_slider(&renderer, track, pct as f32 / 100.0, 1.0, &pal, s);
+                renderer.draw_text(
+                    &label,
+                    RectF::new(w - 52.0 * s, 0.0, 40.0 * s, h),
+                    12.0 * s,
+                    FontKind::SemiBold,
+                    Align::Right,
+                    pal.text,
+                    false,
+                );
+                recreated = renderer.end_draw().unwrap_or(false);
+            }
+            let need_repaint = {
+                let mut g = osd_lock().lock();
+                g.renderer = Some(renderer);
+                if recreated {
+                    if !prev_retry {
+                        g.recreate_retry_pending = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    g.recreate_retry_pending = false;
+                    false
+                }
+            };
+            let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+            if need_repaint {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_OSD_HIDE {
+                let _ = KillTimer(hwnd, TIMER_OSD_HIDE);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                release_osd_renderer();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

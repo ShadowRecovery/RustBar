@@ -1,0 +1,456 @@
+use rust_taskbar::config::canonical_app_key;
+use rust_taskbar::model::WindowEntry;
+use std::collections::HashSet;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PostMessageW, RegisterShellHookWindow, SendNotifyMessageW, ShowWindow,
+    EVENT_MAX, EVENT_MIN, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE,
+    GW_OWNER, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+};
+
+const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
+
+static NOTIFY_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static NOTIFY_MSG_ID: AtomicU32 = AtomicU32::new(0);
+static NATIVE_TRAY_MSG_ID: AtomicU32 = AtomicU32::new(0);
+static FULLSCREEN_MSG_ID: AtomicU32 = AtomicU32::new(0);
+static DIRTY_PENDING: AtomicBool = AtomicBool::new(false);
+static NATIVE_TRAY_PENDING: AtomicBool = AtomicBool::new(false);
+static FULLSCREEN_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn clear_dirty_flag() {
+    DIRTY_PENDING.store(false, Ordering::SeqCst);
+}
+
+#[allow(dead_code)]
+pub fn clear_fullscreen_flag() {
+    FULLSCREEN_PENDING.store(false, Ordering::SeqCst);
+}
+
+#[allow(dead_code)]
+pub fn clear_native_tray_flag() {
+    NATIVE_TRAY_PENDING.store(false, Ordering::SeqCst);
+}
+
+fn is_native_tray_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Shell_TrayWnd" | "System_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != 0 || hwnd.0.is_null() {
+        return;
+    }
+    let notify_hwnd_raw = NOTIFY_HWND_RAW.load(Ordering::Acquire);
+    if notify_hwnd_raw == 0 {
+        return;
+    }
+    let notify_hwnd = HWND(notify_hwnd_raw as *mut _);
+
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if hwnd == GetForegroundWindow() {
+            let fullscreen_msg = FULLSCREEN_MSG_ID.load(Ordering::Acquire);
+            if fullscreen_msg != 0 && !FULLSCREEN_PENDING.swap(true, Ordering::SeqCst) {
+                let _ = PostMessageW(notify_hwnd, fullscreen_msg, WPARAM(0), LPARAM(0));
+            }
+        }
+        return;
+    }
+
+    if event == EVENT_OBJECT_SHOW {
+        let native_tray_msg = NATIVE_TRAY_MSG_ID.load(Ordering::Acquire);
+        if native_tray_msg != 0 {
+            let mut cls_buf = [0u16; 64];
+            let clen = GetClassNameW(hwnd, &mut cls_buf);
+            let cls = String::from_utf16_lossy(&cls_buf[..clen.max(0) as usize]);
+            if is_native_tray_class(&cls) && !NATIVE_TRAY_PENDING.swap(true, Ordering::SeqCst) {
+                let _ = PostMessageW(notify_hwnd, native_tray_msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    if event == EVENT_SYSTEM_FOREGROUND {
+        let fullscreen_msg = FULLSCREEN_MSG_ID.load(Ordering::Acquire);
+        if fullscreen_msg != 0 && !FULLSCREEN_PENDING.swap(true, Ordering::SeqCst) {
+            let _ = PostMessageW(notify_hwnd, fullscreen_msg, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    let relevant = matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND
+            | EVENT_OBJECT_CREATE
+            | EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_NAMECHANGE
+            | EVENT_SYSTEM_MINIMIZESTART
+            | EVENT_SYSTEM_MINIMIZEEND
+            | EVENT_OBJECT_CLOAKED
+            | EVENT_OBJECT_UNCLOAKED
+    );
+    if !relevant {
+        return;
+    }
+    let notify_msg = NOTIFY_MSG_ID.load(Ordering::Acquire);
+    if notify_msg != 0 && !DIRTY_PENDING.swap(true, Ordering::SeqCst) {
+        let _ = PostMessageW(notify_hwnd, notify_msg, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub struct WinEventWatcher {
+    hook: HWINEVENTHOOK,
+}
+
+impl WinEventWatcher {
+    pub fn start_with_events(
+        notify_hwnd: HWND,
+        notify_msg: u32,
+        native_tray_msg: u32,
+        fullscreen_msg: u32,
+    ) -> Self {
+        NOTIFY_MSG_ID.store(notify_msg, Ordering::Release);
+        NATIVE_TRAY_MSG_ID.store(native_tray_msg, Ordering::Release);
+        FULLSCREEN_MSG_ID.store(fullscreen_msg, Ordering::Release);
+        DIRTY_PENDING.store(false, Ordering::SeqCst);
+        NATIVE_TRAY_PENDING.store(false, Ordering::SeqCst);
+        FULLSCREEN_PENDING.store(false, Ordering::SeqCst);
+        NOTIFY_HWND_RAW.store(notify_hwnd.0 as isize, Ordering::Release);
+        unsafe {
+            let _ = RegisterShellHookWindow(notify_hwnd);
+            let hook = SetWinEventHook(
+                EVENT_MIN,
+                EVENT_MAX,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            Self { hook }
+        }
+    }
+}
+
+impl Drop for WinEventWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hook.is_invalid() {
+                let _ = UnhookWinEvent(self.hook);
+            }
+        }
+        NOTIFY_HWND_RAW.store(0, Ordering::Release);
+        NOTIFY_MSG_ID.store(0, Ordering::Release);
+        NATIVE_TRAY_MSG_ID.store(0, Ordering::Release);
+        FULLSCREEN_MSG_ID.store(0, Ordering::Release);
+        DIRTY_PENDING.store(false, Ordering::SeqCst);
+        NATIVE_TRAY_PENDING.store(false, Ordering::SeqCst);
+        FULLSCREEN_PENDING.store(false, Ordering::SeqCst);
+    }
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn query_process_exe(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let handle = OwnedHandle(raw);
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        if ok && len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+}
+
+struct UwpChildCtx {
+    host_pid: u32,
+    found: Option<(u32, String)>,
+}
+
+unsafe extern "system" fn uwp_child_cb(child: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut UwpChildCtx);
+    let mut child_pid = 0u32;
+    GetWindowThreadProcessId(child, Some(&mut child_pid));
+    if child_pid == 0 || child_pid == ctx.host_pid {
+        return BOOL(1);
+    }
+    let mut cls_buf = [0u16; 64];
+    let clen = GetClassNameW(child, &mut cls_buf);
+    let cls = String::from_utf16_lossy(&cls_buf[..clen.max(0) as usize]);
+    if cls == "Windows.UI.Core.CoreWindow" {
+        let exe = query_process_exe(child_pid);
+        if !exe.is_empty() {
+            ctx.found = Some((child_pid, exe));
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+fn resolve_uwp_child_exe(hwnd: HWND, host_pid: u32) -> Option<(u32, String)> {
+    let mut ctx = UwpChildCtx {
+        host_pid,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumChildWindows(hwnd, Some(uwp_child_cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
+unsafe fn should_include_window(hwnd: HWND, own_pid: u32) -> Option<(u32, String, String)> {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 || pid == own_pid {
+        return None;
+    }
+
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut _ as *mut _,
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return None;
+    }
+
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return None;
+    }
+    let has_appwindow = (ex_style & WS_EX_APPWINDOW.0) != 0;
+    let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+    if !owner.0.is_null() && !has_appwindow {
+        return None;
+    }
+
+    let mut cls_buf = [0u16; 96];
+    let clen = GetClassNameW(hwnd, &mut cls_buf);
+    let cls = String::from_utf16_lossy(&cls_buf[..clen.max(0) as usize]);
+    if matches!(
+        cls.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "System_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "Xaml_WindowedPopupClass"
+    ) {
+        return None;
+    }
+
+    let tlen = GetWindowTextLengthW(hwnd);
+    if tlen <= 0 {
+        return None;
+    }
+    let mut tbuf = vec![0u16; (tlen + 1) as usize];
+    let got = GetWindowTextW(hwnd, &mut tbuf);
+    if got <= 0 {
+        return None;
+    }
+    let title = String::from_utf16_lossy(&tbuf[..got as usize])
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+
+    Some((pid, cls, title))
+}
+
+struct EnumCtx {
+    own_pid: u32,
+    fg_hwnd: isize,
+    flashing: HashSet<isize>,
+    entries: Vec<WindowEntry>,
+}
+
+unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut EnumCtx);
+    if let Some((mut pid, cls, title)) = should_include_window(hwnd, ctx.own_pid) {
+        let mut exe_path = query_process_exe(pid);
+        let mut app_key = canonical_app_key(&exe_path, None);
+        if cls == "ApplicationFrameWindow" {
+            let resolved = resolve_uwp_child_exe(hwnd, pid).and_then(|(child_pid, child_exe)| {
+                let key = canonical_app_key(&child_exe, None);
+                if !key.is_empty() && key != "uwp-frame" {
+                    Some((child_pid, child_exe, key))
+                } else {
+                    None
+                }
+            });
+            if let Some((child_pid, child_exe, child_key)) = resolved {
+                pid = child_pid;
+                exe_path = child_exe;
+                app_key = child_key;
+            } else {
+                let low_title = title.to_ascii_lowercase();
+                if low_title.contains("settings") {
+                    app_key = "settings".to_string();
+                } else if low_title.contains("terminal") {
+                    app_key = "wt".to_string();
+                } else {
+                    app_key = format!("uwp:{low_title}");
+                }
+            }
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let hwnd_raw = hwnd.0 as isize;
+        ctx.entries.push(WindowEntry {
+            hwnd: hwnd_raw,
+            pid,
+            title,
+            exe_path,
+            app_key,
+            is_minimized: IsIconic(hwnd).as_bool(),
+            is_active: hwnd_raw == ctx.fg_hwnd,
+            is_flashing: ctx.flashing.contains(&hwnd_raw),
+            monitor_id: hmon.0 as isize,
+        });
+    }
+    BOOL(1)
+}
+
+pub fn enumerate_taskbar_windows(
+    own_pid: u32,
+    flashing: &HashSet<isize>,
+) -> Vec<WindowEntry> {
+    let fg = unsafe { GetForegroundWindow().0 as isize };
+    let mut ctx = EnumCtx {
+        own_pid,
+        fg_hwnd: fg,
+        flashing: flashing.clone(),
+        entries: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.entries
+}
+
+pub fn activate_or_toggle_window(
+    hwnd_raw: isize,
+    toggle_minimize_if_active: bool,
+    was_active: bool,
+) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        if toggle_minimize_if_active
+            && !IsIconic(hwnd).as_bool()
+            && (was_active || fg.0 == hwnd.0)
+        {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        crate::win_util::force_foreground(hwnd);
+    }
+}
+
+pub fn close_window(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let _ = SendNotifyMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn toggle_show_desktop(windows: &[WindowEntry], show_desktop_active: &mut bool) {
+    let mut any_visible = false;
+    for w in windows {
+        let hwnd = HWND(w.hwnd as *mut _);
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                any_visible = true;
+                break;
+            }
+        }
+    }
+
+    if any_visible {
+        for w in windows {
+            let hwnd = HWND(w.hwnd as *mut _);
+            unsafe {
+                if !IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+            }
+        }
+        *show_desktop_active = true;
+    } else {
+        for w in windows.iter().rev() {
+            let hwnd = HWND(w.hwnd as *mut _);
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+            }
+        }
+        *show_desktop_active = false;
+    }
+}
