@@ -6,13 +6,15 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
-    APPBARDATA,
+    SHAppBarMessage, SHQueryUserNotificationState, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS,
+    ABM_REMOVE, ABM_SETPOS, APPBARDATA, QUNS_APP, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
@@ -347,8 +349,17 @@ impl Drop for AppBarRegistration {
     }
 }
 
+/// Returns `true` when Windows reports an exclusive Direct3D/Vulkan fullscreen presentation.
+#[allow(dead_code)]
+pub fn is_any_d3d_fullscreen() -> bool {
+    matches!(
+        unsafe { SHQueryUserNotificationState() },
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
+    )
+}
+
 /// Returns `true` when the foreground window covers the entire monitor (e.g. fullscreen game/video),
-/// ignoring desktop shell surfaces (`Progman`, `WorkerW`) and our own process.
+/// ignoring desktop shell surfaces (`Progman`, `WorkerW`, native trays) and our own process.
 pub fn is_foreground_fullscreen_on_monitor(mon: RECT, own_pid: u32) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -365,15 +376,49 @@ pub fn is_foreground_fullscreen_on_monitor(mon: RECT, own_pid: u32) -> bool {
         let cls = String::from_utf16_lossy(&cls_buf[..clen.max(0) as usize]);
         if matches!(
             cls.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "System_TrayWnd"
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "System_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
         ) {
             return false;
         }
 
-        let mut rc = RECT::default();
-        if GetWindowRect(fg, &mut rc).is_err() {
+        // Only lower the bar on the monitor that actually hosts the foreground window.
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() || !rect_eq(mi.rcMonitor, mon) {
             return false;
         }
-        rc.left <= mon.left && rc.top <= mon.top && rc.right >= mon.right && rc.bottom >= mon.bottom
+
+        // Catch exclusive Direct3D/Vulkan fullscreen games including stretched non-native resolutions.
+        if matches!(
+            SHQueryUserNotificationState(),
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_APP)
+        ) {
+            return true;
+        }
+
+        // Use DWM extended frame bounds to exclude Windows 11's invisible 7px shadow frame so
+        // ordinary maximized desktop windows never trigger false fullscreen hiding.
+        let mut rc = RECT::default();
+        let got_dwm = DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut _ as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got_dwm && GetWindowRect(fg, &mut rc).is_err() {
+            return false;
+        }
+        rc.left <= mon.left + 1
+            && rc.top <= mon.top + 1
+            && rc.right >= mon.right - 1
+            && rc.bottom >= mon.bottom - 1
     }
 }

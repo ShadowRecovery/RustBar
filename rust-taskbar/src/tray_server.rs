@@ -138,6 +138,7 @@ struct ServerIconRecord {
     guid: Option<[u8; 16]>,
     icon_revision: u64,
     icon_cache_key: Option<String>,
+    last_balloon: Option<(String, String)>,
 }
 
 struct ServerState {
@@ -487,6 +488,7 @@ impl TrayServer {
                             guid: None,
                             icon_revision: 0,
                             icon_cache_key: None,
+                            last_balloon: None,
                         }
                     });
 
@@ -525,15 +527,21 @@ impl TrayServer {
                     if (data.flags & NIF_INFO) != 0 {
                         let title = data.info_title.unwrap_or_default();
                         let body = data.info.unwrap_or_default();
-                        if !title.is_empty() || !body.is_empty() {
-                            let app_name = if !rec.name.is_empty() {
-                                rec.name.clone()
-                            } else if !rec.tooltip.is_empty() {
-                                rec.tooltip.clone()
-                            } else {
-                                "System Tray".to_string()
-                            };
-                            emit_balloon = Some((app_name, title, body));
+                        if title.is_empty() && body.is_empty() {
+                            rec.last_balloon = None;
+                        } else {
+                            let pair = (title, body);
+                            if rec.last_balloon.as_ref() != Some(&pair) {
+                                let app_name = if !rec.name.is_empty() {
+                                    rec.name.clone()
+                                } else if !rec.tooltip.is_empty() {
+                                    rec.tooltip.clone()
+                                } else {
+                                    "System Tray".to_string()
+                                };
+                                emit_balloon = Some((app_name, pair.0.clone(), pair.1.clone()));
+                                rec.last_balloon = Some(pair);
+                            }
                         }
                     }
                 }

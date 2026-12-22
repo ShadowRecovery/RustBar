@@ -1,17 +1,18 @@
 use crate::appbar::{
     ensure_native_taskbars_hidden, ensure_native_taskbars_restored, enumerate_monitors,
-    hide_native_taskbars, is_foreground_fullscreen_on_monitor, AppBarRegistration, MonitorRect,
-    NativeTaskbarGuard,
+    hide_native_taskbars, is_foreground_fullscreen_on_monitor,
+    AppBarRegistration, MonitorRect, NativeTaskbarGuard,
 };
 use crate::d2d::{Align, D2dRenderer, FontKind};
 use crate::flyouts::{
-    create_flyout_window, create_osd_window, draw_vector_battery, hide_flyout,
+    alt_tab_cancel, alt_tab_commit, alt_tab_nav, alt_tab_step, create_flyout_window,
+    create_osd_window, draw_vector_battery, hide_flyout, is_any_flyout_visible,
     is_flyout_visible_kind, notification_badge_status, notify_flyout_icon_ready,
     on_flyout_notifs_updated, on_flyout_sys_updated, on_flyout_tray_updated,
     refresh_flyout_windows, show_volume_osd, tick_background_focus_timer, toggle_flyout,
-    update_flyout_theme, FlyoutKind, CMD_OPEN_CONFIG, CMD_PEEK_NATIVE_TRAY,
-    CMD_REFRESH_WINDOWS, CMD_RELOAD_PINS, CMD_RESTORE_AND_EXIT, CMD_THEME_CHANGED,
-    CMD_TOGGLE_ALIGNMENT, CMD_TRAY_PREFS_CHANGED, WM_APP_FLYOUT_COMMAND,
+    update_flyout_theme, FlyoutKind, CMD_OPEN_CONFIG, CMD_PEEK_NATIVE_TRAY, CMD_REFRESH_WINDOWS,
+    CMD_RELOAD_PINS, CMD_RESTORE_AND_EXIT, CMD_THEME_CHANGED, CMD_TOGGLE_ALIGNMENT,
+    CMD_TRAY_PREFS_CHANGED, WM_APP_FLYOUT_COMMAND,
 };
 use crate::shell_guardian;
 use crate::sys_info;
@@ -19,17 +20,19 @@ use crate::sys_worker::{
     SysCmd, SysWorkerHandle, WM_APP_NOTIFS_UPDATED, WM_APP_SYNC_BAR_STATUS, WM_APP_SYS_UPDATED,
     WM_APP_TRAY_UPDATED,
 };
+use crate::touchpad_win::restore_native_three_finger_setting;
 use crate::tray::{TrayClickKind, TrayClickOutcome, TrayManager};
 use crate::win_util::{
-    apply_acrylic_backdrop, apply_pill_window_region, enable_dark_win32_menus, launch_app,
-    load_embedded_app_icon, module_handle, read_lnk_aumid, read_system_theme_and_accent,
-    resolve_lnk_target, shell_open, to_wide, toggle_quicksearch_start, trim_working_set,
-    AsyncIconStore,
+    apply_acrylic_backdrop, apply_pill_window_region, enable_dark_win32_menus,
+    inject_dummy_mask_key, launch_app, load_embedded_app_icon, module_handle, read_lnk_aumid,
+    read_system_theme_and_accent, resolve_lnk_target, shell_open, to_wide,
+    toggle_quicksearch_start, trim_working_set, AsyncIconStore, WINLITE_INJECT_TAG,
 };
 use crate::window_tracker::{
     activate_or_toggle_window, clear_dirty_flag, clear_fullscreen_flag, clear_native_tray_flag,
     close_window, enumerate_taskbar_windows, toggle_show_desktop, WinEventWatcher,
 };
+use std::cell::Cell;
 use parking_lot::Mutex;
 use rust_taskbar::config::{
     canonical_app_key_with_args, deduplicate_pins, discover_default_pins_from_dir, load_pinned,
@@ -37,8 +40,8 @@ use rust_taskbar::config::{
     windows_user_pinned_dir, AppAlignment, Config, PinnedApp, TaskbarPosition, TrayMode, TrayPrefs,
 };
 use rust_taskbar::layout::{
-    compute_drag_visual_offsets, compute_pin_drop_index, BarHitTarget, BarLayout, LayoutOptions,
-    RectF,
+    compute_docked_rects, compute_drag_visual_offsets, compute_pin_drop_index, BarHitTarget,
+    BarLayout, LayoutOptions, RectF, RectI,
 };
 use rust_taskbar::model::{
     effective_media_status, format_clock_time, format_media_tooltip, format_short_date,
@@ -51,6 +54,7 @@ use rust_taskbar::theme::{
     WINLITE_CONFIG_BROADCAST_MSG, WINLITE_THEME_BROADCAST_MSG,
 };
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use win_lite_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
@@ -65,27 +69,316 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_RIGHT, VK_RMENU,
+    VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, HHOOK, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
+    LLKHF_INJECTED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_THEMECHANGED: u32 = 0x031A;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const WM_APP_ICON_READY: u32 = WM_APP + 10;
 const WM_APP_WINDOWS_DIRTY: u32 = WM_APP + 11;
 const WM_APP_APPBAR_CB: u32 = WM_APP + 12;
 const WM_APP_NATIVE_TRAY_SHOWN: u32 = WM_APP + 13;
 const WM_APP_FULLSCREEN_CHECK: u32 = WM_APP + 14;
+const WM_APP_TOGGLE_TASKVIEW: u32 = WM_APP + 15;
+const WM_APP_ALTTAB_STEP: u32 = WM_APP + 17;
+const WM_APP_ALTTAB_NAV: u32 = WM_APP + 18;
+const WM_APP_ALTTAB_COMMIT: u32 = WM_APP + 19;
+const WM_APP_ALTTAB_CANCEL: u32 = WM_APP + 20;
+
+thread_local! {
+    static DOCKING_PRIMARY: Cell<bool> = const { Cell::new(false) };
+}
+
+struct DockGuard;
+
+impl DockGuard {
+    fn enter() -> Option<Self> {
+        DOCKING_PRIMARY.with(|c| {
+            if c.get() {
+                None
+            } else {
+                c.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for DockGuard {
+    fn drop(&mut self) {
+        DOCKING_PRIMARY.with(|c| c.set(false));
+    }
+}
+
+fn expected_bar_rect_for_monitor(mon: RECT, pos: TaskbarPosition, bar_h_px: i32) -> RECT {
+    let (bar_i, _) = compute_docked_rects(
+        RectI::new(mon.left, mon.top, mon.right, mon.bottom),
+        pos,
+        bar_h_px,
+    );
+    RECT {
+        left: bar_i.left,
+        top: bar_i.top,
+        right: bar_i.right,
+        bottom: bar_i.bottom,
+    }
+}
+
+#[inline]
+fn rects_equal(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+static TB_BAR_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static TB_KB_HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
+static TB_REPLACE_TASK_VIEW: AtomicBool = AtomicBool::new(true);
+static TB_REPLACE_ALT_TAB: AtomicBool = AtomicBool::new(true);
+static TB_LWIN_DOWN: AtomicBool = AtomicBool::new(false);
+static TB_RWIN_DOWN: AtomicBool = AtomicBool::new(false);
+static TB_LALT_DOWN: AtomicBool = AtomicBool::new(false);
+static TB_RALT_DOWN: AtomicBool = AtomicBool::new(false);
+static TB_WINTAB_SWALLOWED: AtomicBool = AtomicBool::new(false);
+static TB_ALTTAB_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TB_ALTTAB_SWALLOWED: AtomicBool = AtomicBool::new(false);
+
+fn reset_taskview_key_state() {
+    TB_LWIN_DOWN.store(false, Ordering::Release);
+    TB_RWIN_DOWN.store(false, Ordering::Release);
+    TB_LALT_DOWN.store(false, Ordering::Release);
+    TB_RALT_DOWN.store(false, Ordering::Release);
+    TB_WINTAB_SWALLOWED.store(false, Ordering::Release);
+    TB_ALTTAB_ACTIVE.store(false, Ordering::Release);
+    TB_ALTTAB_SWALLOWED.store(false, Ordering::Release);
+}
+
+fn install_taskview_kb_hook() {
+    if TB_KB_HOOK_RAW.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    unsafe {
+        let hinst = module_handle();
+        if let Ok(hhook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(taskbar_ll_keyboard_proc), hinst, 0)
+        {
+            let raw = hhook.0 as isize;
+            if raw != 0
+                && TB_KB_HOOK_RAW
+                    .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                let _ = UnhookWindowsHookEx(hhook);
+            }
+        }
+    }
+}
+
+fn uninstall_taskview_kb_hook() {
+    let raw = TB_KB_HOOK_RAW.swap(0, Ordering::AcqRel);
+    reset_taskview_key_state();
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+        }
+    }
+}
+
+fn sync_taskview_interception(replace_tv: bool, replace_at: bool) {
+    TB_REPLACE_TASK_VIEW.store(replace_tv, Ordering::Release);
+    TB_REPLACE_ALT_TAB.store(replace_at, Ordering::Release);
+    if replace_tv || replace_at {
+        install_taskview_kb_hook();
+    } else {
+        uninstall_taskview_kb_hook();
+    }
+}
+
+unsafe extern "system" fn taskbar_ll_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        if kb.dwExtraInfo != WINLITE_INJECT_TAG {
+            let msg = wparam.0 as u32;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            let bar_raw = TB_BAR_HWND_RAW.load(Ordering::Acquire);
+
+            if kb.vkCode == VK_LWIN.0 as u32 {
+                if is_down || is_up {
+                    TB_LWIN_DOWN.store(is_down, Ordering::Release);
+                }
+            } else if kb.vkCode == VK_RWIN.0 as u32 {
+                if is_down || is_up {
+                    TB_RWIN_DOWN.store(is_down, Ordering::Release);
+                }
+            } else if kb.vkCode == VK_LMENU.0 as u32 || kb.vkCode == VK_RMENU.0 as u32 {
+                if kb.vkCode == VK_LMENU.0 as u32 {
+                    if is_down || is_up {
+                        TB_LALT_DOWN.store(is_down, Ordering::Release);
+                    }
+                } else if is_down || is_up {
+                    TB_RALT_DOWN.store(is_down, Ordering::Release);
+                }
+                if is_up
+                    && TB_ALTTAB_ACTIVE.load(Ordering::Acquire)
+                    && !TB_LALT_DOWN.load(Ordering::Acquire)
+                    && !TB_RALT_DOWN.load(Ordering::Acquire)
+                {
+                    TB_ALTTAB_ACTIVE.store(false, Ordering::Release);
+                    if bar_raw != 0 {
+                        let _ = PostMessageW(
+                            HWND(bar_raw as *mut _),
+                            WM_APP_ALTTAB_COMMIT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            } else if TB_ALTTAB_ACTIVE.load(Ordering::Acquire) {
+                let lalt_async = (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0;
+                let ralt_async = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
+                if !lalt_async && !ralt_async {
+                    TB_LALT_DOWN.store(false, Ordering::Release);
+                    TB_RALT_DOWN.store(false, Ordering::Release);
+                    TB_ALTTAB_ACTIVE.store(false, Ordering::Release);
+                    if bar_raw != 0 {
+                        let _ = PostMessageW(
+                            HWND(bar_raw as *mut _),
+                            WM_APP_ALTTAB_COMMIT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                } else if is_down && kb.vkCode == VK_ESCAPE.0 as u32 {
+                    TB_ALTTAB_ACTIVE.store(false, Ordering::Release);
+                    if bar_raw != 0 {
+                        let _ = PostMessageW(
+                            HWND(bar_raw as *mut _),
+                            WM_APP_ALTTAB_CANCEL,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    return LRESULT(1);
+                } else if is_down {
+                    let nav_dir = if kb.vkCode == VK_LEFT.0 as u32 {
+                        Some(1usize)
+                    } else if kb.vkCode == VK_RIGHT.0 as u32 {
+                        Some(2usize)
+                    } else if kb.vkCode == VK_UP.0 as u32 {
+                        Some(3usize)
+                    } else if kb.vkCode == VK_DOWN.0 as u32 {
+                        Some(4usize)
+                    } else {
+                        None
+                    };
+                    if let Some(dir) = nav_dir {
+                        if bar_raw != 0 {
+                            let _ = PostMessageW(
+                                HWND(bar_raw as *mut _),
+                                WM_APP_ALTTAB_NAV,
+                                WPARAM(dir),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            }
+
+            if kb.vkCode == VK_TAB.0 as u32 {
+                if is_down {
+                    let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+                    let lwin_async = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0;
+                    let rwin_async = (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                    let ctrl_held = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let alt_held = (kb.flags.0 & LLKHF_ALTDOWN.0) != 0
+                        || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
+
+                    if !injected && !lwin_async && !rwin_async {
+                        // Self-heal stale Win-down flags if a key-up was missed during UAC/lock.
+                        TB_LWIN_DOWN.store(false, Ordering::Release);
+                        TB_RWIN_DOWN.store(false, Ordering::Release);
+                    }
+                    let win_held = if injected {
+                        TB_LWIN_DOWN.load(Ordering::Acquire)
+                            || TB_RWIN_DOWN.load(Ordering::Acquire)
+                            || lwin_async
+                            || rwin_async
+                    } else {
+                        lwin_async || rwin_async
+                    };
+
+                    if TB_REPLACE_TASK_VIEW.load(Ordering::Relaxed)
+                        && win_held
+                        && !ctrl_held
+                        && !alt_held
+                    {
+                        TB_WINTAB_SWALLOWED.store(true, Ordering::SeqCst);
+                        inject_dummy_mask_key();
+                        if bar_raw != 0 {
+                            let _ = PostMessageW(
+                                HWND(bar_raw as *mut _),
+                                WM_APP_TOGGLE_TASKVIEW,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+
+                    if TB_REPLACE_ALT_TAB.load(Ordering::Relaxed)
+                        && alt_held
+                        && !ctrl_held
+                        && !win_held
+                    {
+                        let shift_held = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        TB_ALTTAB_ACTIVE.store(true, Ordering::SeqCst);
+                        TB_ALTTAB_SWALLOWED.store(true, Ordering::SeqCst);
+                        if bar_raw != 0 {
+                            let _ = PostMessageW(
+                                HWND(bar_raw as *mut _),
+                                WM_APP_ALTTAB_STEP,
+                                WPARAM(if shift_held { 1 } else { 0 }),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                } else if is_up {
+                    if TB_WINTAB_SWALLOWED.swap(false, Ordering::SeqCst) {
+                        return LRESULT(1);
+                    }
+                    if TB_ALTTAB_SWALLOWED.swap(false, Ordering::SeqCst) {
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
 
 const TIMER_CLOCK_STATUS: usize = 101;
 const TIMER_GUARDIAN: usize = 102;
@@ -126,7 +419,9 @@ struct BarState {
     lbuttondown_fg_hwnd: isize,
     show_desktop_active: bool,
     fullscreen_lowered: bool,
+    deferred_redock: bool,
     native_peek_until: Option<Instant>,
+    last_taskview_hotkey_at: Option<Instant>,
     last_clock_text: String,
     last_date_text: String,
     last_notif_badge: (usize, bool),
@@ -228,7 +523,9 @@ fn bar_lock() -> &'static Mutex<BarState> {
             lbuttondown_fg_hwnd: 0,
             show_desktop_active: false,
             fullscreen_lowered: false,
+            deferred_redock: false,
             native_peek_until: None,
+            last_taskview_hotkey_at: None,
             last_clock_text: String::new(),
             last_date_text: String::new(),
             last_notif_badge: (0, false),
@@ -606,10 +903,62 @@ fn check_fullscreen_state(hwnd: HWND) {
     if auto_hide && mon_rc.right > mon_rc.left && mon_rc.bottom > mon_rc.top {
         let is_fs = is_foreground_fullscreen_on_monitor(mon_rc, own_pid);
         if is_fs != was_lowered {
-            bar_lock().lock().fullscreen_lowered = is_fs;
-            let z = if is_fs { HWND_BOTTOM } else { HWND_TOPMOST };
-            unsafe {
-                let _ = SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let (need_deferred_redock, worker_opt) = {
+                let mut g = bar_lock().lock();
+                g.fullscreen_lowered = is_fs;
+                let dr = g.deferred_redock;
+                if !is_fs {
+                    g.deferred_redock = false;
+                }
+                (dr, g.worker.clone())
+            };
+            if is_fs {
+                cancel_and_hide_tooltip(hwnd);
+                hide_flyout();
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_BOTTOM,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            } else {
+                let (expected_rc, visible_mismatch) = {
+                    let g = bar_lock().lock();
+                    let mut actual = RECT::default();
+                    let got = unsafe { GetWindowRect(hwnd, &mut actual).is_ok() };
+                    let mismatch = !got
+                        || g.bar_rect.bottom <= g.bar_rect.top
+                        || !rects_equal(actual, g.bar_rect);
+                    (g.bar_rect, mismatch)
+                };
+                if need_deferred_redock || visible_mismatch || expected_rc.bottom <= expected_rc.top {
+                    dock_bar_to_primary_monitor(hwnd);
+                    sync_secondary_bars();
+                } else {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            expected_rc.left,
+                            expected_rc.top,
+                            (expected_rc.right - expected_rc.left).max(1),
+                            (expected_rc.bottom - expected_rc.top).max(1),
+                            SWP_NOACTIVATE,
+                        );
+                    }
+                    invalidate_hwnd(hwnd);
+                }
+                if let Some(worker) = worker_opt {
+                    worker.send(SysCmd::RefreshBarStatus);
+                    worker.send(SysCmd::RefreshNotifications);
+                }
             }
         }
     }
@@ -639,10 +988,31 @@ fn check_fullscreen_state(hwnd: HWND) {
                 }
             }
             for (shwnd, is_fs) in updates {
-                let z = if is_fs { HWND_BOTTOM } else { HWND_TOPMOST };
                 unsafe {
-                    let _ =
-                        SetWindowPos(shwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    if is_fs {
+                        let _ = ShowWindow(shwnd, SW_HIDE);
+                        let _ = SetWindowPos(
+                            shwnd,
+                            HWND_BOTTOM,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    } else {
+                        let _ = ShowWindow(shwnd, SW_SHOWNOACTIVATE);
+                        let _ = SetWindowPos(
+                            shwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        invalidate_hwnd(shwnd);
+                    }
                 }
             }
         }
@@ -650,6 +1020,9 @@ fn check_fullscreen_state(hwnd: HWND) {
 }
 
 fn dock_bar_to_primary_monitor(hwnd: HWND) {
+    let Some(_guard) = DockGuard::enter() else {
+        return;
+    };
     let monitors = enumerate_monitors();
     let primary = monitors
         .iter()
@@ -663,22 +1036,57 @@ fn dock_bar_to_primary_monitor(hwnd: HWND) {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
 
-    let (pos, height_dip, hide_native, mut appbar, mut renderer) = {
-        let mut g = bar_lock().lock();
-        g.scale = scale;
+    let (auto_hide, own_pid, pos, height_dip) = {
+        let g = bar_lock().lock();
         (
+            g.cfg.auto_hide_on_fullscreen,
+            g.own_pid,
             g.cfg.position,
             g.cfg.height_px,
+        )
+    };
+    let bar_h_px = (height_dip as f32 * scale).round() as i32;
+    let expected_rc = expected_bar_rect_for_monitor(mon.rc_monitor, pos, bar_h_px);
+
+    if auto_hide && is_foreground_fullscreen_on_monitor(mon.rc_monitor, own_pid) {
+        {
+            let mut g = bar_lock().lock();
+            g.scale = scale;
+            g.monitor_rect = mon.rc_monitor;
+            g.bar_rect = expected_rc;
+            g.fullscreen_lowered = true;
+            g.deferred_redock = true;
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                expected_rc.left,
+                expected_rc.top,
+                (expected_rc.right - expected_rc.left).max(1),
+                (expected_rc.bottom - expected_rc.top).max(1),
+                SWP_NOACTIVATE,
+            );
+        }
+        return;
+    }
+
+    let (hide_native, mut appbar, mut renderer) = {
+        let mut g = bar_lock().lock();
+        g.scale = scale;
+        g.deferred_redock = false;
+        g.fullscreen_lowered = false;
+        (
             g.cfg.hide_native_taskbar,
             g.appbar.take(),
             g.renderer.take(),
         )
     };
-    let bar_h_px = (height_dip as f32 * scale).round() as i32;
     let docked_rc = if let Some(ab) = appbar.as_mut() {
         ab.dock_on_monitor(hide_native, mon, pos, bar_h_px, WM_APP_APPBAR_CB)
     } else {
-        mon.rc_monitor
+        expected_rc
     };
 
     let w = (docked_rc.right - docked_rc.left).max(1);
@@ -870,18 +1278,34 @@ fn sync_secondary_bars() {
             },
         );
 
+        let own_pid = bar_lock().lock().own_pid;
+        let sec_fs =
+            cfg.auto_hide_on_fullscreen && is_foreground_fullscreen_on_monitor(mon.rc_monitor, own_pid);
         unsafe {
-            let _ = SetWindowPos(
-                sec_hwnd,
-                HWND_TOPMOST,
-                bar_rc.left,
-                bar_rc.top,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let _ = ShowWindow(sec_hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(sec_hwnd, None, false);
+            if sec_fs {
+                let _ = ShowWindow(sec_hwnd, SW_HIDE);
+                let _ = SetWindowPos(
+                    sec_hwnd,
+                    HWND_BOTTOM,
+                    bar_rc.left,
+                    bar_rc.top,
+                    w,
+                    h,
+                    SWP_NOACTIVATE,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    sec_hwnd,
+                    HWND_TOPMOST,
+                    bar_rc.left,
+                    bar_rc.top,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = ShowWindow(sec_hwnd, SW_SHOWNOACTIVATE);
+                let _ = InvalidateRect(sec_hwnd, None, false);
+            }
         }
 
         created.push(SecondaryBarState {
@@ -894,7 +1318,7 @@ fn sync_secondary_bars() {
             layout,
             hover: None,
             tracking_mouse: false,
-            fullscreen_lowered: false,
+            fullscreen_lowered: sec_fs,
             recreate_retries: 0,
             renderer,
         });
@@ -1351,16 +1775,44 @@ fn paint_secondary_bar(target_hwnd: HWND) {
             let icon_sz = (24.0 * s).round();
             let ix = (r.x + (r.w - icon_sz) * 0.5).round();
             let iy = (r.y + (r.h - icon_sz) * 0.5 - 1.0 * s).round();
+            let icon_rc = RectF::new(ix, iy, icon_sz, icon_sz);
+            let mut drew_icon = false;
             if let Some(store) = &icons {
                 let src = item.icon_source().unwrap_or("");
+                let aumid = item.icon_aumid();
                 let hwnd_fb = item.primary_hwnd();
                 if let Some((ckey, px)) =
-                    store.get_or_queue(&item.key, src, hwnd_fb, icon_sz as i32)
+                    store.get_or_queue(&item.key, src, aumid, hwnd_fb, icon_sz as i32)
                 {
                     if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
-                        renderer.draw_bitmap(&bmp, RectF::new(ix, iy, icon_sz, icon_sz), 1.0);
+                        renderer.draw_bitmap(&bmp, icon_rc, 1.0);
+                        drew_icon = true;
                     }
                 }
+            }
+            if !drew_icon {
+                let badge_bg = if pal.mode == ThemeMode::Dark {
+                    Rgba::rgb_u8(255, 255, 255, 0.14)
+                } else {
+                    Rgba::rgb_u8(0, 0, 0, 0.08)
+                };
+                renderer.fill_rounded_rect(icon_rc, 6.0 * s, badge_bg);
+                let ch = item
+                    .name
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .or_else(|| item.name.chars().next())
+                    .map(|c| c.to_ascii_uppercase().to_string())
+                    .unwrap_or_else(|| "•".to_string());
+                renderer.draw_text(
+                    &ch,
+                    icon_rc,
+                    12.0 * s,
+                    FontKind::SemiBold,
+                    Align::Center,
+                    pal.text,
+                    false,
+                );
             }
 
             if !item.windows.is_empty() {
@@ -1646,6 +2098,22 @@ pub fn run_taskbar() {
     let palette = TaskbarPalette::from_preset(preset, sys_mode, accent_rgb);
     enable_dark_win32_menus(palette.mode == ThemeMode::Dark);
 
+    // Clean up any leftover HKCU 3-finger swipe backup from earlier builds (pure registry).
+    restore_native_three_finger_setting();
+
+    let init_monitors = enumerate_monitors();
+    let init_rc = init_monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| init_monitors.first())
+        .map(|m| expected_bar_rect_for_monitor(m.rc_monitor, cfg.position, cfg.height_px))
+        .unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: cfg.height_px.max(24),
+        });
+
     let _native_guard = NativeTaskbarGuard::new(cfg.hide_native_taskbar);
 
     let class_w = to_wide("RustTaskbarClass");
@@ -1669,10 +2137,10 @@ pub fn run_taskbar() {
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_POPUP,
-            0,
-            0,
-            1920,
-            48,
+            init_rc.left,
+            init_rc.top,
+            (init_rc.right - init_rc.left).max(1),
+            (init_rc.bottom - init_rc.top).max(24),
             None,
             None,
             hinst,
@@ -1749,6 +2217,8 @@ pub fn run_taskbar() {
     );
     let _osd_hwnd = create_osd_window(palette);
     let _tooltip_hwnd = create_tooltip_window(palette);
+    TB_BAR_HWND_RAW.store(hwnd.0 as isize, Ordering::Release);
+    sync_taskview_interception(cfg.replace_task_view, cfg.replace_alt_tab);
     let _watcher = WinEventWatcher::start_with_events(
         hwnd,
         WM_APP_WINDOWS_DIRTY,
@@ -1834,14 +2304,44 @@ fn draw_app_item(
     let icon_sz = (24.0 * s).round();
     let ix = (r.x + (r.w - icon_sz) * 0.5).round();
     let iy = (r.y + (r.h - icon_sz) * 0.5 - 1.0 * s).round();
+    let icon_rc = RectF::new(ix, iy, icon_sz, icon_sz);
+    let mut drew_icon = false;
     if let Some(store) = icons {
         let src = item.icon_source().unwrap_or("");
+        let aumid = item.icon_aumid();
         let hwnd_fb = item.primary_hwnd();
-        if let Some((ckey, px)) = store.get_or_queue(&item.key, src, hwnd_fb, icon_sz as i32) {
+        if let Some((ckey, px)) =
+            store.get_or_queue(&item.key, src, aumid, hwnd_fb, icon_sz as i32)
+        {
             if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
-                renderer.draw_bitmap(&bmp, RectF::new(ix, iy, icon_sz, icon_sz), 1.0);
+                renderer.draw_bitmap(&bmp, icon_rc, 1.0);
+                drew_icon = true;
             }
         }
+    }
+    if !drew_icon {
+        let badge_bg = if pal.mode == ThemeMode::Dark {
+            Rgba::rgb_u8(255, 255, 255, 0.14)
+        } else {
+            Rgba::rgb_u8(0, 0, 0, 0.08)
+        };
+        renderer.fill_rounded_rect(icon_rc, 6.0 * s, badge_bg);
+        let ch = item
+            .name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .or_else(|| item.name.chars().next())
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "•".to_string());
+        renderer.draw_text(
+            &ch,
+            icon_rc,
+            12.0 * s,
+            FontKind::SemiBold,
+            Align::Center,
+            pal.text,
+            false,
+        );
     }
 
     if !item.windows.is_empty() {
@@ -2083,7 +2583,7 @@ fn paint_bar() {
                 if let Some(store) = &icons {
                     let cache_key = format!("tray:{}", entry.key);
                     if let Some((ckey, px)) =
-                        store.get_or_queue(&cache_key, &entry.exe_path, None, icon_sz as i32)
+                        store.get_or_queue(&cache_key, &entry.exe_path, None, None, icon_sz as i32)
                     {
                         if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
                             renderer.draw_bitmap_fit(&bmp, icon_rc, 1.0);
@@ -2235,7 +2735,7 @@ fn paint_bar() {
         );
         if dnd_enabled {
             renderer.draw_text(
-                "\u{E7ED}",
+                "\u{EA8F}",
                 RectF::new(
                     (clk_r.x + clk_r.w - 11.0 * s).round(),
                     (clk_r.y + 2.0 * s).round(),
@@ -3039,6 +3539,7 @@ fn handle_flyout_command(hwnd: HWND, cmd: usize) {
                 t.shutdown();
             }
             sys_info::restore_night_light_if_active();
+            restore_native_three_finger_setting();
             shell_guardian::resume_all();
             ensure_native_taskbars_restored();
             unsafe {
@@ -3138,36 +3639,61 @@ unsafe extern "system" fn bar_wnd_proc(
 
     if config_msg != 0 && msg == config_msg {
         let new_cfg = Config::load_or_create();
-        let (
-            need_redock,
-            need_relayout,
-            need_tray_refresh,
-            need_monitors_sync,
-            need_resume_shell,
-            hide_tip,
-        ) = {
-            let mut g = bar_lock().lock();
-            let redock =
-                g.cfg.height_px != new_cfg.height_px || g.cfg.position != new_cfg.position;
-            let tray_changed = g.cfg.show_promoted_tray_icons != new_cfg.show_promoted_tray_icons
-                || g.cfg.max_promoted_tray_icons != new_cfg.max_promoted_tray_icons
-                || g.cfg.tray_mode != new_cfg.tray_mode;
-            let relayout = tray_changed
-                || g.cfg.alignment != new_cfg.alignment
-                || g.cfg.show_task_view != new_cfg.show_task_view
-                || g.cfg.show_tray_chevron != new_cfg.show_tray_chevron
-                || g.cfg.show_keyboard_layout != new_cfg.show_keyboard_layout
-                || g.cfg.show_clock_seconds != new_cfg.show_clock_seconds;
-            let monitors_sync = redock || g.cfg.multi_monitor != new_cfg.multi_monitor;
-            let resume = (g.cfg.freeze_widgets && !new_cfg.freeze_widgets)
-                || (g.cfg.freeze_shell_experience_host && !new_cfg.freeze_shell_experience_host);
-            let hide_t = g.cfg.show_tooltips && !new_cfg.show_tooltips;
-            g.cfg = new_cfg;
-            if relayout && !redock {
-                recompute_items_and_layout(&mut g);
+            let (
+                need_redock,
+                need_relayout,
+                need_tray_refresh,
+                need_monitors_sync,
+                need_resume_shell,
+                hide_tip,
+                replace_tv,
+                replace_at,
+                hide_native_changed,
+            ) = {
+                let mut g = bar_lock().lock();
+                let hide_chg = g.cfg.hide_native_taskbar != new_cfg.hide_native_taskbar;
+                let redock = g.cfg.height_px != new_cfg.height_px
+                    || g.cfg.position != new_cfg.position
+                    || hide_chg;
+                let tray_changed = g.cfg.show_promoted_tray_icons != new_cfg.show_promoted_tray_icons
+                    || g.cfg.max_promoted_tray_icons != new_cfg.max_promoted_tray_icons
+                    || g.cfg.tray_mode != new_cfg.tray_mode;
+                let relayout = tray_changed
+                    || g.cfg.alignment != new_cfg.alignment
+                    || g.cfg.show_task_view != new_cfg.show_task_view
+                    || g.cfg.show_tray_chevron != new_cfg.show_tray_chevron
+                    || g.cfg.show_keyboard_layout != new_cfg.show_keyboard_layout
+                    || g.cfg.show_clock_seconds != new_cfg.show_clock_seconds;
+                let monitors_sync = redock || g.cfg.multi_monitor != new_cfg.multi_monitor;
+                let resume = (g.cfg.freeze_widgets && !new_cfg.freeze_widgets)
+                    || (g.cfg.freeze_shell_experience_host && !new_cfg.freeze_shell_experience_host);
+                let hide_t = g.cfg.show_tooltips && !new_cfg.show_tooltips;
+                let replace_tv = new_cfg.replace_task_view;
+                let replace_at = new_cfg.replace_alt_tab;
+                g.cfg = new_cfg.clone();
+                if relayout && !redock {
+                    recompute_items_and_layout(&mut g);
+                }
+                (
+                    redock,
+                    relayout,
+                    tray_changed,
+                    monitors_sync,
+                    resume,
+                    hide_t,
+                    replace_tv,
+                    replace_at,
+                    if hide_chg { Some(new_cfg.hide_native_taskbar) } else { None },
+                )
+            };
+            if let Some(hide_now) = hide_native_changed {
+                if hide_now {
+                    ensure_native_taskbars_hidden();
+                } else {
+                    ensure_native_taskbars_restored();
+                }
             }
-            (redock, relayout, tray_changed, monitors_sync, resume, hide_t)
-        };
+        sync_taskview_interception(replace_tv, replace_at);
         if hide_tip {
             cancel_and_hide_tooltip(hwnd);
         }
@@ -3208,6 +3734,9 @@ unsafe extern "system" fn bar_wnd_proc(
         if hide && !standalone && !crate::tray::is_native_hide_suppressed() {
             hide_native_taskbars();
         }
+        dock_bar_to_primary_monitor(hwnd);
+        sync_secondary_bars();
+        refresh_windows_and_repaint(hwnd);
         return LRESULT(0);
     }
 
@@ -3279,6 +3808,59 @@ unsafe extern "system" fn bar_wnd_proc(
             check_fullscreen_state(hwnd);
             LRESULT(0)
         }
+        WM_APP_TOGGLE_TASKVIEW => {
+            refresh_windows_and_repaint(hwnd);
+            let (bar_rc, scale, cfg, pal, items) = {
+                let mut g = bar_lock().lock();
+                g.last_taskview_hotkey_at = Some(Instant::now());
+                (g.bar_rect, g.scale, g.cfg.clone(), g.palette, g.items.clone())
+            };
+            let ax = bar_rc.left + (bar_rc.right - bar_rc.left) / 2;
+            toggle_flyout(
+                FlyoutKind::TaskView,
+                bar_rc,
+                ax,
+                cfg.position,
+                scale,
+                cfg,
+                pal,
+                items,
+            );
+            invalidate_hwnd(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_ALTTAB_STEP => {
+            let delta = if wparam.0 == 0 { 1 } else { -1 };
+            let (bar_rc, scale, cfg) = {
+                let g = bar_lock().lock();
+                (g.bar_rect, g.scale, g.cfg.clone())
+            };
+            alt_tab_step(delta, false, bar_rc, scale, cfg);
+            LRESULT(0)
+        }
+        WM_APP_ALTTAB_NAV => {
+            let (dx, dy) = match wparam.0 {
+                1 => (-1, 0),
+                2 => (1, 0),
+                3 => (0, -1),
+                4 => (0, 1),
+                _ => (0, 0),
+            };
+            if dx != 0 || dy != 0 {
+                alt_tab_nav(dx, dy);
+            }
+            LRESULT(0)
+        }
+        WM_APP_ALTTAB_COMMIT => {
+            alt_tab_commit();
+            invalidate_hwnd(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_ALTTAB_CANCEL => {
+            alt_tab_cancel();
+            invalidate_hwnd(hwnd);
+            LRESULT(0)
+        }
         WM_APP_SYS_UPDATED => {
             sync_bar_status_from_worker(hwnd);
             on_flyout_sys_updated();
@@ -3318,13 +3900,30 @@ unsafe extern "system" fn bar_wnd_proc(
             sync_secondary_bars();
             LRESULT(0)
         }
+        WM_POWERBROADCAST => {
+            if matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) {
+                reset_taskview_key_state();
+                dock_bar_to_primary_monitor(hwnd);
+                sync_secondary_bars();
+                check_fullscreen_state(hwnd);
+                refresh_windows_and_repaint(hwnd);
+                let worker_opt = bar_lock().lock().worker.clone();
+                if let Some(worker) = worker_opt {
+                    worker.send(SysCmd::RefreshBarStatus);
+                    worker.send(SysCmd::RefreshNotifications);
+                }
+            }
+            LRESULT(1)
+        }
         WM_TIMER => {
             match wparam.0 {
                 TIMER_CLOCK_STATUS => {
                     tick_background_focus_timer(hwnd);
-                    let (use_24h, show_secs, last_t, last_d, last_badge, worker_opt) = {
+                    let (fs_lowered, radio_active, use_24h, show_secs, last_t, last_d, last_badge, worker_opt) = {
                         let g = bar_lock().lock();
                         (
+                            g.fullscreen_lowered,
+                            g.radio.active_station.is_some(),
                             g.cfg.use_24h_clock,
                             g.cfg.show_clock_seconds,
                             g.last_clock_text.clone(),
@@ -3333,6 +3932,15 @@ unsafe extern "system" fn bar_wnd_proc(
                             g.worker.clone(),
                         )
                     };
+                    if fs_lowered && !is_any_flyout_visible() {
+                        // Pause bar repaints and WLAN/audio/SMTC polling during fullscreen games.
+                        if radio_active {
+                            if let Some(worker) = worker_opt {
+                                worker.send(SysCmd::SyncRadioOnly);
+                            }
+                        }
+                        return LRESULT(0);
+                    }
                     let (t_str, d_str) = current_clock_strings(use_24h, show_secs);
                     let badge = notification_badge_status();
                     if t_str != last_t || d_str != last_d || badge != last_badge {
@@ -3346,18 +3954,50 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                 }
                 TIMER_GUARDIAN => {
-                    let (fw, fs, tray_opt, refresh_coex) = {
+                    let (fs_lowered, fw, fs, tray_opt, refresh_coex, worker_opt) = {
                         let g = bar_lock().lock();
                         let rc = g.cfg.show_promoted_tray_icons
                             && g.cfg.tray_mode != TrayMode::NativeOverflow
                             && g.tray.as_ref().map(|t| !t.is_standalone_server()).unwrap_or(false);
                         (
+                            g.fullscreen_lowered,
                             g.cfg.freeze_widgets,
                             g.cfg.freeze_shell_experience_host,
                             g.tray.clone(),
                             rc,
+                            g.worker.clone(),
                         )
                     };
+                    if fs_lowered && !is_any_flyout_visible() {
+                        // Skip process scans, UIA tray refresh, and Z-order nudges while gaming.
+                        return LRESULT(0);
+                    }
+                    // Self-heal if the taskbar drifted from its configured edge (e.g. after sleep/display reset).
+                    if IsWindowVisible(hwnd).as_bool() {
+                        let (expected_bar, mon_rc, pos, height_dip, scale) = {
+                            let g = bar_lock().lock();
+                            (g.bar_rect, g.monitor_rect, g.cfg.position, g.cfg.height_px, g.scale)
+                        };
+                        let mut actual = RECT::default();
+                        let got = GetWindowRect(hwnd, &mut actual).is_ok();
+                        let desired = if mon_rc.right > mon_rc.left && mon_rc.bottom > mon_rc.top {
+                            let h_px = (height_dip as f32 * scale).round() as i32;
+                            expected_bar_rect_for_monitor(mon_rc, pos, h_px)
+                        } else {
+                            expected_bar
+                        };
+                        if !got
+                            || desired.bottom <= desired.top
+                            || !rects_equal(actual, desired)
+                            || !rects_equal(expected_bar, desired)
+                        {
+                            dock_bar_to_primary_monitor(hwnd);
+                            sync_secondary_bars();
+                        }
+                    }
+                    if let Some(worker) = worker_opt {
+                        worker.send(SysCmd::RefreshNotifications);
+                    }
                     if fw || fs {
                         std::thread::spawn(move || {
                             let _ = shell_guardian::enforce(fw, fs);
@@ -3538,6 +4178,9 @@ unsafe extern "system" fn bar_wnd_proc(
                     );
                 }
                 BarHitTarget::MediaPrev => {
+                    if !is_flyout_visible_kind(&FlyoutKind::Media) {
+                        hide_flyout();
+                    }
                     let (is_radio, worker_opt) = {
                         let g = bar_lock().lock();
                         (
@@ -3554,12 +4197,19 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                 }
                 BarHitTarget::MediaPlayPause => {
+                    if !is_flyout_visible_kind(&FlyoutKind::Media) {
+                        hide_flyout();
+                    }
                     let (is_radio, worker_opt) = {
                         let mut g = bar_lock().lock();
                         let (eff, is_r) = effective_media_status(&g.media, &g.radio);
                         if is_r {
-                            g.radio.is_playing = !g.radio.is_playing;
-                            g.radio.is_buffering = false;
+                            let next = !(g.radio.is_playing
+                                || g.radio.is_buffering
+                                || g.radio.is_reconnecting);
+                            g.radio.is_playing = next;
+                            g.radio.is_buffering = next;
+                            g.radio.is_reconnecting = false;
                         } else if eff.active {
                             g.media.is_playing = !g.media.is_playing;
                         }
@@ -3575,6 +4225,9 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                 }
                 BarHitTarget::MediaNext => {
+                    if !is_flyout_visible_kind(&FlyoutKind::Media) {
+                        hide_flyout();
+                    }
                     let (is_radio, worker_opt) = {
                         let g = bar_lock().lock();
                         (
@@ -3680,6 +4333,9 @@ unsafe extern "system" fn bar_wnd_proc(
                         pal,
                         items,
                     );
+                }
+                BarHitTarget::EmptyBar | BarHitTarget::ShowDesktop => {
+                    hide_flyout();
                 }
                 _ => {}
             }
@@ -3918,6 +4574,8 @@ unsafe extern "system" fn bar_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            uninstall_taskview_kb_hook();
+            TB_BAR_HWND_RAW.store(0, Ordering::Release);
             let _ = KillTimer(hwnd, TIMER_CLOCK_STATUS);
             let _ = KillTimer(hwnd, TIMER_GUARDIAN);
             let _ = KillTimer(hwnd, TIMER_FULLSCREEN_CHECK);

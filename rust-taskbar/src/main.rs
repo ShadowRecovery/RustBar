@@ -23,6 +23,8 @@ mod tray;
 #[cfg(windows)]
 mod tray_server;
 #[cfg(windows)]
+mod touchpad_win;
+#[cfg(windows)]
 mod win_util;
 #[cfg(windows)]
 mod window_tracker;
@@ -59,6 +61,7 @@ fn main() {
 
     if args.iter().any(|a| a == "--restore-native") {
         sys_info::restore_night_light_if_active();
+        touchpad_win::restore_native_three_finger_setting();
         shell_guardian::resume_all();
         appbar::force_restore_native_taskbars();
         return;

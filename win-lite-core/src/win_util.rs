@@ -359,6 +359,11 @@ mod imp {
         if rows == 0 {
             return None;
         }
+        // Reject completely empty/blank bitmaps so the !has_alpha fallback below
+        // does not convert all-zero pixels into an opaque solid black square.
+        if buf.iter().all(|&b| b == 0) {
+            return None;
+        }
 
         let has_alpha = buf.chunks_exact(4).any(|p| p[3] != 0);
         if !has_alpha {

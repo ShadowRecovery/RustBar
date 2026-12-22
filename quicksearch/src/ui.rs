@@ -13,8 +13,10 @@ use quicksearch::cache::save_default_cache;
 use quicksearch::cache::win::RootWatcherGroup;
 use quicksearch::clipboard::{win as clip_win, ClipboardHistory};
 use quicksearch::config::{
-    current_unix_secs, load_pinned, move_pin_to_front, pin_matches, remove_pin, reorder_pins,
-    save_mru, save_pinned, Config, RecentlyInstalledStore,
+    add_app_to_folder, create_app_folder, current_unix_secs, delete_app_folder, folder_of_app,
+    load_app_folders, load_pinned, move_pin_to_front, pin_matches, remove_app_from_folder,
+    remove_pin, rename_app_folder, reorder_pins, save_app_folders, save_mru, save_pinned,
+    AppFolder, Config, RecentlyInstalledStore,
 };
 use quicksearch::model::{is_secondary_app, EntryKind, IndexEntry, SearchResult};
 use quicksearch::palette::{
@@ -28,7 +30,7 @@ use quicksearch::theme::{
     WINLITE_THEME_BROADCAST_MSG,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
@@ -51,8 +53,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_APP, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use win_lite_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -123,6 +125,11 @@ const CTX_PIN_TOGGLE: usize = 4003;
 const CTX_COPY_PATH: usize = 4004;
 const CTX_MOVE_FRONT: usize = 4005;
 const CTX_CLEAR_RECENTLY_INSTALLED: usize = 4006;
+const CTX_FOLDER_NEW: usize = 4010;
+const CTX_FOLDER_REMOVE_APP: usize = 4011;
+const CTX_FOLDER_RENAME: usize = 4012;
+const CTX_FOLDER_DELETE: usize = 4013;
+const CTX_FOLDER_MOVE_BASE: usize = 4100;
 
 const PANEL_W: i32 = 664;
 const PANEL_H: i32 = 696;
@@ -219,6 +226,10 @@ enum HitAction {
     OptionsMenu,
     PowerButton,
     RecentlyInstalledArea,
+    CreateAppFolder,
+    ToggleAppFolder(String),
+    AllAppsRow(IndexEntry),
+    RemoveFromFolder(String),
 }
 
 #[derive(Clone)]
@@ -227,6 +238,7 @@ struct HitRect {
     action: HitAction,
     context_entry: Option<IndexEntry>,
     in_recently_installed: bool,
+    context_folder_id: Option<String>,
 }
 
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
@@ -242,6 +254,7 @@ static WINLITE_CONFIG_MSG: AtomicU32 = AtomicU32::new(0);
 static STOP_BG_WORKERS: AtomicBool = AtomicBool::new(false);
 static PANEL_VISIBLE: AtomicBool = AtomicBool::new(false);
 static PANEL_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static QS_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANEL_RECT_L: AtomicI32 = AtomicI32::new(0);
 static PANEL_RECT_T: AtomicI32 = AtomicI32::new(0);
 static PANEL_RECT_R: AtomicI32 = AtomicI32::new(0);
@@ -284,6 +297,9 @@ struct AppState {
     index: Arc<Mutex<SearchIndex>>,
     icons: Arc<AsyncIconStore>,
     pinned_names: Vec<String>,
+    app_folders: Vec<AppFolder>,
+    expanded_folders: HashSet<String>,
+    renaming_folder: Option<(String, String)>,
     recently_installed: RecentlyInstalledStore,
     edit_pins: bool,
     show_hidden_apps: bool,
@@ -307,9 +323,14 @@ struct AppState {
     pin_drag_candidate: Option<(i32, i32, usize, IndexEntry)>,
     pin_dragging: Option<(usize, i32, i32, String)>,
     pin_slot_rects: Vec<(usize, RECT)>,
+    all_apps_drag_candidate: Option<(i32, i32, IndexEntry)>,
+    all_apps_dragging: Option<(IndexEntry, i32, i32)>,
+    folder_drop_rects: Vec<(String, RECT)>,
+    all_apps_drop_rects: Vec<(IndexEntry, RECT)>,
     hover_idx: Option<usize>,
     hitboxes: Vec<HitRect>,
     context_target: Option<IndexEntry>,
+    context_folder_id: Option<String>,
     visible: bool,
     last_show_tick: u64,
     last_hide_tick: u64,
@@ -492,6 +513,7 @@ pub fn run_gui(
 
         let initial_recently_installed = RecentlyInstalledStore::load();
         let initial_pinned = load_pinned();
+        let initial_app_folders = load_app_folders();
 
         {
             let mut guard = APP_STATE.lock();
@@ -505,6 +527,9 @@ pub fn run_gui(
                 index: Arc::clone(&index),
                 icons,
                 pinned_names: initial_pinned,
+                app_folders: initial_app_folders,
+                expanded_folders: HashSet::new(),
+                renaming_folder: None,
                 recently_installed: initial_recently_installed,
                 edit_pins: false,
                 show_hidden_apps: false,
@@ -528,9 +553,14 @@ pub fn run_gui(
                 pin_drag_candidate: None,
                 pin_dragging: None,
                 pin_slot_rects: Vec::new(),
+                all_apps_drag_candidate: None,
+                all_apps_dragging: None,
+                folder_drop_rects: Vec::new(),
+                all_apps_drop_rects: Vec::new(),
                 hover_idx: None,
                 hitboxes: Vec::new(),
                 context_target: None,
+                context_folder_id: None,
                 visible: false,
                 last_show_tick: 0,
                 last_hide_tick: 0,
@@ -681,6 +711,11 @@ fn refresh_start_rect_cache() {
         START_RECT_CACHE[base + 3].store(rc.bottom, Ordering::Relaxed);
     }
     START_RECT_COUNT.store(count as u32, Ordering::Release);
+    let fs = matches!(
+        unsafe { SHQueryUserNotificationState() },
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_APP | QUNS_BUSY)
+    );
+    QS_FULLSCREEN_ACTIVE.store(fs, Ordering::Release);
 }
 
 #[inline]
@@ -756,6 +791,9 @@ unsafe fn inject_dummy_mask_key() {
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        if kb.vkCode == 0xE8 && WIN_DOWN.load(Ordering::Relaxed) {
+            WIN_COMBO_USED.store(true, Ordering::SeqCst);
+        }
         if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
             let msg = wparam.0 as u32;
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -817,7 +855,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
-        if HOOK_WIN_KEY.load(Ordering::Relaxed) {
+        if HOOK_WIN_KEY.load(Ordering::Relaxed) && !QS_FULLSCREEN_ACTIVE.load(Ordering::Relaxed) {
             if msg == WM_LBUTTONDOWN {
                 let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
                 if point_in_cached_start_rect(ms.pt) {
@@ -1083,6 +1121,10 @@ fn show_panel_unlocked(mode: PanelMode, preserve_scope: bool, from_start: bool) 
         state.dragging_scrollbar = false;
         state.pin_drag_candidate = None;
         state.pin_dragging = None;
+        state.all_apps_drag_candidate = None;
+        state.all_apps_dragging = None;
+        state.renaming_folder = None;
+        state.context_folder_id = None;
         if !preserve_scope {
             state.scope_dir = None;
         }
@@ -1152,7 +1194,9 @@ fn hide_panel_unlocked() {
         if !state.visible {
             return;
         }
-        let had_cap = state.dragging_scrollbar || state.pin_dragging.is_some();
+        let had_cap = state.dragging_scrollbar
+            || state.pin_dragging.is_some()
+            || state.all_apps_dragging.is_some();
         state.visible = false;
         state.edit_pins = false;
         state.spotlight_anchor = None;
@@ -1163,6 +1207,10 @@ fn hide_panel_unlocked() {
         state.dragging_scrollbar = false;
         state.pin_drag_candidate = None;
         state.pin_dragging = None;
+        state.all_apps_drag_candidate = None;
+        state.all_apps_dragging = None;
+        state.renaming_folder = None;
+        state.context_folder_id = None;
         state.hover_idx = None;
         state.scope_dir = None;
         state.last_hide_tick = unsafe { GetTickCount64() };
@@ -1272,6 +1320,21 @@ fn save_pins_async(state: &AppState) {
     std::thread::spawn(move || save_pinned(&copy));
 }
 
+fn save_app_folders_async(state: &AppState) {
+    let copy = state.app_folders.clone();
+    std::thread::spawn(move || save_app_folders(&copy));
+}
+
+fn commit_renaming_folder(state: &mut AppState) -> bool {
+    let Some((fid, draft)) = state.renaming_folder.take() else {
+        return false;
+    };
+    if rename_app_folder(&mut state.app_folders, &fid, &draft) {
+        save_app_folders_async(state);
+    }
+    true
+}
+
 fn toggle_pin(state: &mut AppState, name: &str) {
     sync_resolved_pin_names(state);
     if !remove_pin(&mut state.pinned_names, name) {
@@ -1280,7 +1343,33 @@ fn toggle_pin(state: &mut AppState, name: &str) {
     save_pins_async(state);
 }
 
-fn resolve_all_apps_grouped(state: &AppState) -> (Vec<(Option<char>, Option<IndexEntry>)>, usize) {
+enum AllAppsRow {
+    FolderHeader {
+        id: String,
+        name: String,
+        app_count: usize,
+        preview_apps: Vec<IndexEntry>,
+        expanded: bool,
+    },
+    FolderApp {
+        entry: IndexEntry,
+    },
+    FolderEmptyHint,
+    LetterHeader(char),
+    AppRow(IndexEntry),
+}
+
+fn all_apps_row_height(row: &AllAppsRow, scale: f32) -> f32 {
+    match row {
+        AllAppsRow::FolderHeader { .. } => pxf(44.0, scale),
+        AllAppsRow::FolderApp { .. } => pxf(36.0, scale),
+        AllAppsRow::FolderEmptyHint => pxf(28.0, scale),
+        AllAppsRow::LetterHeader(_) => pxf(26.0, scale),
+        AllAppsRow::AppRow(_) => pxf(36.0, scale),
+    }
+}
+
+fn resolve_all_apps_rows(state: &AppState) -> (Vec<AllAppsRow>, usize) {
     let idx = state.index.lock();
     let mut hidden_count = 0usize;
     let mut apps: Vec<IndexEntry> = Vec::new();
@@ -1296,10 +1385,53 @@ fn resolve_all_apps_grouped(state: &AppState) -> (Vec<(Option<char>, Option<Inde
             apps.push(e.clone());
         }
     }
+    drop(idx);
     apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
+
+    let mut by_lower: HashMap<String, IndexEntry> = HashMap::with_capacity(apps.len());
+    for app in &apps {
+        by_lower
+            .entry(app.name_lower.clone())
+            .or_insert_with(|| app.clone());
+    }
+
+    let mut rows = Vec::new();
+    let mut foldered_names: HashSet<String> = HashSet::new();
+    for folder in &state.app_folders {
+        let mut child_entries = Vec::new();
+        for app_name in &folder.apps {
+            let low = app_name.to_ascii_lowercase();
+            if let Some(entry) = by_lower.get(&low) {
+                if foldered_names.insert(low) {
+                    child_entries.push(entry.clone());
+                }
+            }
+        }
+        let expanded = state.expanded_folders.contains(&folder.id);
+        let preview_apps: Vec<IndexEntry> = child_entries.iter().take(4).cloned().collect();
+        rows.push(AllAppsRow::FolderHeader {
+            id: folder.id.clone(),
+            name: folder.name.clone(),
+            app_count: child_entries.len(),
+            preview_apps,
+            expanded,
+        });
+        if expanded {
+            if child_entries.is_empty() {
+                rows.push(AllAppsRow::FolderEmptyHint);
+            } else {
+                for entry in child_entries {
+                    rows.push(AllAppsRow::FolderApp { entry });
+                }
+            }
+        }
+    }
 
     let mut groups: BTreeMap<char, Vec<IndexEntry>> = BTreeMap::new();
     for app in apps {
+        if foldered_names.contains(&app.name_lower) {
+            continue;
+        }
         let ch = app
             .name
             .chars()
@@ -1310,11 +1442,10 @@ fn resolve_all_apps_grouped(state: &AppState) -> (Vec<(Option<char>, Option<Inde
         groups.entry(ch).or_default().push(app);
     }
 
-    let mut rows = Vec::new();
     for (letter, list) in groups {
-        rows.push((Some(letter), None));
+        rows.push(AllAppsRow::LetterHeader(letter));
         for app in list {
-            rows.push((None, Some(app)));
+            rows.push(AllAppsRow::AppRow(app));
         }
     }
     (rows, hidden_count)
@@ -1714,7 +1845,20 @@ unsafe extern "system" fn wnd_proc(
             {
                 let mut guard = APP_STATE.lock();
                 if let Some(state) = guard.as_mut() {
-                    if code == 0x08 {
+                    if state.mode == PanelMode::Start && state.renaming_folder.is_some() {
+                        if code >= 0x20 {
+                            if let Some(ch) = char::from_u32(code) {
+                                if !ch.is_control() {
+                                    if let Some((_, ref mut draft)) = state.renaming_folder {
+                                        if draft.chars().count() < 40 {
+                                            draft.push(ch);
+                                            needs_repaint = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if code == 0x08 {
                         if is_search_like(state.mode) {
                             if state.cursor_chars > 0 {
                                 let end = char_to_byte_idx(&state.query, state.cursor_chars);
@@ -1825,6 +1969,37 @@ unsafe extern "system" fn wnd_proc(
             {
                 let mut guard = APP_STATE.lock();
                 if let Some(state) = guard.as_mut() {
+                    if state.mode == PanelMode::Start && state.renaming_folder.is_some() {
+                        match vk {
+                            x if x == VK_RETURN.0 => {
+                                commit_renaming_folder(state);
+                                should_repaint = true;
+                            }
+                            x if x == VK_ESCAPE.0 => {
+                                state.renaming_folder = None;
+                                should_repaint = true;
+                            }
+                            x if x == VK_BACK.0 => {
+                                if let Some((_, ref mut draft)) = state.renaming_folder {
+                                    draft.pop();
+                                }
+                                should_repaint = true;
+                            }
+                            x if is_ctrl && x == b'V' as u16 => {
+                                if let Some(pasted) = pasted_text.take() {
+                                    if let Some((_, ref mut draft)) = state.renaming_folder {
+                                        for ch in pasted.chars() {
+                                            if !ch.is_control() && draft.chars().count() < 40 {
+                                                draft.push(ch);
+                                            }
+                                        }
+                                        should_repaint = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
                     match vk {
                         x if x == VK_ESCAPE.0 => {
                             if state.mode == PanelMode::Start && state.edit_pins {
@@ -1971,6 +2146,7 @@ unsafe extern "system" fn wnd_proc(
                         x if x == VK_BACK.0 => {}
                         _ => {}
                     }
+                    }
                 }
             }
 
@@ -2031,12 +2207,26 @@ unsafe extern "system" fn wnd_proc(
                         *px = x;
                         *py = y;
                         true
+                    } else if let Some((_, ref mut px, ref mut py)) = state.all_apps_dragging {
+                        *px = x;
+                        *py = y;
+                        true
                     } else if lbtn_down {
                         if let Some((sx, sy, pin_idx, ref entry)) = state.pin_drag_candidate {
                             if (x - sx).abs().max((y - sy).abs()) >= 6 {
                                 let name = entry.name.clone();
                                 state.pin_drag_candidate = None;
                                 state.pin_dragging = Some((pin_idx, x, y, name));
+                                need_capture = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if let Some((sx, sy, ref entry)) = state.all_apps_drag_candidate {
+                            if (x - sx).abs().max((y - sy).abs()) >= 6 {
+                                let dragged = entry.clone();
+                                state.all_apps_drag_candidate = None;
+                                state.all_apps_dragging = Some((dragged, x, y));
                                 need_capture = true;
                                 true
                             } else {
@@ -2053,6 +2243,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     } else {
                         state.pin_drag_candidate = None;
+                        state.all_apps_drag_candidate = None;
                         let found = hit_test(&state.hitboxes, x, y);
                         if state.hover_idx != found {
                             state.hover_idx = found;
@@ -2097,10 +2288,14 @@ unsafe extern "system" fn wnd_proc(
             let changed = {
                 let mut guard = APP_STATE.lock();
                 if let Some(state) = guard.as_mut() {
-                    let c = state.dragging_scrollbar || state.pin_dragging.is_some();
+                    let c = state.dragging_scrollbar
+                        || state.pin_dragging.is_some()
+                        || state.all_apps_dragging.is_some();
                     state.dragging_scrollbar = false;
                     state.pin_dragging = None;
                     state.pin_drag_candidate = None;
+                    state.all_apps_dragging = None;
+                    state.all_apps_drag_candidate = None;
                     c
                 } else {
                     false
@@ -2204,6 +2399,52 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                         repaint = true;
+                    } else if let Some((dragged_entry, _, _)) = state.all_apps_dragging.take() {
+                        release_cap = true;
+                        let hit_folder = state
+                            .folder_drop_rects
+                            .iter()
+                            .find(|(_, rc)| {
+                                x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+                            })
+                            .map(|(id, _)| id.clone());
+                        if let Some(fid) = hit_folder {
+                            if add_app_to_folder(&mut state.app_folders, &fid, &dragged_entry.name) {
+                                save_app_folders_async(state);
+                            }
+                            state.expanded_folders.insert(fid);
+                        } else {
+                            let hit_app = state
+                                .all_apps_drop_rects
+                                .iter()
+                                .find(|(other, rc)| {
+                                    x >= rc.left
+                                        && x < rc.right
+                                        && y >= rc.top
+                                        && y < rc.bottom
+                                        && !other.name.eq_ignore_ascii_case(&dragged_entry.name)
+                                })
+                                .map(|(other, _)| other.clone());
+                            if let Some(target_app) = hit_app {
+                                let fid = create_app_folder(
+                                    &mut state.app_folders,
+                                    "",
+                                    &[&target_app.name, &dragged_entry.name],
+                                );
+                                let init_name = state
+                                    .app_folders
+                                    .iter()
+                                    .find(|f| f.id == fid)
+                                    .map(|f| f.name.clone())
+                                    .unwrap_or_else(|| "New folder".to_string());
+                                state.expanded_folders.insert(fid.clone());
+                                state.renaming_folder = Some((fid, init_name));
+                                save_app_folders_async(state);
+                            }
+                        }
+                        repaint = true;
+                    } else if let Some((_, _, entry)) = state.all_apps_drag_candidate.take() {
+                        launch_entry = Some(entry);
                     } else if let Some((_, _, _, entry)) = state.pin_drag_candidate.take() {
                         if !state.edit_pins {
                             launch_entry = Some(entry);
@@ -2240,8 +2481,19 @@ unsafe extern "system" fn wnd_proc(
                 let mut guard = APP_STATE.lock();
                 if let Some(state) = guard.as_mut() {
                     state.pin_drag_candidate = None;
-                    if let Some(idx) = hit_test(&state.hitboxes, x, y) {
-                        match state.hitboxes[idx].action.clone() {
+                    state.all_apps_drag_candidate = None;
+                    let clicked_action =
+                        hit_test(&state.hitboxes, x, y).map(|idx| state.hitboxes[idx].action.clone());
+                    let clicking_renaming_self = matches!(
+                        (&state.renaming_folder, &clicked_action),
+                        (Some((rid, _)), Some(HitAction::ToggleAppFolder(cid))) if rid == cid
+                    );
+                    if state.renaming_folder.is_some() && !clicking_renaming_self {
+                        commit_renaming_folder(state);
+                        should_repaint = true;
+                    }
+                    if let Some(action) = clicked_action {
+                        match action {
                             HitAction::SearchPill => {
                                 if state.mode == PanelMode::Start {
                                     state.mode = PanelMode::Search;
@@ -2379,6 +2631,40 @@ unsafe extern "system" fn wnd_proc(
                                 show_power = true;
                             }
                             HitAction::RecentlyInstalledArea => {}
+                            HitAction::CreateAppFolder => {
+                                let fid = create_app_folder(&mut state.app_folders, "", &[]);
+                                let init_name = state
+                                    .app_folders
+                                    .iter()
+                                    .find(|f| f.id == fid)
+                                    .map(|f| f.name.clone())
+                                    .unwrap_or_else(|| "New folder".to_string());
+                                state.expanded_folders.insert(fid.clone());
+                                state.renaming_folder = Some((fid, init_name));
+                                save_app_folders_async(state);
+                                should_repaint = true;
+                            }
+                            HitAction::ToggleAppFolder(id) => {
+                                let is_renaming_this = matches!(
+                                    &state.renaming_folder,
+                                    Some((rid, _)) if rid == &id
+                                );
+                                if !is_renaming_this {
+                                    if !state.expanded_folders.remove(&id) {
+                                        state.expanded_folders.insert(id);
+                                    }
+                                    should_repaint = true;
+                                }
+                            }
+                            HitAction::AllAppsRow(entry) => {
+                                state.all_apps_drag_candidate = Some((x, y, entry));
+                            }
+                            HitAction::RemoveFromFolder(name) => {
+                                if remove_app_from_folder(&mut state.app_folders, &name) {
+                                    save_app_folders_async(state);
+                                    should_repaint = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -2414,30 +2700,51 @@ unsafe extern "system" fn wnd_proc(
         WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let (target_info, recent_area) = {
+            let (target_info, recent_area, folder_menu) = {
                 let mut guard = APP_STATE.lock();
                 if let Some(state) = guard.as_mut() {
                     if let Some(idx) = hit_test(&state.hitboxes, x, y) {
                         let hb = &state.hitboxes[idx];
-                        if let Some(entry) = hb.context_entry.clone() {
+                        if let Some(fid) = hb.context_folder_id.clone() {
+                            state.context_folder_id = Some(fid);
+                            (None, false, true)
+                        } else if let Some(entry) = hb.context_entry.clone() {
                             let pinned = is_pinned(&state.pinned_names, &entry.name);
                             let in_recent = hb.in_recently_installed;
+                            let folder_opts = if matches!(entry.kind, EntryKind::App | EntryKind::UwpApp) {
+                                let current_folder = folder_of_app(&state.app_folders, &entry.name)
+                                    .map(|f| (f.id.clone(), f.name.clone()));
+                                let cur_id = current_folder.as_ref().map(|(id, _)| id.as_str());
+                                let others: Vec<(usize, String)> = state
+                                    .app_folders
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, f)| Some(f.id.as_str()) != cur_id)
+                                    .take(12)
+                                    .map(|(i, f)| (i, f.name.clone()))
+                                    .collect();
+                                Some((others, current_folder.map(|(_, n)| n)))
+                            } else {
+                                None
+                            };
                             state.context_target = Some(entry);
-                            (Some((pinned, in_recent)), false)
+                            (Some((pinned, in_recent, folder_opts)), false, false)
                         } else if matches!(hb.action, HitAction::RecentlyInstalledArea) {
-                            (None, true)
+                            (None, true, false)
                         } else {
-                            (None, false)
+                            (None, false, false)
                         }
                     } else {
-                        (None, false)
+                        (None, false, false)
                     }
                 } else {
-                    (None, false)
+                    (None, false, false)
                 }
             };
-            if let Some((pinned, in_recent)) = target_info {
-                show_item_context_menu(hwnd, pinned, in_recent);
+            if folder_menu {
+                show_folder_context_menu(hwnd);
+            } else if let Some((pinned, in_recent, folder_opts)) = target_info {
+                show_item_context_menu(hwnd, pinned, in_recent, folder_opts);
             } else if recent_area {
                 show_recently_installed_menu(hwnd);
             }
@@ -2761,6 +3068,142 @@ unsafe extern "system" fn wnd_proc(
                         copy_to_clipboard(hwnd, &p);
                     }
                 }
+                CTX_FOLDER_NEW => {
+                    let changed = {
+                        let mut guard = APP_STATE.lock();
+                        if let Some(state) = guard.as_mut() {
+                            if let Some(entry) = state.context_target.take() {
+                                let fid = create_app_folder(
+                                    &mut state.app_folders,
+                                    "",
+                                    &[&entry.name],
+                                );
+                                let init_name = state
+                                    .app_folders
+                                    .iter()
+                                    .find(|f| f.id == fid)
+                                    .map(|f| f.name.clone())
+                                    .unwrap_or_else(|| "New folder".to_string());
+                                state.expanded_folders.insert(fid.clone());
+                                state.renaming_folder = Some((fid, init_name));
+                                save_app_folders_async(state);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    }
+                }
+                CTX_FOLDER_REMOVE_APP => {
+                    let changed = {
+                        let mut guard = APP_STATE.lock();
+                        if let Some(state) = guard.as_mut() {
+                            if let Some(entry) = state.context_target.take() {
+                                if remove_app_from_folder(&mut state.app_folders, &entry.name) {
+                                    save_app_folders_async(state);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    }
+                }
+                CTX_FOLDER_RENAME => {
+                    let changed = {
+                        let mut guard = APP_STATE.lock();
+                        if let Some(state) = guard.as_mut() {
+                            if let Some(fid) = state.context_folder_id.take() {
+                                if let Some(name) = state
+                                    .app_folders
+                                    .iter()
+                                    .find(|f| f.id == fid)
+                                    .map(|f| f.name.clone())
+                                {
+                                    state.renaming_folder = Some((fid, name));
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    }
+                }
+                CTX_FOLDER_DELETE => {
+                    let changed = {
+                        let mut guard = APP_STATE.lock();
+                        if let Some(state) = guard.as_mut() {
+                            if let Some(fid) = state.context_folder_id.take() {
+                                if delete_app_folder(&mut state.app_folders, &fid) {
+                                    state.expanded_folders.remove(&fid);
+                                    if matches!(&state.renaming_folder, Some((rid, _)) if rid == &fid)
+                                    {
+                                        state.renaming_folder = None;
+                                    }
+                                    save_app_folders_async(state);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    }
+                }
+                cmd if (CTX_FOLDER_MOVE_BASE..CTX_FOLDER_MOVE_BASE + 100).contains(&cmd) => {
+                    let folder_idx = cmd - CTX_FOLDER_MOVE_BASE;
+                    let changed = {
+                        let mut guard = APP_STATE.lock();
+                        if let Some(state) = guard.as_mut() {
+                            if let Some(entry) = state.context_target.take() {
+                                if let Some(fid) =
+                                    state.app_folders.get(folder_idx).map(|f| f.id.clone())
+                                {
+                                    if add_app_to_folder(&mut state.app_folders, &fid, &entry.name)
+                                    {
+                                        save_app_folders_async(state);
+                                    }
+                                    state.expanded_folders.insert(fid);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -2961,7 +3404,23 @@ unsafe fn show_recently_installed_menu(hwnd: HWND) {
     show_qs_menu(hwnd, pt, MenuAlign::TopLeft, &items, false);
 }
 
-unsafe fn show_item_context_menu(hwnd: HWND, currently_pinned: bool, in_recently_installed: bool) {
+unsafe fn show_folder_context_menu(hwnd: HWND) {
+    let items = [
+        MenuItem::action(CTX_FOLDER_RENAME, "Rename folder").with_glyph("\u{E8AC}"),
+        MenuItem::separator(),
+        MenuItem::action(CTX_FOLDER_DELETE, "Delete folder (ungroup apps)").with_glyph("\u{E74D}"),
+    ];
+    let mut pt = POINT { x: 0, y: 0 };
+    let _ = GetCursorPos(&mut pt);
+    show_qs_menu(hwnd, pt, MenuAlign::TopLeft, &items, false);
+}
+
+unsafe fn show_item_context_menu(
+    hwnd: HWND,
+    currently_pinned: bool,
+    in_recently_installed: bool,
+    folder_opts: Option<(Vec<(usize, String)>, Option<String>)>,
+) {
     let mut items = vec![
         MenuItem::action(CTX_OPEN, "Open").with_glyph("\u{E8E5}"),
         MenuItem::action(CTX_OPEN_FOLDER, "Open location").with_glyph("\u{E8B7}"),
@@ -2974,6 +3433,18 @@ unsafe fn show_item_context_menu(hwnd: HWND, currently_pinned: bool, in_recently
         items.push(MenuItem::action(CTX_PIN_TOGGLE, "Pin to Start").with_glyph("\u{E718}"));
     }
     items.push(MenuItem::action(CTX_COPY_PATH, "Copy path").with_glyph("\u{E8C8}"));
+    if let Some((other_folders, cur_folder_name)) = folder_opts {
+        items.push(MenuItem::separator());
+        items.push(MenuItem::action(CTX_FOLDER_NEW, "Move to new folder...").with_glyph("\u{E8F4}"));
+        for (idx, fname) in other_folders {
+            let label = format!("Move to '{fname}'");
+            items.push(MenuItem::action(CTX_FOLDER_MOVE_BASE + idx, &label).with_glyph("\u{E8B7}"));
+        }
+        if let Some(cur_name) = cur_folder_name {
+            let label = format!("Remove from '{cur_name}'");
+            items.push(MenuItem::action(CTX_FOLDER_REMOVE_APP, &label).with_glyph("\u{E711}"));
+        }
+    }
     if in_recently_installed {
         items.push(MenuItem::separator());
         items.push(MenuItem::action(CTX_CLEAR_RECENTLY_INSTALLED, "Clear list").with_glyph("\u{E74D}"));
@@ -3011,6 +3482,7 @@ fn push_clipped_hitbox(
             action,
             context_entry,
             in_recently_installed: false,
+    context_folder_id: None,
         });
     } else {
         hitboxes.push(HitRect {
@@ -3018,6 +3490,7 @@ fn push_clipped_hitbox(
             action,
             context_entry,
             in_recently_installed: false,
+    context_folder_id: None,
         });
     }
     idx
@@ -3035,7 +3508,9 @@ struct PaintSnapshot {
     selected_idx: usize,
     pinned_apps: Vec<IndexEntry>,
     recently_installed: Vec<IndexEntry>,
-    all_apps_grouped: Vec<(Option<char>, Option<IndexEntry>)>,
+    all_apps_rows: Vec<AllAppsRow>,
+    renaming_folder: Option<(String, String)>,
+    all_apps_dragging: Option<(IndexEntry, i32, i32)>,
     show_hidden_apps: bool,
     hidden_apps_count: usize,
     start_scroll: i32,
@@ -3077,8 +3552,8 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
         } else {
             Vec::new()
         };
-        let (all_apps_grouped, hidden_apps_count) = if state.mode == PanelMode::Start {
-            resolve_all_apps_grouped(state)
+        let (all_apps_rows, hidden_apps_count) = if state.mode == PanelMode::Start {
+            resolve_all_apps_rows(state)
         } else {
             (Vec::new(), 0)
         };
@@ -3094,7 +3569,9 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
             selected_idx: state.selected_idx,
             pinned_apps,
             recently_installed,
-            all_apps_grouped,
+            all_apps_rows,
+            renaming_folder: state.renaming_folder.clone(),
+            all_apps_dragging: state.all_apps_dragging.clone(),
             show_hidden_apps: state.show_hidden_apps,
             hidden_apps_count,
             start_scroll: state.start_scroll,
@@ -3116,6 +3593,8 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
 
     let mut new_hitboxes: Vec<HitRect> = Vec::with_capacity(192);
     let mut new_pin_slots: Vec<(usize, RECT)> = Vec::with_capacity(32);
+    let mut new_folder_drops: Vec<(String, RECT)> = Vec::with_capacity(16);
+    let mut new_all_apps_drops: Vec<(IndexEntry, RECT)> = Vec::with_capacity(64);
     let mut new_start_total_h = 0i32;
     let mut new_start_view_h = 500i32;
     let mut new_start_all_apps_y = 0i32;
@@ -3277,6 +3756,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                     action: HitAction::ClearScope,
                     context_entry: None,
                     in_recently_installed: false,
+    context_folder_id: None,
                 });
                 input_left += pw + pxf(10.0, scale);
             }
@@ -3521,6 +4001,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                             action: HitAction::LaunchEntry(item.entry.clone()),
                             context_entry: Some(item.entry.clone()),
                             in_recently_installed: false,
+    context_folder_id: None,
                         });
                         ry += row_h;
                     }
@@ -3595,6 +4076,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
             action: HitAction::SearchPill,
             context_entry: None,
             in_recently_installed: false,
+    context_folder_id: None,
         });
 
         r.draw_text(
@@ -3725,8 +4207,11 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                 let rec_grid_h = if has_recent { rec_rows as f32 * rec_row_h } else { 0.0 };
 
                 let all_hdr_h = pxf(36.0, scale);
-                let all_row_h = pxf(36.0, scale);
-                let all_rows_h = snap.all_apps_grouped.len() as f32 * all_row_h;
+                let all_rows_h: f32 = snap
+                    .all_apps_rows
+                    .iter()
+                    .map(|row| all_apps_row_height(row, scale))
+                    .sum();
 
                 let gap_sec = pxf(18.0, scale);
                 let all_apps_rel_y = if has_recent {
@@ -4160,16 +4645,18 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                         pxf(68.0, scale),
                         pxf(24.0, scale),
                     );
+                    let mut next_hdr_right = top_btn.x - pxf(6.0, scale);
                     if snap.hidden_apps_count > 0 {
                         let count_txt = snap.hidden_apps_count.to_string();
                         let cw = r.measure_text_width(&count_txt, pxf(11.0, scale), FontKind::Medium);
                         let eye_w = (pxf(28.0, scale) + cw + pxf(10.0, scale)).max(pxf(50.0, scale));
                         let eye_btn = RectF::new(
-                            top_btn.x - pxf(6.0, scale) - eye_w,
+                            next_hdr_right - eye_w,
                             all_hdr_y,
                             eye_w,
                             pxf(24.0, scale),
                         );
+                        next_hdr_right = eye_btn.x - pxf(6.0, scale);
                         let eye_idx = push_clipped_hitbox(
                             &mut new_hitboxes,
                             eye_btn,
@@ -4222,6 +4709,40 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                             false,
                         );
                     }
+                    let new_folder_w = pxf(78.0, scale);
+                    let nf_btn = RectF::new(
+                        next_hdr_right - new_folder_w,
+                        all_hdr_y,
+                        new_folder_w,
+                        pxf(24.0, scale),
+                    );
+                    let nf_idx = push_clipped_hitbox(
+                        &mut new_hitboxes,
+                        nf_btn,
+                        scroll_top,
+                        body_bottom,
+                        HitAction::CreateAppFolder,
+                        None,
+                    );
+                    r.draw_liquid_glass_panel(
+                        nf_btn,
+                        pxf(8.0, scale),
+                        if snap.prev_hover == Some(nf_idx) { col_hover } else { col_card_top },
+                        col_card_bot,
+                        col_sheen_top,
+                        if snap.prev_hover == Some(nf_idx) { col_accent_border } else { col_rim_top },
+                        col_rim_mid,
+                        col_rim_bot,
+                    );
+                    r.draw_text(
+                        "+ Folder",
+                        nf_btn,
+                        pxf(11.5, scale),
+                        FontKind::Medium,
+                        Align::Center,
+                        col_text,
+                        false,
+                    );
                     let tb_idx = push_clipped_hitbox(
                         &mut new_hitboxes,
                         top_btn,
@@ -4253,22 +4774,360 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
 
                 let list_top = all_hdr_y + all_hdr_h;
                 let icon20 = pxf(20.0, scale);
-                let first_visible = if list_top < scroll_top {
-                    (((scroll_top - list_top) / all_row_h).floor() as usize).saturating_sub(1)
-                } else {
-                    0
-                };
-                for idx in first_visible..snap.all_apps_grouped.len() {
-                    let y = list_top + idx as f32 * all_row_h;
+                let drag_pt = snap.all_apps_dragging.as_ref().map(|(e, mx, my)| (&e.name, *mx as f32, *my as f32));
+                let mut cur_y = list_top;
+                for row in &snap.all_apps_rows {
+                    let row_h = all_apps_row_height(row, scale);
+                    let y = cur_y;
+                    cur_y += row_h;
                     if y >= body_bottom {
                         break;
                     }
-                    if y + all_row_h <= scroll_top {
+                    if y + row_h <= scroll_top {
                         continue;
                     }
-                    let rrc = RectF::new(pad, y, grid_w, all_row_h);
-                    match &snap.all_apps_grouped[idx] {
-                        (Some(letter), None) => {
+                    let rrc = RectF::new(pad, y, grid_w, row_h);
+                    match row {
+                        AllAppsRow::FolderHeader {
+                            id,
+                            name,
+                            app_count,
+                            preview_apps,
+                            expanded,
+                        } => {
+                            let is_drop_hover = drag_pt
+                                .map(|(_, mx, my)| {
+                                    mx >= rrc.x && mx < rrc.x + rrc.w && my >= rrc.y && my < rrc.y + rrc.h
+                                })
+                                .unwrap_or(false);
+                            let hdr_idx = push_clipped_hitbox(
+                                &mut new_hitboxes,
+                                rrc,
+                                scroll_top,
+                                body_bottom,
+                                HitAction::ToggleAppFolder(id.clone()),
+                                None,
+                            );
+                            new_hitboxes[hdr_idx].context_folder_id = Some(id.clone());
+                            let clipped = new_hitboxes[hdr_idx].rect;
+                            if clipped.bottom > clipped.top && clipped.right > clipped.left {
+                                new_folder_drops.push((id.clone(), clipped));
+                            }
+
+                            let hovered = snap.prev_hover == Some(hdr_idx);
+                            if is_drop_hover {
+                                r.fill_rounded_rect(rrc, pxf(9.0, scale), col_selected_top);
+                                r.stroke_rounded_rect(rrc, pxf(9.0, scale), col_accent, 1.5);
+                            } else if hovered {
+                                r.fill_rounded_rect(rrc, pxf(9.0, scale), col_hover);
+                            } else {
+                                r.fill_rounded_rect(rrc, pxf(9.0, scale), col_card);
+                                r.stroke_rounded_rect(rrc, pxf(9.0, scale), col_hairline, 1.0);
+                            }
+
+                            // 28x28 rounded mini-icon preview box (2x2 grid or empty folder glyph)
+                            let box_sz = pxf(28.0, scale);
+                            let box_rc = RectF::new(
+                                rrc.x + pxf(8.0, scale),
+                                rrc.y + (rrc.h - box_sz) * 0.5,
+                                box_sz,
+                                box_sz,
+                            );
+                            r.fill_rounded_rect(box_rc, pxf(7.0, scale), col_selected_top);
+                            r.stroke_rounded_rect(box_rc, pxf(7.0, scale), col_hairline, 1.0);
+                            if preview_apps.is_empty() {
+                                r.draw_text(
+                                    "\u{E8B7}",
+                                    box_rc,
+                                    pxf(14.0, scale),
+                                    FontKind::Glyph,
+                                    Align::Center,
+                                    col_accent,
+                                    false,
+                                );
+                            } else {
+                                let cell = pxf(10.0, scale);
+                                let gap = pxf(2.0, scale);
+                                let gx0 = box_rc.x + (box_sz - (cell * 2.0 + gap)) * 0.5;
+                                let gy0 = box_rc.y + (box_sz - (cell * 2.0 + gap)) * 0.5;
+                                for (i, papp) in preview_apps.iter().take(4).enumerate() {
+                                    let cx = gx0 + (i % 2) as f32 * (cell + gap);
+                                    let cy = gy0 + (i / 2) as f32 * (cell + gap);
+                                    draw_icon_d2d(
+                                        r,
+                                        snap.icons.get_or_queue(papp, 16),
+                                        RectF::new(cx, cy, cell, cell),
+                                        1.0,
+                                    );
+                                }
+                            }
+
+                            let text_x = rrc.x + pxf(44.0, scale);
+                            let chev_rc = RectF::new(
+                                rrc.x + rrc.w - pxf(30.0, scale),
+                                rrc.y,
+                                pxf(24.0, scale),
+                                rrc.h,
+                            );
+                            if let Some((rid, draft)) = &snap.renaming_folder {
+                                if rid == id {
+                                    let edit_w = (chev_rc.x - text_x - pxf(82.0, scale)).max(pxf(110.0, scale));
+                                    let edit_rc = RectF::new(
+                                        text_x,
+                                        rrc.y + pxf(8.0, scale),
+                                        edit_w,
+                                        rrc.h - pxf(16.0, scale),
+                                    );
+                                    r.fill_rounded_rect(edit_rc, pxf(6.0, scale), col_glass_bot);
+                                    r.stroke_rounded_rect(edit_rc, pxf(6.0, scale), col_accent, 1.5);
+                                    let caret_txt = format!("{draft}|");
+                                    r.draw_text(
+                                        &caret_txt,
+                                        RectF::new(
+                                            edit_rc.x + pxf(8.0, scale),
+                                            edit_rc.y,
+                                            edit_rc.w - pxf(14.0, scale),
+                                            edit_rc.h,
+                                        ),
+                                        pxf(12.5, scale),
+                                        FontKind::SemiBold,
+                                        Align::Left,
+                                        col_text,
+                                        true,
+                                    );
+                                    r.draw_text(
+                                        "Enter to save",
+                                        RectF::new(
+                                            edit_rc.x + edit_rc.w + pxf(8.0, scale),
+                                            rrc.y,
+                                            pxf(74.0, scale),
+                                            rrc.h,
+                                        ),
+                                        pxf(10.5, scale),
+                                        FontKind::Regular,
+                                        Align::Left,
+                                        col_muted,
+                                        false,
+                                    );
+                                } else {
+                                    r.draw_text(
+                                        name,
+                                        RectF::new(
+                                            text_x,
+                                            rrc.y,
+                                            (chev_rc.x - text_x - pxf(42.0, scale)).max(40.0),
+                                            rrc.h,
+                                        ),
+                                        pxf(13.0, scale),
+                                        FontKind::SemiBold,
+                                        Align::Left,
+                                        col_text,
+                                        true,
+                                    );
+                                    let cnt = app_count.to_string();
+                                    let badge_rc = RectF::new(
+                                        chev_rc.x - pxf(30.0, scale),
+                                        rrc.y + (rrc.h - pxf(18.0, scale)) * 0.5,
+                                        pxf(24.0, scale),
+                                        pxf(18.0, scale),
+                                    );
+                                    r.fill_rounded_rect(badge_rc, pxf(9.0, scale), col_card);
+                                    r.draw_text(
+                                        &cnt,
+                                        badge_rc,
+                                        pxf(10.5, scale),
+                                        FontKind::Medium,
+                                        Align::Center,
+                                        col_muted,
+                                        false,
+                                    );
+                                }
+                            } else {
+                                r.draw_text(
+                                    name,
+                                    RectF::new(
+                                        text_x,
+                                        rrc.y,
+                                        (chev_rc.x - text_x - pxf(42.0, scale)).max(40.0),
+                                        rrc.h,
+                                    ),
+                                    pxf(13.0, scale),
+                                    FontKind::SemiBold,
+                                    Align::Left,
+                                    col_text,
+                                    true,
+                                );
+                                let cnt = app_count.to_string();
+                                let badge_rc = RectF::new(
+                                    chev_rc.x - pxf(30.0, scale),
+                                    rrc.y + (rrc.h - pxf(18.0, scale)) * 0.5,
+                                    pxf(24.0, scale),
+                                    pxf(18.0, scale),
+                                );
+                                r.fill_rounded_rect(badge_rc, pxf(9.0, scale), col_card);
+                                r.draw_text(
+                                    &cnt,
+                                    badge_rc,
+                                    pxf(10.5, scale),
+                                    FontKind::Medium,
+                                    Align::Center,
+                                    col_muted,
+                                    false,
+                                );
+                            }
+                            r.draw_text(
+                                if *expanded { "\u{E70D}" } else { "\u{E76C}" },
+                                chev_rc,
+                                pxf(10.5, scale),
+                                FontKind::Glyph,
+                                Align::Center,
+                                col_muted,
+                                false,
+                            );
+                        }
+                        AllAppsRow::FolderEmptyHint => {
+                            let gx = rrc.x + pxf(21.0, scale);
+                            r.draw_line(gx, rrc.y, gx, rrc.y + rrc.h, col_accent_border, 1.5);
+                            r.draw_text(
+                                "Drag apps here or right-click any app to add",
+                                RectF::new(
+                                    rrc.x + pxf(34.0, scale),
+                                    rrc.y,
+                                    rrc.w - pxf(40.0, scale),
+                                    rrc.h,
+                                ),
+                                pxf(11.0, scale),
+                                FontKind::Regular,
+                                Align::Left,
+                                col_muted,
+                                true,
+                            );
+                        }
+                        AllAppsRow::FolderApp { entry: app } => {
+                            let gx = rrc.x + pxf(21.0, scale);
+                            r.draw_line(gx, rrc.y, gx, rrc.y + rrc.h, col_accent_border, 1.5);
+                            let indent_rc = RectF::new(
+                                rrc.x + pxf(28.0, scale),
+                                rrc.y,
+                                rrc.w - pxf(28.0, scale),
+                                rrc.h,
+                            );
+                            let is_app_pinned = is_pinned(&snap.pinned_names, &app.name);
+                            let btn_sz = pxf(24.0, scale);
+                            let rem_rc = RectF::new(
+                                indent_rc.x + indent_rc.w - btn_sz - pxf(6.0, scale),
+                                indent_rc.y + (indent_rc.h - btn_sz) * 0.5,
+                                btn_sz,
+                                btn_sz,
+                            );
+                            let pin_rc = RectF::new(
+                                rem_rc.x - btn_sz - pxf(4.0, scale),
+                                rem_rc.y,
+                                btn_sz,
+                                btn_sz,
+                            );
+
+                            let row_idx = push_clipped_hitbox(
+                                &mut new_hitboxes,
+                                indent_rc,
+                                scroll_top,
+                                body_bottom,
+                                HitAction::AllAppsRow(app.clone()),
+                                Some(app.clone()),
+                            );
+                            let pin_hb_idx = push_clipped_hitbox(
+                                &mut new_hitboxes,
+                                pin_rc,
+                                scroll_top,
+                                body_bottom,
+                                HitAction::TogglePinApp(app.name.clone()),
+                                None,
+                            );
+                            let rem_hb_idx = push_clipped_hitbox(
+                                &mut new_hitboxes,
+                                rem_rc,
+                                scroll_top,
+                                body_bottom,
+                                HitAction::RemoveFromFolder(app.name.clone()),
+                                None,
+                            );
+                            let row_hovered = snap.prev_hover == Some(row_idx)
+                                || snap.prev_hover == Some(pin_hb_idx)
+                                || snap.prev_hover == Some(rem_hb_idx);
+                            if row_hovered {
+                                r.fill_rounded_rect(indent_rc, pxf(8.0, scale), col_hover);
+                            }
+
+                            draw_icon_d2d(
+                                r,
+                                snap.icons.get_or_queue(app, 20),
+                                RectF::new(
+                                    indent_rc.x + pxf(8.0, scale),
+                                    indent_rc.y + (indent_rc.h - icon20) * 0.5,
+                                    icon20,
+                                    icon20,
+                                ),
+                                1.0,
+                            );
+                            r.draw_text(
+                                &app.name,
+                                RectF::new(
+                                    indent_rc.x + pxf(36.0, scale),
+                                    indent_rc.y,
+                                    indent_rc.w - pxf(104.0, scale),
+                                    indent_rc.h,
+                                ),
+                                pxf(12.5, scale),
+                                FontKind::Regular,
+                                Align::Left,
+                                col_text,
+                                true,
+                            );
+                            if is_app_pinned || row_hovered || snap.edit_pins {
+                                let pbg = if is_app_pinned {
+                                    col_selected_top
+                                } else if snap.prev_hover == Some(pin_hb_idx) {
+                                    col_pill_hover
+                                } else {
+                                    col_card
+                                };
+                                r.fill_rounded_rect(pin_rc, pxf(7.0, scale), pbg);
+                                r.stroke_rounded_rect(
+                                    pin_rc,
+                                    pxf(7.0, scale),
+                                    if is_app_pinned { col_accent } else { col_hairline },
+                                    1.0,
+                                );
+                                r.draw_text(
+                                    "\u{E718}",
+                                    pin_rc,
+                                    pxf(11.5, scale),
+                                    FontKind::Glyph,
+                                    Align::Center,
+                                    if is_app_pinned { col_accent } else { col_muted },
+                                    false,
+                                );
+                            }
+                            if row_hovered {
+                                let rbg = if snap.prev_hover == Some(rem_hb_idx) {
+                                    col_pill_hover
+                                } else {
+                                    col_card
+                                };
+                                r.fill_rounded_rect(rem_rc, pxf(7.0, scale), rbg);
+                                r.stroke_rounded_rect(rem_rc, pxf(7.0, scale), col_hairline, 1.0);
+                                r.draw_text(
+                                    "\u{E711}",
+                                    rem_rc,
+                                    pxf(10.0, scale),
+                                    FontKind::Glyph,
+                                    Align::Center,
+                                    col_muted,
+                                    false,
+                                );
+                            }
+                        }
+                        AllAppsRow::LetterHeader(letter) => {
                             let ls = letter.to_string();
                             r.draw_text(
                                 &ls,
@@ -4280,7 +5139,16 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                                 false,
                             );
                         }
-                        (None, Some(app)) => {
+                        AllAppsRow::AppRow(app) => {
+                            let is_drop_hover = drag_pt
+                                .map(|(dname, mx, my)| {
+                                    !dname.eq_ignore_ascii_case(&app.name)
+                                        && mx >= rrc.x
+                                        && mx < rrc.x + rrc.w
+                                        && my >= rrc.y
+                                        && my < rrc.y + rrc.h
+                                })
+                                .unwrap_or(false);
                             let is_app_pinned = is_pinned(&snap.pinned_names, &app.name);
                             let pin_btn_sz = pxf(26.0, scale);
                             let pin_rc = RectF::new(
@@ -4295,9 +5163,13 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                                 rrc,
                                 scroll_top,
                                 body_bottom,
-                                HitAction::LaunchEntry(app.clone()),
+                                HitAction::AllAppsRow(app.clone()),
                                 Some(app.clone()),
                             );
+                            let clipped = new_hitboxes[row_idx].rect;
+                            if clipped.bottom > clipped.top && clipped.right > clipped.left {
+                                new_all_apps_drops.push((app.clone(), clipped));
+                            }
                             let pin_hb_idx = push_clipped_hitbox(
                                 &mut new_hitboxes,
                                 pin_rc,
@@ -4309,7 +5181,10 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
 
                             let row_hovered = snap.prev_hover == Some(row_idx)
                                 || snap.prev_hover == Some(pin_hb_idx);
-                            if row_hovered {
+                            if is_drop_hover {
+                                r.fill_rounded_rect(rrc, pxf(8.0, scale), col_selected_top);
+                                r.stroke_rounded_rect(rrc, pxf(8.0, scale), col_accent, 1.5);
+                            } else if row_hovered {
                                 r.fill_rounded_rect(rrc, pxf(8.0, scale), col_hover);
                             }
 
@@ -4329,7 +5204,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                                 RectF::new(
                                     rrc.x + pxf(40.0, scale),
                                     rrc.y,
-                                    rrc.w - pxf(78.0, scale),
+                                    rrc.w - pxf(if is_drop_hover { 140.0 } else { 78.0 }, scale),
                                     rrc.h,
                                 ),
                                 pxf(12.5, scale),
@@ -4339,7 +5214,24 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                                 true,
                             );
 
-                            if is_app_pinned || row_hovered || snap.edit_pins {
+                            if is_drop_hover {
+                                let pill_rc = RectF::new(
+                                    rrc.x + rrc.w - pxf(96.0, scale),
+                                    rrc.y + (rrc.h - pxf(20.0, scale)) * 0.5,
+                                    pxf(88.0, scale),
+                                    pxf(20.0, scale),
+                                );
+                                r.fill_rounded_rect(pill_rc, pxf(10.0, scale), col_accent);
+                                r.draw_text(
+                                    "Create folder",
+                                    pill_rc,
+                                    pxf(10.5, scale),
+                                    FontKind::SemiBold,
+                                    Align::Center,
+                                    ColorF::rgba(1.0, 1.0, 1.0, 1.0),
+                                    false,
+                                );
+                            } else if is_app_pinned || row_hovered || snap.edit_pins {
                                 let pbg = if is_app_pinned {
                                     col_selected_top
                                 } else if snap.prev_hover == Some(pin_hb_idx) {
@@ -4365,7 +5257,6 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                                 );
                             }
                         }
-                        _ => {}
                     }
                 }
 
@@ -4386,6 +5277,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                         action: HitAction::StartScrollbarTrack,
                         context_entry: None,
                         in_recently_installed: false,
+    context_folder_id: None,
                     });
                     let thumb_h = ((view_h / new_start_total_h as f32) * track.h)
                         .max(pxf(32.0, scale));
@@ -4403,13 +5295,25 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                     );
                 }
 
-                // Floating drag ghost pill during tile reorder
-                if let Some((_, dx, dy, drag_name)) = &snap.pin_dragging {
-                    let gw = (r.measure_text_width(drag_name, pxf(12.0, scale), FontKind::Medium) + pxf(24.0, scale))
-                        .clamp(pxf(80.0, scale), pxf(180.0, scale));
+                // Floating drag ghost pill during tile reorder or folder drag
+                let ghost_item = snap
+                    .pin_dragging
+                    .as_ref()
+                    .map(|(_, dx, dy, name)| (*dx, *dy, name.as_str(), None))
+                    .or_else(|| {
+                        snap.all_apps_dragging
+                            .as_ref()
+                            .map(|(entry, dx, dy)| (*dx, *dy, entry.name.as_str(), Some(entry)))
+                    });
+                if let Some((dx, dy, drag_name, drag_entry)) = ghost_item {
+                    let extra_w = if drag_entry.is_some() { pxf(24.0, scale) } else { 0.0 };
+                    let gw = (r.measure_text_width(drag_name, pxf(12.0, scale), FontKind::Medium)
+                        + pxf(24.0, scale)
+                        + extra_w)
+                        .clamp(pxf(80.0, scale), pxf(210.0, scale));
                     let gh = pxf(30.0, scale);
-                    let gx = (*dx as f32 + pxf(12.0, scale)).clamp(4.0, width - gw - 4.0);
-                    let gy = (*dy as f32 - gh * 0.5).clamp(4.0, height - gh - 4.0);
+                    let gx = (dx as f32 + pxf(12.0, scale)).clamp(4.0, width - gw - 4.0);
+                    let gy = (dy as f32 - gh * 0.5).clamp(4.0, height - gh - 4.0);
                     let grc = RectF::new(gx, gy, gw, gh);
                     r.draw_liquid_glass_panel(
                         grc,
@@ -4421,15 +5325,39 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                         col_rim_mid,
                         col_rim_bot,
                     );
-                    r.draw_text(
-                        drag_name,
-                        RectF::new(grc.x + pxf(8.0, scale), grc.y, grc.w - pxf(16.0, scale), grc.h),
-                        pxf(12.0, scale),
-                        FontKind::Medium,
-                        Align::Center,
-                        col_text,
-                        true,
-                    );
+                    if let Some(entry) = drag_entry {
+                        let ic = pxf(16.0, scale);
+                        draw_icon_d2d(
+                            r,
+                            snap.icons.get_or_queue(entry, 20),
+                            RectF::new(grc.x + pxf(8.0, scale), grc.y + (gh - ic) * 0.5, ic, ic),
+                            1.0,
+                        );
+                        r.draw_text(
+                            drag_name,
+                            RectF::new(
+                                grc.x + pxf(28.0, scale),
+                                grc.y,
+                                grc.w - pxf(36.0, scale),
+                                grc.h,
+                            ),
+                            pxf(12.0, scale),
+                            FontKind::Medium,
+                            Align::Left,
+                            col_text,
+                            true,
+                        );
+                    } else {
+                        r.draw_text(
+                            drag_name,
+                            RectF::new(grc.x + pxf(8.0, scale), grc.y, grc.w - pxf(16.0, scale), grc.h),
+                            pxf(12.0, scale),
+                            FontKind::Medium,
+                            Align::Center,
+                            col_text,
+                            true,
+                        );
+                    }
                 }
             }
             PanelMode::Search => {
@@ -4478,6 +5406,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                         action: HitAction::FilterTab(f),
                         context_entry: None,
                         in_recently_installed: false,
+    context_folder_id: None,
                     });
                     tx += tw + pxf(6.0, scale);
                 }
@@ -4577,6 +5506,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                         action: HitAction::SelectSearchRow(0),
                         context_entry: Some(best.clone()),
                         in_recently_installed: false,
+    context_folder_id: None,
                     });
 
                     let mut ry = best_rc.y + best_rc.h + pxf(10.0, scale);
@@ -4658,6 +5588,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                             action: HitAction::SelectSearchRow(idx),
                             context_entry: Some(item.entry.clone()),
                             in_recently_installed: false,
+    context_folder_id: None,
                         });
                         ry += row_h + pxf(2.0, scale);
                     }
@@ -4801,6 +5732,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                                 action: act,
                                 context_entry: None,
                                 in_recently_installed: false,
+    context_folder_id: None,
                             });
                             ay += ah + pxf(4.0, scale);
                         }
@@ -4874,6 +5806,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                 action: act,
                 context_entry: None,
                 in_recently_installed: false,
+    context_folder_id: None,
             });
             bx -= btn_sz + pxf(6.0, scale);
         }
@@ -4977,6 +5910,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                     action: HitAction::OpenTaskManager,
                     context_entry: None,
                     in_recently_installed: false,
+    context_folder_id: None,
                 });
             }
         }
@@ -4988,6 +5922,8 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
     if let Some(state) = guard.as_mut() {
         state.hitboxes = new_hitboxes;
         state.pin_slot_rects = new_pin_slots;
+        state.folder_drop_rects = new_folder_drops;
+        state.all_apps_drop_rects = new_all_apps_drops;
         state.start_total_h = new_start_total_h;
         state.start_view_h = new_start_view_h;
         state.start_all_apps_y = new_start_all_apps_y;

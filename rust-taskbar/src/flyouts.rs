@@ -4,8 +4,8 @@ use crate::sys_worker::{SysCmd, SysWorkerHandle};
 use crate::tray::{TrayClickKind, TrayClickOutcome, TrayManager};
 use crate::win_util::{
     apply_acrylic_backdrop, apply_pill_window_region, broadcast_winlite_theme_changed,
-    force_foreground, load_embedded_app_icon, module_handle, send_win_ctrl_key, shell_open,
-    to_wide, toggle_windows_theme_mode, trim_working_set, AsyncIconStore,
+    force_foreground, load_embedded_app_icon, module_handle, shell_open, to_wide,
+    toggle_windows_theme_mode, trim_working_set, AsyncIconStore,
 };
 use crate::window_tracker;
 use parking_lot::Mutex;
@@ -17,28 +17,40 @@ use rust_taskbar::calendar::{
 use rust_taskbar::config::{load_tray_prefs, save_tray_prefs, Config, TaskbarPosition, TrayPrefs};
 use rust_taskbar::layout::RectF;
 use rust_taskbar::model::{
-    battery_summary, effective_media_status, volume_glyph, wifi_glyph, AppAudioSession,
-    BatteryStatus, DisplayTopology, KeyboardLayoutInfo, NotificationEntry, NotificationSource,
-    PowerMode, SystemStatusSnapshot, TaskbarItem, TrayAppEntry, WifiNetworkEntry, LOFI_STATIONS,
+    battery_summary, effective_media_status, friendly_app_name, volume_glyph, wifi_glyph,
+    AppAudioSession, BatteryStatus, DisplayTopology, KeyboardLayoutInfo, NotificationEntry,
+    NotificationSource, PowerMode, SystemStatusSnapshot, TaskbarItem, TrayAppEntry,
+    VirtualDesktopSnapshot, WifiNetworkEntry, WindowEntry, LOFI_STATIONS,
 };
 use rust_taskbar::theme::{
     load_shared_theme_preset, save_shared_theme_preset, Rgba, TaskbarPalette, ThemeMode,
     ThemePreset,
 };
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use win_lite_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+    DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+    DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromRect, ScreenToClient, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
-    SetTimer, SetWindowPos, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
-    IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassW, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST, IDC_ARROW, MSLLHOOKSTRUCT,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WH_MOUSE_LL,
     WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -46,12 +58,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_MBUTTONDOWN: u32 = 0x0207;
 
 const TIMER_FLYOUT_TICK: usize = 201;
 const TIMER_OSD_HIDE: usize = 202;
 const TIMER_ANIM: usize = 203;
 const TIMER_IDLE_TRIM: usize = 204;
 const TIMER_TRAY_MENU_WATCH: usize = 205;
+const TIMER_TASKVIEW_REFRESH: usize = 206;
 
 const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(220);
 const IDLE_TRIM_DELAY_MS: u32 = 15_000;
@@ -64,6 +79,129 @@ const CAL_CARD_EXPANDED_DIP: f32 = 382.0;
 const CAL_CARD_COLLAPSED_DIP: f32 = 52.0;
 
 pub const WM_APP_FLYOUT_COMMAND: u32 = 0x8000 + 40;
+const WM_APP_FLYOUT_HIDE: u32 = 0x8000 + 41;
+
+static FLYOUT_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static FLYOUT_VISIBLE: AtomicBool = AtomicBool::new(false);
+static FLYOUT_IN_MENU: AtomicBool = AtomicBool::new(false);
+static FLYOUT_OPEN_GEN: AtomicU64 = AtomicU64::new(0);
+static FLYOUT_RECT_L: AtomicI32 = AtomicI32::new(0);
+static FLYOUT_RECT_T: AtomicI32 = AtomicI32::new(0);
+static FLYOUT_RECT_R: AtomicI32 = AtomicI32::new(0);
+static FLYOUT_RECT_B: AtomicI32 = AtomicI32::new(0);
+static FLYOUT_BAR_L: AtomicI32 = AtomicI32::new(0);
+static FLYOUT_BAR_T: AtomicI32 = AtomicI32::new(0);
+static FLYOUT_BAR_R: AtomicI32 = AtomicI32::new(0);
+static FLYOUT_BAR_B: AtomicI32 = AtomicI32::new(0);
+static FLYOUT_MOUSE_HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
+
+#[inline]
+fn update_cached_flyout_rect(x: i32, y: i32, w: i32, h: i32) {
+    FLYOUT_RECT_L.store(x, Ordering::Release);
+    FLYOUT_RECT_T.store(y, Ordering::Release);
+    FLYOUT_RECT_R.store(x.saturating_add(w), Ordering::Release);
+    FLYOUT_RECT_B.store(y.saturating_add(h), Ordering::Release);
+}
+
+#[inline]
+fn update_cached_bar_rect(rc: RECT) {
+    FLYOUT_BAR_L.store(rc.left, Ordering::Release);
+    FLYOUT_BAR_T.store(rc.top, Ordering::Release);
+    FLYOUT_BAR_R.store(rc.right, Ordering::Release);
+    FLYOUT_BAR_B.store(rc.bottom, Ordering::Release);
+}
+
+#[inline]
+fn set_flyout_in_menu(in_menu: bool) {
+    FLYOUT_IN_MENU.store(in_menu, Ordering::Release);
+}
+
+#[inline]
+fn point_in_rect_atomics(
+    pt: POINT,
+    l: &AtomicI32,
+    t: &AtomicI32,
+    r: &AtomicI32,
+    b: &AtomicI32,
+) -> bool {
+    let left = l.load(Ordering::Acquire);
+    let top = t.load(Ordering::Acquire);
+    let right = r.load(Ordering::Acquire);
+    let bottom = b.load(Ordering::Acquire);
+    pt.x >= left && pt.x < right && pt.y >= top && pt.y < bottom
+}
+
+fn install_flyout_mouse_hook() {
+    if FLYOUT_MOUSE_HOOK_RAW.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    unsafe {
+        let hinst = module_handle();
+        if let Ok(hhook) = SetWindowsHookExW(WH_MOUSE_LL, Some(flyout_ll_mouse_proc), hinst, 0) {
+            let raw = hhook.0 as isize;
+            if raw != 0 {
+                if FLYOUT_MOUSE_HOOK_RAW
+                    .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    let _ = UnhookWindowsHookEx(hhook);
+                }
+            }
+        }
+    }
+}
+
+fn uninstall_flyout_mouse_hook() {
+    let raw = FLYOUT_MOUSE_HOOK_RAW.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+        }
+    }
+}
+
+unsafe extern "system" fn flyout_ll_mouse_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+            && FLYOUT_VISIBLE.load(Ordering::Acquire)
+            && !FLYOUT_IN_MENU.load(Ordering::Acquire)
+        {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let in_flyout = point_in_rect_atomics(
+                ms.pt,
+                &FLYOUT_RECT_L,
+                &FLYOUT_RECT_T,
+                &FLYOUT_RECT_R,
+                &FLYOUT_RECT_B,
+            );
+            let in_bar = point_in_rect_atomics(
+                ms.pt,
+                &FLYOUT_BAR_L,
+                &FLYOUT_BAR_T,
+                &FLYOUT_BAR_R,
+                &FLYOUT_BAR_B,
+            );
+            if !in_flyout && !in_bar {
+                let hwnd_raw = FLYOUT_HWND_RAW.load(Ordering::Acquire);
+                let gen = FLYOUT_OPEN_GEN.load(Ordering::Acquire);
+                if hwnd_raw != 0 {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        WM_APP_FLYOUT_HIDE,
+                        WPARAM(gen as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
 pub const CMD_RELOAD_PINS: usize = 1;
 pub const CMD_RESTORE_AND_EXIT: usize = 2;
 pub const CMD_TOGGLE_ALIGNMENT: usize = 3;
@@ -88,6 +226,7 @@ pub enum FlyoutKind {
     Calendar,
     Media,
     TaskView,
+    AltTab,
     WindowGroup { item_key: String },
     KeyboardLayouts,
     TrayOverflow,
@@ -127,6 +266,7 @@ enum FlyoutAction {
     ToggleDnd,
     ClearNotifications,
     DismissNotification { id: u64, winrt_id: Option<u32> },
+    FocusNotificationApp(String),
     CalToggleCollapse,
     CalPrevMonth,
     CalNextMonth,
@@ -139,6 +279,12 @@ enum FlyoutAction {
     DesktopPrev,
     DesktopNext,
     DesktopNew,
+    DesktopSwitch(usize),
+    DesktopClose(usize),
+    MoveWindowNextDesktop {
+        hwnd: isize,
+        current_desktop_idx: usize,
+    },
     LaunchGroupNew(String),
     SelectKeyboard(isize),
     ActivateTrayApp(TrayAppEntry),
@@ -192,6 +338,13 @@ struct FlyoutState {
     loading_audio: bool,
     app_slider_rects: Vec<(u32, RectF)>,
     items: Vec<TaskbarItem>,
+    vd_snapshot: VirtualDesktopSnapshot,
+    tv_windows: Vec<WindowEntry>,
+    tv_selected_desktop: usize,
+    alt_tab_windows: Vec<WindowEntry>,
+    alt_tab_selected: usize,
+    alt_tab_cols: usize,
+    alt_tab_via_touchpad: bool,
     layouts: Vec<KeyboardLayoutInfo>,
     tray_apps: Vec<TrayAppEntry>,
     tray_icon_rects: Vec<(RectF, TrayAppEntry)>,
@@ -269,6 +422,13 @@ fn flyout_lock() -> &'static Mutex<FlyoutState> {
             loading_audio: false,
             app_slider_rects: Vec::new(),
             items: Vec::new(),
+            vd_snapshot: VirtualDesktopSnapshot::default(),
+            tv_windows: Vec::new(),
+            tv_selected_desktop: 0,
+            alt_tab_windows: Vec::new(),
+            alt_tab_selected: 0,
+            alt_tab_cols: 1,
+            alt_tab_via_touchpad: false,
             layouts: Vec::new(),
             tray_apps: Vec::new(),
             tray_icon_rects: Vec::new(),
@@ -561,6 +721,7 @@ pub fn create_flyout_window(
         );
 
         worker.set_flyout_hwnd(hwnd);
+        FLYOUT_HWND_RAW.store(hwnd.0 as isize, Ordering::Release);
 
         let renderer = D2dRenderer::new(hwnd).ok();
         {
@@ -610,13 +771,292 @@ pub fn update_flyout_theme(palette: TaskbarPalette) {
     }
 }
 
+pub fn is_any_flyout_visible() -> bool {
+    FLYOUT_VISIBLE.load(Ordering::Acquire)
+}
+
 pub fn is_flyout_visible_kind(kind: &FlyoutKind) -> bool {
     let g = flyout_lock().lock();
     g.visible && &g.kind == kind
 }
 
-pub fn hide_flyout() {
+thread_local! {
+    /// Active DWM thumbnails owned by the UI thread for `FlyoutKind::AltTab`: `(src_hwnd, hthumbnail)`.
+    static ALT_TAB_THUMBS: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn clear_alt_tab_thumbnails() {
+    ALT_TAB_THUMBS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        for (_, hthumb) in list.drain(..) {
+            if hthumb != 0 {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(hthumb);
+                }
+            }
+        }
+    });
+}
+
+fn update_alt_tab_thumbnail(flyout_hwnd: HWND, src_hwnd: isize, slot: RectF) -> bool {
+    let hthumb = ALT_TAB_THUMBS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some((_, existing)) = list.iter().find(|(h, _)| *h == src_hwnd) {
+            return Some(*existing);
+        }
+        let mut registered: isize = 0;
+        let ok = unsafe {
+            DwmRegisterThumbnail(
+                flyout_hwnd,
+                HWND(src_hwnd as *mut _),
+            )
+        };
+        if let Ok(t) = ok {
+            registered = t;
+            if registered != 0 {
+                list.push((src_hwnd, registered));
+                return Some(registered);
+            }
+        }
+        let _ = registered;
+        None
+    });
+    let Some(thumb) = hthumb else {
+        return false;
+    };
+    let dest = if let Ok(src_sz) = unsafe { DwmQueryThumbnailSourceSize(thumb) } {
+        if src_sz.cx > 0 && src_sz.cy > 0 {
+            let sw = src_sz.cx as f32;
+            let sh = src_sz.cy as f32;
+            let scale_fit = (slot.w / sw).min(slot.h / sh).min(1.0);
+            let dw = (sw * scale_fit).round().max(1.0);
+            let dh = (sh * scale_fit).round().max(1.0);
+            let dx = (slot.x + (slot.w - dw) * 0.5).round();
+            let dy = (slot.y + (slot.h - dh) * 0.5).round();
+            RECT {
+                left: dx as i32,
+                top: dy as i32,
+                right: (dx + dw) as i32,
+                bottom: (dy + dh) as i32,
+            }
+        } else {
+            RECT {
+                left: slot.x.round() as i32,
+                top: slot.y.round() as i32,
+                right: (slot.x + slot.w).round() as i32,
+                bottom: (slot.y + slot.h).round() as i32,
+            }
+        }
+    } else {
+        RECT {
+            left: slot.x.round() as i32,
+            top: slot.y.round() as i32,
+            right: (slot.x + slot.w).round() as i32,
+            bottom: (slot.y + slot.h).round() as i32,
+        }
+    };
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION
+            | DWM_TNP_OPACITY
+            | DWM_TNP_VISIBLE
+            | DWM_TNP_SOURCECLIENTAREAONLY,
+        rcDestination: dest,
+        rcSource: RECT::default(),
+        opacity: 255,
+        fVisible: BOOL(1),
+        fSourceClientAreaOnly: BOOL(0),
+    };
+    unsafe { DwmUpdateThumbnailProperties(thumb, &props).is_ok() }
+}
+
+fn retain_alt_tab_thumbnails(active_srcs: &[isize]) {
+    ALT_TAB_THUMBS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.retain(|(src, hthumb)| {
+            if active_srcs.contains(src) {
+                true
+            } else {
+                if *hthumb != 0 {
+                    unsafe {
+                        let _ = DwmUnregisterThumbnail(*hthumb);
+                    }
+                }
+                false
+            }
+        });
+    });
+}
+
+fn alt_tab_layout_dims(win_count: usize, s: f32) -> (usize, i32, i32, f32, f32, f32, f32) {
+    let cols = win_count.clamp(1, 5);
+    let rows = ((win_count.max(1) + cols - 1) / cols).clamp(1, 3);
+    let pad = 18.0 * s;
+    let hdr_h = 34.0 * s;
+    let gap = 12.0 * s;
+    let card_w = 212.0 * s;
+    let card_h = 156.0 * s;
+    let w_px = (pad * 2.0 + cols as f32 * card_w + (cols.saturating_sub(1)) as f32 * gap).round() as i32;
+    let h_px = (pad * 2.0 + hdr_h + rows as f32 * card_h + (rows.saturating_sub(1)) as f32 * gap).round() as i32;
+    (cols, w_px, h_px, pad, hdr_h, gap, card_w)
+}
+
+pub fn alt_tab_step(
+    delta: i32,
+    via_touchpad: bool,
+    anchor_bar_rect: RECT,
+    scale: f32,
+    cfg: Config,
+) {
+    let (hwnd, already_open) = {
+        let mut g = flyout_lock().lock();
+        if g.visible && matches!(g.kind, FlyoutKind::AltTab) {
+            let len = g.alt_tab_windows.len();
+            if len > 0 {
+                let next = (g.alt_tab_selected as isize + delta as isize).rem_euclid(len as isize) as usize;
+                g.alt_tab_selected = next;
+                g.alt_tab_via_touchpad = via_touchpad;
+            }
+            (g.hwnd, true)
+        } else {
+            (g.hwnd, false)
+        }
+    };
+    if hwnd.0.is_null() {
+        return;
+    }
+    if already_open {
+        invalidate_flyout(hwnd);
+        return;
+    }
+
+    clear_alt_tab_thumbnails();
+    let own_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+    let windows = window_tracker::enumerate_taskbar_windows(own_pid, &std::collections::HashSet::new());
+    if windows.is_empty() {
+        return;
+    }
+    let selected = if windows.len() >= 2 {
+        if delta >= 0 { 1 } else { windows.len() - 1 }
+    } else {
+        0
+    };
+
+    let preset = load_shared_theme_preset().unwrap_or_default();
+    let (sys_mode, accent_rgb) = crate::win_util::read_system_theme_and_accent();
+    let palette = TaskbarPalette::from_preset(preset, sys_mode, accent_rgb);
+    let s = scale.max(0.75);
+    let (cols, w_px, h_px, _, _, _, _) = alt_tab_layout_dims(windows.len(), s);
+
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (x, y) = unsafe {
+        let hmon = MonitorFromRect(&anchor_bar_rect, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            let x = work.left + ((work.right - work.left) - w_px) / 2;
+            let y = work.top + ((work.bottom - work.top) - h_px) / 2;
+            (x, y)
+        } else {
+            (200, 160)
+        }
+    };
+
+    {
+        let mut g = flyout_lock().lock();
+        g.visible = true;
+        g.in_context_menu = false;
+        g.kind = FlyoutKind::AltTab;
+        g.active_preset = preset;
+        g.palette = palette;
+        g.scale = s;
+        g.width = w_px as f32;
+        g.height = h_px as f32;
+        g.anchor_bar_rect = anchor_bar_rect;
+        g.target_x = x;
+        g.target_y = y;
+        g.last_applied_y = y;
+        g.cfg = cfg;
+        g.alt_tab_windows = windows;
+        g.alt_tab_selected = selected;
+        g.alt_tab_cols = cols;
+        g.alt_tab_via_touchpad = via_touchpad;
+        g.hover_idx = None;
+        g.scroll_viewport = RectF::default();
+        g.scroll_content_h = 0.0;
+        g.scroll_max = 0.0;
+        g.anim.open_progress.snap_to(1.0);
+        g.anim.scroll_y.snap_to(0.0);
+        g.last_anim_tick = None;
+        g.tiles_animating = false;
+    }
+    FLYOUT_OPEN_GEN.fetch_add(1, Ordering::AcqRel);
+    update_cached_flyout_rect(x, y, w_px, h_px);
+    update_cached_bar_rect(anchor_bar_rect);
+    set_flyout_in_menu(false);
+    FLYOUT_VISIBLE.store(true, Ordering::Release);
+    install_flyout_mouse_hook();
+    resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
+    apply_acrylic_backdrop(hwnd, palette.mode, palette.backdrop, true, palette.dwm_border_colorref);
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
+        let _ = KillTimer(hwnd, TIMER_FLYOUT_TICK);
+        let _ = KillTimer(hwnd, TIMER_ANIM);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w_px,
+            h_px,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    invalidate_flyout(hwnd);
+}
+
+pub fn alt_tab_nav(dx: i32, dy: i32) {
     let hwnd = {
+        let mut g = flyout_lock().lock();
+        if !g.visible || !matches!(g.kind, FlyoutKind::AltTab) {
+            return;
+        }
+        let len = g.alt_tab_windows.len();
+        if len == 0 {
+            return;
+        }
+        let cols = g.alt_tab_cols.max(1) as isize;
+        let step = dx as isize + dy as isize * cols;
+        g.alt_tab_selected = (g.alt_tab_selected as isize + step).rem_euclid(len as isize) as usize;
+        g.hwnd
+    };
+    invalidate_flyout(hwnd);
+}
+
+pub fn alt_tab_commit() {
+    let target = {
+        let g = flyout_lock().lock();
+        if !g.visible || !matches!(g.kind, FlyoutKind::AltTab) {
+            return;
+        }
+        g.alt_tab_windows.get(g.alt_tab_selected).map(|w| w.hwnd)
+    };
+    hide_flyout();
+    if let Some(hwnd_raw) = target {
+        window_tracker::activate_or_toggle_window(hwnd_raw, false, false);
+    }
+}
+
+pub fn alt_tab_cancel() {
+    if is_flyout_visible_kind(&FlyoutKind::AltTab) {
+        hide_flyout();
+    }
+}
+
+pub fn hide_flyout() {
+    clear_alt_tab_thumbnails();
+    let (hwnd, bar_hwnd) = {
         let mut g = flyout_lock().lock();
         if !g.visible {
             return;
@@ -633,15 +1073,24 @@ pub fn hide_flyout() {
         g.last_hidden_kind = Some(g.kind.clone());
         g.last_anim_tick = None;
         g.tiles_animating = false;
-        g.hwnd
+        (g.hwnd, g.bar_hwnd)
     };
+    FLYOUT_VISIBLE.store(false, Ordering::Release);
+    set_flyout_in_menu(false);
+    uninstall_flyout_mouse_hook();
     if !hwnd.0.is_null() {
         unsafe {
             let _ = KillTimer(hwnd, TIMER_FLYOUT_TICK);
             let _ = KillTimer(hwnd, TIMER_ANIM);
             let _ = KillTimer(hwnd, TIMER_TRAY_MENU_WATCH);
+            let _ = KillTimer(hwnd, TIMER_TASKVIEW_REFRESH);
             let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = SetTimer(hwnd, TIMER_IDLE_TRIM, IDLE_TRIM_DELAY_MS, None);
+        }
+    }
+    if !bar_hwnd.0.is_null() {
+        unsafe {
+            let _ = InvalidateRect(bar_hwnd, None, false);
         }
     }
 }
@@ -680,6 +1129,7 @@ pub fn toggle_flyout(
     if hwnd.0.is_null() {
         return;
     }
+    clear_alt_tab_thumbnails();
 
     // Cancel deferred idle trim since user re-opened the flyout.
     unsafe {
@@ -715,7 +1165,28 @@ pub fn toggle_flyout(
         Vec::new()
     };
 
+    let (vd_snapshot, tv_windows) = if matches!(kind, FlyoutKind::TaskView) {
+        let mut snap = window_tracker::query_virtual_desktops();
+        let ids: Vec<[u8; 16]> = snap.desktops.iter().map(|d| d.id).collect();
+        let cur_id = snap
+            .desktops
+            .get(snap.current_idx)
+            .map(|d| d.id)
+            .unwrap_or([0u8; 16]);
+        let own_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+        let all_wins =
+            window_tracker::enumerate_all_desktop_windows(own_pid, &std::collections::HashSet::new(), &ids, cur_id);
+        for d in &mut snap.desktops {
+            d.window_count = all_wins.iter().filter(|w| w.desktop_id == Some(d.id)).count();
+        }
+        (snap, all_wins)
+    } else {
+        (VirtualDesktopSnapshot::default(), Vec::new())
+    };
+
     let s = scale.max(0.75);
+    let mon_left = anchor_bar_rect.left;
+    let mon_right = anchor_bar_rect.right;
     let expand_val = if calendar_collapsed { 0.0 } else { 1.0 };
     let (w_dip, h_dip) = match &kind {
         FlyoutKind::QuickSettings => (
@@ -723,11 +1194,18 @@ pub fn toggle_flyout(
             qs_height_dip(QuickSettingsPage::Main, cache.snapshot.brightness_pct.is_some()),
         ),
         FlyoutKind::Calendar => (CAL_WIDTH_DIP, calendar_height_dip(expand_val)),
-        FlyoutKind::Media => (344.0, 398.0),
+        FlyoutKind::Media => (356.0, 448.0),
         FlyoutKind::TaskView => {
-            let total: usize = items.iter().map(|i| i.windows.len()).sum();
-            let rows = ((total.max(1) + 1) / 2).clamp(1, 3);
-            (560.0, 128.0 + rows as f32 * 104.0)
+            let max_mon_w = ((mon_right - mon_left).max(460) as f32 / s) - 32.0;
+            let tv_w = 760.0_f32.min(max_mon_w).max(460.0);
+            let win_count = vd_snapshot
+                .desktops
+                .get(vd_snapshot.current_idx)
+                .map(|d| d.window_count)
+                .unwrap_or(tv_windows.len());
+            let rows = ((win_count.max(1) + 2) / 3).clamp(1, 3);
+            let grid_h = (rows as f32 * 108.0).clamp(130.0, 334.0);
+            (tv_w, 46.0 + grid_h + 114.0 + 24.0)
         }
         FlyoutKind::WindowGroup { item_key } => {
             let count = items
@@ -743,13 +1221,10 @@ pub fn toggle_flyout(
             (280.0, 56.0 + count as f32 * 44.0)
         }
         FlyoutKind::TrayOverflow => tray_overflow_size_dip(tray_apps.len()),
+        FlyoutKind::AltTab => (640.0, 220.0),
     };
-
     let w_px = (w_dip * s).round() as i32;
     let h_px = (h_dip * s).round() as i32;
-
-    let mon_left = anchor_bar_rect.left;
-    let mon_right = anchor_bar_rect.right;
     let x = match &kind {
         FlyoutKind::QuickSettings | FlyoutKind::Calendar | FlyoutKind::KeyboardLayouts => {
             (mon_right - w_px - (12.0 * s).round() as i32).max(mon_left + 8)
@@ -757,6 +1232,7 @@ pub fn toggle_flyout(
         FlyoutKind::TrayOverflow
         | FlyoutKind::Media
         | FlyoutKind::TaskView
+        | FlyoutKind::AltTab
         | FlyoutKind::WindowGroup { .. } => {
             (anchor_x - w_px / 2).clamp(mon_left + 8, (mon_right - w_px - 8).max(mon_left + 8))
         }
@@ -808,6 +1284,9 @@ pub fn toggle_flyout(
         g.app_slider_rects.clear();
         g.tray_icon_rects.clear();
         g.items = items;
+        g.tv_selected_desktop = vd_snapshot.current_idx;
+        g.vd_snapshot = vd_snapshot;
+        g.tv_windows = tv_windows;
         g.layouts = layouts;
         g.tray_apps = tray_apps;
         g.cal_year = lt.wYear as i32;
@@ -845,6 +1324,13 @@ pub fn toggle_flyout(
             g.last_anim_tick = None;
         }
     }
+    FLYOUT_OPEN_GEN.fetch_add(1, Ordering::AcqRel);
+    update_cached_flyout_rect(x, initial_y, w_px, h_px);
+    update_cached_bar_rect(anchor_bar_rect);
+    set_flyout_in_menu(false);
+    FLYOUT_VISIBLE.store(true, Ordering::Release);
+    install_flyout_mouse_hook();
+
     resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
 
     apply_acrylic_backdrop(
@@ -903,17 +1389,45 @@ pub fn notify_flyout_icon_ready() {
 }
 
 pub fn refresh_flyout_windows(items: Vec<TaskbarItem>) {
-    let (hwnd, vis, relevant) = {
+    let (hwnd, vis, is_tv, is_wg) = {
         let mut g = flyout_lock().lock();
-        let rel = matches!(g.kind, FlyoutKind::TaskView | FlyoutKind::WindowGroup { .. });
-        if g.visible && rel {
+        let tv = matches!(g.kind, FlyoutKind::TaskView);
+        let wg = matches!(g.kind, FlyoutKind::WindowGroup { .. });
+        if g.visible && (tv || wg) {
             g.items = items;
         }
-        (g.hwnd, g.visible, rel)
+        (g.hwnd, g.visible, tv, wg)
     };
-    if vis && relevant && !hwnd.0.is_null() {
+    if vis && is_tv {
+        refresh_taskview_state();
+        invalidate_flyout(hwnd);
+    } else if vis && is_wg && !hwnd.0.is_null() {
         invalidate_flyout(hwnd);
     }
+}
+
+fn refresh_taskview_state() {
+    let mut snap = window_tracker::query_virtual_desktops();
+    let ids: Vec<[u8; 16]> = snap.desktops.iter().map(|d| d.id).collect();
+    let cur_id = snap
+        .desktops
+        .get(snap.current_idx)
+        .map(|d| d.id)
+        .unwrap_or([0u8; 16]);
+    let own_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+    let all_wins = window_tracker::enumerate_all_desktop_windows(
+        own_pid,
+        &std::collections::HashSet::new(),
+        &ids,
+        cur_id,
+    );
+    for d in &mut snap.desktops {
+        d.window_count = all_wins.iter().filter(|w| w.desktop_id == Some(d.id)).count();
+    }
+    let mut g = flyout_lock().lock();
+    g.tv_selected_desktop = snap.current_idx;
+    g.vd_snapshot = snap;
+    g.tv_windows = all_wins;
 }
 
 pub fn on_flyout_sys_updated() {
@@ -1052,6 +1566,7 @@ pub fn on_flyout_tray_updated() {
         }
     };
     if let Some((x, y, w_px, h_px)) = resize_info {
+        update_cached_flyout_rect(x, y, w_px, h_px);
         resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
         unsafe {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOACTIVATE);
@@ -1222,7 +1737,7 @@ fn step_animations(hwnd: HWND) {
         });
         let pos_upd = if sz_upd.is_none() && desired_y != g.last_applied_y {
             g.last_applied_y = desired_y;
-            Some((g.target_x, desired_y))
+            Some((g.target_x, desired_y, g.width.round() as i32, g.height.round() as i32))
         } else {
             None
         };
@@ -1235,11 +1750,13 @@ fn step_animations(hwnd: HWND) {
     };
 
     if let Some((x, y, w_px, h_px)) = size_update {
+        update_cached_flyout_rect(x, y, w_px, h_px);
         resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
         unsafe {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
         }
-    } else if let Some((x, y)) = pos_update {
+    } else if let Some((x, y, w_px, h_px)) = pos_update {
+        update_cached_flyout_rect(x, y, w_px, h_px);
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -1281,6 +1798,12 @@ fn paint_flyout(hwnd: HWND) {
         loading_wifi,
         loading_audio,
         items,
+        vd_snapshot,
+        tv_windows,
+        tv_selected_desktop,
+        alt_tab_windows,
+        alt_tab_selected,
+        alt_tab_via_touchpad,
         layouts,
         tray_apps,
         cal_year,
@@ -1324,6 +1847,12 @@ fn paint_flyout(hwnd: HWND) {
             g.loading_wifi,
             g.loading_audio,
             g.items.clone(),
+            g.vd_snapshot.clone(),
+            g.tv_windows.clone(),
+            g.tv_selected_desktop,
+            g.alt_tab_windows.clone(),
+            g.alt_tab_selected,
+            g.alt_tab_via_touchpad,
             g.layouts.clone(),
             g.tray_apps.clone(),
             g.cal_year,
@@ -2361,7 +2890,7 @@ fn paint_flyout(hwnd: HWND) {
                 // Notifications body (scrollable)
                 let vp = RectF::new(pad, hdr_y + hdr_h + 6.0 * s, w - pad * 2.0, notif_h - (hdr_y + hdr_h + 16.0 * s));
                 scroll_viewport = vp;
-                let n_card_h = 64.0 * s;
+                let n_card_h = 68.0 * s;
                 let n_gap = 6.0 * s;
                 let content_h = if notifications.is_empty() {
                     0.0
@@ -2397,7 +2926,15 @@ fn paint_flyout(hwnd: HWND) {
                     for n in &notifications {
                         if ry + n_card_h >= vp.y && ry <= vp.y + vp.h {
                             let cr = RectF::new(vp.x, ry, row_w, n_card_h);
-                            draw_glass_card(&renderer, cr, 10.0 * s, false, false, &pal);
+                            let card_zone_idx = zones.len();
+                            let card_hov = hover_idx == Some(card_zone_idx);
+                            draw_glass_card(&renderer, cr, 10.0 * s, card_hov, false, &pal);
+                            push_clipped_zone(
+                                &mut zones,
+                                vp,
+                                cr,
+                                FlyoutAction::FocusNotificationApp(n.app_name.clone()),
+                            );
 
                             // App name + time + dismiss ×
                             let dis_r = RectF::new(
@@ -2459,7 +2996,7 @@ fn paint_flyout(hwnd: HWND) {
                             if !n.body.is_empty() {
                                 renderer.draw_text_multiline(
                                     &n.body,
-                                    RectF::new(cr.x + 10.0 * s, cr.y + 39.0 * s, cr.w - 20.0 * s, 22.0 * s),
+                                    RectF::new(cr.x + 10.0 * s, cr.y + 39.0 * s, cr.w - 20.0 * s, 26.0 * s),
                                     10.8 * s,
                                     FontKind::Regular,
                                     pal.muted,
@@ -2822,65 +3359,120 @@ fn paint_flyout(hwnd: HWND) {
                 }
             }
             FlyoutKind::TaskView => {
+                let desktops = &vd_snapshot.desktops;
+                let d_count = desktops.len();
+                let active_desk = desktops
+                    .get(tv_selected_desktop)
+                    .or_else(|| desktops.get(vd_snapshot.current_idx));
+                let active_desk_id = active_desk.map(|d| d.id);
+                let active_desk_name = active_desk.map(|d| d.name.as_str()).unwrap_or("Desktop 1");
+
+                let filtered_wins: Vec<&WindowEntry> = if let Some(did) = active_desk_id {
+                    let exact: Vec<&WindowEntry> =
+                        tv_windows.iter().filter(|w| w.desktop_id == Some(did)).collect();
+                    if exact.is_empty() && !tv_windows.is_empty() && d_count <= 1 {
+                        tv_windows.iter().collect()
+                    } else {
+                        exact
+                    }
+                } else {
+                    tv_windows.iter().collect()
+                };
+
+                // Header (44 DIP)
+                let hdr_h = 30.0 * s;
+                let win_lbl = if filtered_wins.len() == 1 {
+                    "1 window".to_string()
+                } else {
+                    format!("{} windows", filtered_wins.len())
+                };
                 renderer.draw_text(
-                    "Task View & Virtual Desktops",
-                    RectF::new(pad, pad, 260.0 * s, 26.0 * s),
-                    14.0 * s,
+                    "Task View",
+                    RectF::new(pad, pad, 96.0 * s, hdr_h),
+                    15.0 * s,
                     FontKind::SemiBold,
                     Align::Left,
                     pal.text,
+                    false,
+                );
+                renderer.draw_text(
+                    &format!("{active_desk_name} · {win_lbl}"),
+                    RectF::new(pad + 88.0 * s, pad + 2.0 * s, (w - pad * 2.0 - 170.0 * s).max(60.0), hdr_h - 2.0 * s),
+                    11.5 * s,
+                    FontKind::Regular,
+                    Align::Left,
+                    pal.muted,
                     true,
                 );
 
-                // Desktop controls top-right
-                let d_btns = [
-                    ("< Prev", 68.0 * s, FlyoutAction::DesktopPrev),
-                    ("+ New Desktop", 104.0 * s, FlyoutAction::DesktopNew),
-                    ("Next >", 68.0 * s, FlyoutAction::DesktopNext),
-                ];
-                let mut dx = w - pad;
-                for (label, bw, act) in d_btns.into_iter().rev() {
-                    dx -= bw;
-                    let r = RectF::new(dx, pad, bw, 26.0 * s);
-                    let hov = hover_idx == Some(zones.len());
-                    draw_glass_card(&renderer, r, 8.0 * s, hov, false, &pal);
-                    renderer.draw_text(
-                        label,
-                        r,
-                        11.5 * s,
-                        FontKind::Medium,
-                        Align::Center,
-                        pal.text,
-                        false,
-                    );
-                    zones.push(HitZone { rect: r, action: act });
-                    dx -= 6.0 * s;
+                // Compact prev/next desktop arrow pills top-right
+                let multi = d_count > 1;
+                let can_prev = multi && vd_snapshot.current_idx > 0;
+                let can_next = multi && vd_snapshot.current_idx + 1 < d_count;
+                let arrow_w = 30.0 * s;
+                let arrow_h = 26.0 * s;
+                let next_r = RectF::new(w - pad - arrow_w, pad + 2.0 * s, arrow_w, arrow_h);
+                let prev_r = RectF::new(next_r.x - arrow_w - 6.0 * s, pad + 2.0 * s, arrow_w, arrow_h);
+                let prev_hov = can_prev && hover_idx == Some(zones.len());
+                draw_glass_card(&renderer, prev_r, 8.0 * s, prev_hov, false, &pal);
+                renderer.draw_text(
+                    "\u{E76B}",
+                    prev_r,
+                    10.5 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    if can_prev { pal.text } else { pal.muted.with_alpha(pal.muted.a * 0.45) },
+                    false,
+                );
+                if can_prev {
+                    zones.push(HitZone {
+                        rect: prev_r,
+                        action: FlyoutAction::DesktopPrev,
+                    });
+                }
+                let next_hov = can_next && hover_idx == Some(zones.len());
+                draw_glass_card(&renderer, next_r, 8.0 * s, next_hov, false, &pal);
+                renderer.draw_text(
+                    "\u{E76C}",
+                    next_r,
+                    10.5 * s,
+                    FontKind::Glyph,
+                    Align::Center,
+                    if can_next { pal.text } else { pal.muted.with_alpha(pal.muted.a * 0.45) },
+                    false,
+                );
+                if can_next {
+                    zones.push(HitZone {
+                        rect: next_r,
+                        action: FlyoutAction::DesktopNext,
+                    });
                 }
 
-                let mut flat_wins = Vec::new();
-                for item in &items {
-                    for win in &item.windows {
-                        flat_wins.push((item.key.clone(), win.clone()));
-                    }
-                }
+                // Bottom Virtual Desktops strip geometry (reserved 104 DIP + pad)
+                let strip_total_h = 104.0 * s;
+                let strip_y = (h - pad - strip_total_h).max(pad + hdr_h + 60.0 * s);
 
-                let vp = RectF::new(pad, pad + 38.0 * s, w - pad * 2.0, (h - pad * 2.0 - 38.0 * s).max(24.0));
+                // Middle: 3-column Open Windows grid
+                let vp_y = pad + 42.0 * s;
+                let vp_h = (strip_y - 10.0 * s - vp_y).max(40.0 * s);
+                let vp = RectF::new(pad, vp_y, w - pad * 2.0, vp_h);
                 scroll_viewport = vp;
 
-                if flat_wins.is_empty() {
+                if filtered_wins.is_empty() {
                     renderer.draw_text(
-                        "No open windows",
-                        RectF::new(vp.x, vp.y + 12.0 * s, vp.w, 40.0 * s),
-                        13.0 * s,
+                        &format!("No open windows on {active_desk_name}"),
+                        RectF::new(vp.x, vp.y + (vp.h - 28.0 * s) * 0.5, vp.w, 28.0 * s),
+                        12.5 * s,
                         FontKind::Regular,
                         Align::Center,
                         pal.muted,
                         false,
                     );
                 } else {
+                    let cols = 3usize;
                     let gap = 10.0 * s;
-                    let card_h = 92.0 * s;
-                    let rows = (flat_wins.len() + 1) / 2;
+                    let card_h = 98.0 * s;
+                    let rows = (filtered_wins.len() + cols - 1) / cols;
                     let content_h = rows as f32 * (card_h + gap) - gap;
                     scroll_content_h = content_h;
                     scroll_max = (content_h - vp.h).max(0.0);
@@ -2890,95 +3482,540 @@ fn paint_flyout(hwnd: HWND) {
                     } else {
                         vp.w
                     };
-                    let card_w = ((usable_w - gap) * 0.5).floor();
+                    let card_w = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
 
                     renderer.push_clip(vp);
-                    for (idx, (key, win)) in flat_wins.iter().enumerate() {
-                        let col = idx % 2;
-                        let row = idx / 2;
+                    for (idx, win) in filtered_wins.iter().enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
                         let cx = vp.x + col as f32 * (card_w + gap);
                         let cy = vp.y - eff_scroll + row as f32 * (card_h + gap);
                         if cy + card_h < vp.y || cy > vp.y + vp.h {
                             continue;
                         }
                         let card_r = RectF::new(cx, cy, card_w, card_h);
-                        let hov = hover_idx == Some(zones.len());
+                        let close_r = RectF::new(cx + card_w - 26.0 * s, cy + 6.0 * s, 20.0 * s, 20.0 * s);
+                        let move_r = RectF::new(close_r.x - 22.0 * s, cy + 6.0 * s, 20.0 * s, 20.0 * s);
 
-                        draw_glass_card(&renderer, card_r, 12.0 * s, hov, win.is_active, &pal);
+                        // Push zones first so hover indices match exact clipped pushes
+                        let mut card_z_idx = None;
+                        if let Some(clipped) = intersect_rect(card_r, vp) {
+                            card_z_idx = Some(zones.len());
+                            zones.push(HitZone {
+                                rect: clipped,
+                                action: FlyoutAction::FocusWindow(win.hwnd),
+                            });
+                        }
+                        let mut move_z_idx = None;
+                        if multi {
+                            if let Some(clipped) = intersect_rect(move_r, vp) {
+                                move_z_idx = Some(zones.len());
+                                zones.push(HitZone {
+                                    rect: clipped,
+                                    action: FlyoutAction::MoveWindowNextDesktop {
+                                        hwnd: win.hwnd,
+                                        current_desktop_idx: vd_snapshot.current_idx,
+                                    },
+                                });
+                            }
+                        }
+                        let mut close_z_idx = None;
+                        if let Some(clipped) = intersect_rect(close_r, vp) {
+                            close_z_idx = Some(zones.len());
+                            zones.push(HitZone {
+                                rect: clipped,
+                                action: FlyoutAction::CloseWindow(win.hwnd),
+                            });
+                        }
 
-                        // Close button top-right of card
-                        let close_r =
-                            RectF::new(cx + card_w - 28.0 * s, cy + 6.0 * s, 22.0 * s, 22.0 * s);
-                        let close_hov = hover_idx == Some(zones.len() + 1);
+                        let card_hov = hover_idx == card_z_idx && card_z_idx.is_some();
+                        let move_hov = hover_idx == move_z_idx && move_z_idx.is_some();
+                        let close_hov = hover_idx == close_z_idx && close_z_idx.is_some();
+
+                        draw_glass_card(&renderer, card_r, 12.0 * s, card_hov, win.is_active, &pal);
+
+                        // Top row: icon + friendly app name + move/close buttons
+                        if let Some(store) = &icons {
+                            if let Some((ckey, px)) = store.get_or_queue(
+                                &win.app_key,
+                                &win.exe_path,
+                                win.aumid.as_deref(),
+                                Some(win.hwnd),
+                                24,
+                            ) {
+                                if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
+                                    renderer.draw_bitmap(
+                                        &bmp,
+                                        RectF::new(cx + 10.0 * s, cy + 8.0 * s, 18.0 * s, 18.0 * s),
+                                        anim_open,
+                                    );
+                                }
+                            }
+                        }
+                        let app_label = win
+                            .display_name
+                            .as_deref()
+                            .filter(|n| !n.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| friendly_app_name(&win.exe_path, &win.app_key));
+                        let right_btns_w = if multi { 54.0 * s } else { 32.0 * s };
+                        renderer.draw_text(
+                            &app_label,
+                            RectF::new(
+                                cx + 33.0 * s,
+                                cy + 8.0 * s,
+                                (card_w - 38.0 * s - right_btns_w).max(24.0),
+                                18.0 * s,
+                            ),
+                            10.5 * s,
+                            FontKind::Medium,
+                            Align::Left,
+                            pal.muted,
+                            true,
+                        );
+
+                        if multi {
+                            if move_hov {
+                                renderer.fill_rounded_rect(move_r, 5.0 * s, pal.hover_tile);
+                            }
+                            renderer.draw_text(
+                                "\u{E72A}",
+                                move_r,
+                                9.5 * s,
+                                FontKind::Glyph,
+                                Align::Center,
+                                if move_hov { pal.accent } else { pal.muted },
+                                false,
+                            );
+                        }
                         if close_hov {
-                            renderer.fill_rounded_rect(close_r, 6.0 * s, pal.danger);
+                            renderer.fill_rounded_rect(close_r, 5.0 * s, pal.danger);
                         }
                         renderer.draw_text(
                             "×",
                             close_r,
-                            14.0 * s,
+                            13.0 * s,
                             FontKind::SemiBold,
                             Align::Center,
                             if close_hov { pal.accent_text } else { pal.muted },
                             false,
                         );
 
-                        // App icon + title
-                        if let Some(store) = &icons {
-                            if let Some((ckey, px)) =
-                                store.get_or_queue(key, &win.exe_path, Some(win.hwnd), 32)
-                            {
-                                if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
-                                    renderer.draw_bitmap(
-                                        &bmp,
-                                        RectF::new(cx + 12.0 * s, cy + 14.0 * s, 28.0 * s, 28.0 * s),
-                                        anim_open,
-                                    );
-                                }
-                            }
-                        }
-
-                        renderer.draw_text(
+                        // Middle: 2-line wrapped window title
+                        renderer.draw_text_multiline(
                             &win.title,
-                            RectF::new(cx + 48.0 * s, cy + 12.0 * s, card_w - 80.0 * s, 32.0 * s),
-                            12.5 * s,
+                            RectF::new(cx + 10.0 * s, cy + 32.0 * s, card_w - 20.0 * s, 38.0 * s),
+                            12.0 * s,
                             FontKind::SemiBold,
-                            Align::Left,
                             pal.text,
-                            true,
                         );
+
+                        // Bottom: status dot + state label
+                        let dot_col = if win.is_active { pal.accent } else { pal.muted.with_alpha(pal.muted.a * 0.6) };
+                        renderer.fill_circle(cx + 14.0 * s, cy + card_h - 14.0 * s, 3.0 * s, dot_col);
+                        let state_lbl = if win.is_active {
+                            "Active"
+                        } else if win.is_minimized {
+                            "Minimized"
+                        } else {
+                            "Open"
+                        };
                         renderer.draw_text(
-                            if win.is_minimized {
-                                "Minimized"
-                            } else if win.is_active {
-                                "Active Window"
-                            } else {
-                                "Running"
-                            },
-                            RectF::new(cx + 12.0 * s, cy + 56.0 * s, card_w - 24.0 * s, 20.0 * s),
-                            11.0 * s,
+                            state_lbl,
+                            RectF::new(cx + 22.0 * s, cy + card_h - 22.0 * s, card_w - 32.0 * s, 16.0 * s),
+                            10.0 * s,
                             FontKind::Regular,
                             Align::Left,
                             pal.muted,
-                            true,
-                        );
-
-                        push_clipped_zone(
-                            &mut zones,
-                            vp,
-                            card_r,
-                            FlyoutAction::FocusWindow(win.hwnd),
-                        );
-                        push_clipped_zone(
-                            &mut zones,
-                            vp,
-                            close_r,
-                            FlyoutAction::CloseWindow(win.hwnd),
+                            false,
                         );
                     }
                     draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
                     renderer.pop_clip();
                 }
+
+                // Bottom: Virtual Desktops Strip
+                renderer.draw_line(
+                    pad,
+                    strip_y,
+                    w - pad,
+                    strip_y,
+                    pal.flyout_border,
+                    1.0,
+                );
+                let slbl_y = strip_y + 8.0 * s;
+                renderer.draw_text(
+                    "Desktops",
+                    RectF::new(pad, slbl_y, 120.0 * s, 18.0 * s),
+                    11.5 * s,
+                    FontKind::SemiBold,
+                    Align::Left,
+                    pal.text,
+                    false,
+                );
+                let d_summary = if d_count == 1 {
+                    "1 desktop".to_string()
+                } else {
+                    format!("{d_count} desktops")
+                };
+                renderer.draw_text(
+                    &d_summary,
+                    RectF::new(w - pad - 120.0 * s, slbl_y, 120.0 * s, 18.0 * s),
+                    10.5 * s,
+                    FontKind::Regular,
+                    Align::Right,
+                    pal.muted,
+                    false,
+                );
+
+                let tiles_y = slbl_y + 26.0 * s;
+                let tile_h = 66.0 * s;
+                let t_gap = 8.0 * s;
+                let total_slots = (d_count + 1).max(2);
+                let raw_tw = ((w - pad * 2.0 - t_gap * (total_slots - 1) as f32) / total_slots as f32).floor();
+                let tile_w = raw_tw.clamp(88.0 * s, 144.0 * s);
+                let mut tx = pad;
+
+                for d in desktops {
+                    if tx + tile_w > w - pad + 1.0 {
+                        break;
+                    }
+                    let tr = RectF::new(tx, tiles_y, tile_w, tile_h);
+                    let d_close_r = RectF::new(tr.x + tr.w - 22.0 * s, tr.y + 5.0 * s, 17.0 * s, 17.0 * s);
+
+                    let t_z_idx = zones.len();
+                    zones.push(HitZone {
+                        rect: tr,
+                        action: FlyoutAction::DesktopSwitch(d.index),
+                    });
+                    let dc_z_idx = if multi {
+                        let idx = zones.len();
+                        zones.push(HitZone {
+                            rect: d_close_r,
+                            action: FlyoutAction::DesktopClose(d.index),
+                        });
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    let t_hov = hover_idx == Some(t_z_idx);
+                    let dc_hov = dc_z_idx.is_some() && hover_idx == dc_z_idx;
+
+                    if d.is_current {
+                        renderer.draw_liquid_glass_panel(
+                            tr,
+                            10.0 * s,
+                            pal.selected_top,
+                            pal.selected_bot,
+                            pal.sheen_top,
+                            pal.accent.with_alpha(0.75),
+                            pal.accent.with_alpha(0.50),
+                            pal.accent.with_alpha(0.35),
+                        );
+                        let ind_w = (tr.w * 0.42).max(24.0 * s);
+                        renderer.fill_rounded_rect(
+                            RectF::new(tr.x + (tr.w - ind_w) * 0.5, tr.y + tr.h - 4.0 * s, ind_w, 3.0 * s),
+                            1.5 * s,
+                            pal.accent,
+                        );
+                    } else {
+                        draw_glass_card(&renderer, tr, 10.0 * s, t_hov, false, &pal);
+                    }
+
+                    renderer.draw_text(
+                        &d.name,
+                        RectF::new(
+                            tr.x + 10.0 * s,
+                            tr.y + 10.0 * s,
+                            (tr.w - if multi { 34.0 * s } else { 20.0 * s }).max(24.0),
+                            18.0 * s,
+                        ),
+                        12.0 * s,
+                        FontKind::SemiBold,
+                        Align::Left,
+                        pal.text,
+                        true,
+                    );
+                    let wc_txt = match d.window_count {
+                        0 => "Empty".to_string(),
+                        1 => "1 window".to_string(),
+                        n => format!("{n} windows"),
+                    };
+                    renderer.draw_text(
+                        &wc_txt,
+                        RectF::new(tr.x + 10.0 * s, tr.y + 34.0 * s, tr.w - 20.0 * s, 16.0 * s),
+                        10.5 * s,
+                        FontKind::Regular,
+                        Align::Left,
+                        if d.is_current { pal.accent } else { pal.muted },
+                        true,
+                    );
+
+                    if multi {
+                        if dc_hov {
+                            renderer.fill_rounded_rect(d_close_r, 4.0 * s, pal.danger);
+                        }
+                        renderer.draw_text(
+                            "×",
+                            d_close_r,
+                            11.5 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            if dc_hov { pal.accent_text } else { pal.muted },
+                            false,
+                        );
+                    }
+                    tx += tile_w + t_gap;
+                }
+
+                // Rightmost "+ New desktop" tile
+                let avail_new = (w - pad - tx).min(tile_w);
+                if avail_new >= 64.0 * s {
+                    let nr = RectF::new(tx, tiles_y, avail_new, tile_h);
+                    let n_hov = hover_idx == Some(zones.len());
+                    draw_glass_card(&renderer, nr, 10.0 * s, n_hov, false, &pal);
+                    renderer.draw_text(
+                        "+",
+                        RectF::new(nr.x, nr.y + 10.0 * s, nr.w, 22.0 * s),
+                        18.0 * s,
+                        FontKind::SemiBold,
+                        Align::Center,
+                        if n_hov { pal.accent } else { pal.text },
+                        false,
+                    );
+                    renderer.draw_text(
+                        "New desktop",
+                        RectF::new(nr.x + 4.0 * s, nr.y + 36.0 * s, nr.w - 8.0 * s, 16.0 * s),
+                        10.5 * s,
+                        FontKind::Medium,
+                        Align::Center,
+                        pal.muted,
+                        true,
+                    );
+                    zones.push(HitZone {
+                        rect: nr,
+                        action: FlyoutAction::DesktopNew,
+                    });
+                }
+            }
+            FlyoutKind::AltTab => {
+                let (cols, _, _, hdr_pad, hdr_h, gap, card_w) =
+                    alt_tab_layout_dims(alt_tab_windows.len(), s);
+                let card_h = 156.0 * s;
+                let selected_title = alt_tab_windows
+                    .get(alt_tab_selected)
+                    .map(|win| win.title.as_str())
+                    .unwrap_or("Switch windows");
+                renderer.draw_text(
+                    selected_title,
+                    RectF::new(hdr_pad, hdr_pad - 2.0 * s, (w - hdr_pad * 2.0 - 175.0 * s).max(80.0), 24.0 * s),
+                    13.5 * s,
+                    FontKind::SemiBold,
+                    Align::Left,
+                    pal.text,
+                    true,
+                );
+                let hint = if alt_tab_via_touchpad {
+                    "Lift fingers to switch"
+                } else {
+                    "Release Alt  •  Esc cancels"
+                };
+                renderer.draw_text(
+                    hint,
+                    RectF::new(w - hdr_pad - 170.0 * s, hdr_pad - 1.0 * s, 170.0 * s, 22.0 * s),
+                    10.5 * s,
+                    FontKind::Regular,
+                    Align::Right,
+                    pal.muted,
+                    true,
+                );
+
+                let vp_y = hdr_pad + hdr_h;
+                let vp_h = (h - hdr_pad - vp_y).max(60.0 * s);
+                let vp = RectF::new(hdr_pad, vp_y, w - hdr_pad * 2.0, vp_h);
+                scroll_viewport = vp;
+
+                let total_rows = (alt_tab_windows.len() + cols - 1) / cols;
+                let content_h = (total_rows as f32 * (card_h + gap) - gap).max(0.0);
+                scroll_content_h = content_h;
+                scroll_max = (content_h - vp.h).max(0.0);
+                let sel_row = alt_tab_selected / cols;
+                let sel_top = sel_row as f32 * (card_h + gap);
+                let mut eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+                if sel_top < eff_scroll {
+                    eff_scroll = sel_top;
+                } else if sel_top + card_h > eff_scroll + vp.h {
+                    eff_scroll = (sel_top + card_h - vp.h).clamp(0.0, scroll_max);
+                }
+
+                let mut active_thumbs = Vec::with_capacity(alt_tab_windows.len());
+                renderer.push_clip(vp);
+                for (idx, win) in alt_tab_windows.iter().enumerate() {
+                    let col = idx % cols;
+                    let row = idx / cols;
+                    let cx = vp.x + col as f32 * (card_w + gap);
+                    let cy = vp.y - eff_scroll + row as f32 * (card_h + gap);
+                    if cy + card_h < vp.y || cy > vp.y + vp.h {
+                        continue;
+                    }
+                    let card_r = RectF::new(cx, cy, card_w, card_h);
+                    let close_r = RectF::new(cx + card_w - 26.0 * s, cy + 5.0 * s, 20.0 * s, 20.0 * s);
+                    let is_sel = idx == alt_tab_selected;
+
+                    let mut card_z_idx = None;
+                    if let Some(clipped) = intersect_rect(card_r, vp) {
+                        card_z_idx = Some(zones.len());
+                        zones.push(HitZone {
+                            rect: clipped,
+                            action: FlyoutAction::FocusWindow(win.hwnd),
+                        });
+                    }
+                    let mut close_z_idx = None;
+                    if let Some(clipped) = intersect_rect(close_r, vp) {
+                        close_z_idx = Some(zones.len());
+                        zones.push(HitZone {
+                            rect: clipped,
+                            action: FlyoutAction::CloseWindow(win.hwnd),
+                        });
+                    }
+                    let card_hov = hover_idx == card_z_idx && card_z_idx.is_some();
+                    let close_hov = hover_idx == close_z_idx && close_z_idx.is_some();
+
+                    draw_glass_card(&renderer, card_r, 12.0 * s, card_hov, is_sel, &pal);
+                    if is_sel {
+                        renderer.stroke_rounded_rect(card_r, 12.0 * s, pal.accent, 2.0 * s);
+                    }
+
+                    // Top row: icon + app name + close button
+                    let mut drew_sm_icon = false;
+                    if let Some(store) = &icons {
+                        if let Some((ckey, px)) = store.get_or_queue(
+                            &win.app_key,
+                            &win.exe_path,
+                            win.aumid.as_deref(),
+                            Some(win.hwnd),
+                            24,
+                        ) {
+                            if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
+                                renderer.draw_bitmap(
+                                    &bmp,
+                                    RectF::new(cx + 9.0 * s, cy + 6.0 * s, 16.0 * s, 16.0 * s),
+                                    1.0,
+                                );
+                                drew_sm_icon = true;
+                            }
+                        }
+                    }
+                    let app_label = win
+                        .display_name
+                        .as_deref()
+                        .filter(|n| !n.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| friendly_app_name(&win.exe_path, &win.app_key));
+                    if !drew_sm_icon {
+                        let ch = app_label
+                            .chars()
+                            .find(|c| c.is_alphanumeric())
+                            .map(|c| c.to_ascii_uppercase().to_string())
+                            .unwrap_or_else(|| "•".to_string());
+                        let badge = RectF::new(cx + 9.0 * s, cy + 6.0 * s, 16.0 * s, 16.0 * s);
+                        renderer.fill_rounded_rect(badge, 4.0 * s, pal.hover_tile);
+                        renderer.draw_text(&ch, badge, 9.5 * s, FontKind::SemiBold, Align::Center, pal.text, false);
+                    }
+                    renderer.draw_text(
+                        &app_label,
+                        RectF::new(cx + 30.0 * s, cy + 5.0 * s, card_w - 60.0 * s, 18.0 * s),
+                        11.0 * s,
+                        FontKind::Medium,
+                        Align::Left,
+                        if is_sel { pal.text } else { pal.muted },
+                        true,
+                    );
+                    if close_hov {
+                        renderer.fill_rounded_rect(close_r, 5.0 * s, pal.danger);
+                    }
+                    if card_hov || close_hov || is_sel {
+                        renderer.draw_text(
+                            "×",
+                            close_r,
+                            12.5 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            if close_hov { pal.accent_text } else { pal.muted },
+                            false,
+                        );
+                    }
+
+                    // Preview slot: live DWM thumbnail for visible windows, icon fallback for minimized
+                    let prev_r = RectF::new(
+                        cx + 8.0 * s,
+                        cy + 27.0 * s,
+                        card_w - 16.0 * s,
+                        card_h - 54.0 * s,
+                    );
+                    let inset_col = if pal.mode == ThemeMode::Dark {
+                        Rgba::rgb_u8(0, 0, 0, 0.22)
+                    } else {
+                        Rgba::rgb_u8(255, 255, 255, 0.35)
+                    };
+                    renderer.fill_rounded_rect(prev_r, 8.0 * s, inset_col);
+
+                    let thumb_ok = if !win.is_minimized && prev_r.y >= vp.y - 1.0 && prev_r.y + prev_r.h <= vp.y + vp.h + 1.0 {
+                        let ok = update_alt_tab_thumbnail(hwnd, win.hwnd, prev_r);
+                        if ok {
+                            active_thumbs.push(win.hwnd);
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    if !thumb_ok {
+                        let big_sz = 38.0 * s;
+                        let big_r = RectF::new(
+                            prev_r.x + (prev_r.w - big_sz) * 0.5,
+                            prev_r.y + (prev_r.h - big_sz) * 0.5 - if win.is_minimized { 8.0 * s } else { 0.0 },
+                            big_sz,
+                            big_sz,
+                        );
+                        if let Some(store) = &icons {
+                            if let Some((ckey, px)) = store.get_or_queue(
+                                &win.app_key,
+                                &win.exe_path,
+                                win.aumid.as_deref(),
+                                Some(win.hwnd),
+                                48,
+                            ) {
+                                if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
+                                    renderer.draw_bitmap(&bmp, big_r, 1.0);
+                                }
+                            }
+                        }
+                        if win.is_minimized {
+                            renderer.draw_text(
+                                "Minimized",
+                                RectF::new(prev_r.x, big_r.y + big_sz + 2.0 * s, prev_r.w, 16.0 * s),
+                                10.0 * s,
+                                FontKind::Regular,
+                                Align::Center,
+                                pal.muted,
+                                false,
+                            );
+                        }
+                    }
+
+                    // Bottom title label
+                    renderer.draw_text(
+                        &win.title,
+                        RectF::new(cx + 9.0 * s, cy + card_h - 23.0 * s, card_w - 18.0 * s, 18.0 * s),
+                        10.5 * s,
+                        FontKind::Regular,
+                        Align::Left,
+                        pal.muted,
+                        true,
+                    );
+                }
+                renderer.pop_clip();
+                retain_alt_tab_thumbnails(&active_thumbs);
             }
             FlyoutKind::WindowGroup { item_key } => {
                 let item = items.iter().find(|i| &i.key == item_key);
@@ -3339,10 +4376,11 @@ fn paint_flyout(hwnd: HWND) {
                     action: FlyoutAction::MediaNext,
                 });
 
-                // --- Bottom Lofi Radio section ---
+                // --- Bottom Radio section ---
                 let mut ry = now_rc.y + now_rc.h + (12.0 * s).round();
+                let radio_hdr = format!("Radio  \u{00B7}  {}", LOFI_STATIONS.len());
                 renderer.draw_text(
-                    "Lofi Radio",
+                    &radio_hdr,
                     RectF::new(pad, ry, 140.0 * s, 20.0 * s),
                     12.5 * s,
                     FontKind::SemiBold,
@@ -3378,20 +4416,30 @@ fn paint_flyout(hwnd: HWND) {
                         action: FlyoutAction::RadioStop,
                     });
 
-                    let st_txt = if radio.is_buffering {
+                    let st_txt = if radio.is_reconnecting {
+                        "Reconnecting..."
+                    } else if radio.is_buffering {
                         "Connecting..."
                     } else if radio.is_playing {
                         "\u{25CF} Live"
+                    } else if !radio.error.is_empty() {
+                        "Stream error"
                     } else {
                         "Paused"
                     };
                     renderer.draw_text(
                         st_txt,
-                        RectF::new(stop_rc.x - 96.0 * s, ry, 88.0 * s, 20.0 * s),
+                        RectF::new(stop_rc.x - 106.0 * s, ry, 98.0 * s, 20.0 * s),
                         10.0 * s,
                         FontKind::Medium,
                         Align::Right,
-                        if radio.is_playing {
+                        if !radio.error.is_empty()
+                            && !radio.is_playing
+                            && !radio.is_buffering
+                            && !radio.is_reconnecting
+                        {
+                            pal.danger
+                        } else if radio.is_playing {
                             pal.accent
                         } else {
                             pal.muted
@@ -3411,10 +4459,34 @@ fn paint_flyout(hwnd: HWND) {
                 }
                 ry += (26.0 * s).round();
 
+                let vol_h = (30.0 * s).round();
+                let vol_y = h - pad - vol_h;
                 let row_h = (38.0 * s).round();
                 let row_gap = (6.0 * s).round();
+                let vp_h = (vol_y - (8.0 * s).round() - ry).max(60.0 * s);
+                let vp = RectF::new(pad, ry, inner_w, vp_h);
+                scroll_viewport = vp;
+                let content_h = if LOFI_STATIONS.is_empty() {
+                    0.0
+                } else {
+                    LOFI_STATIONS.len() as f32 * (row_h + row_gap) - row_gap
+                };
+                scroll_content_h = content_h;
+                scroll_max = (content_h - vp.h).max(0.0);
+                let eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+                let row_w = if scroll_max > 0.0 {
+                    vp.w - (8.0 * s).round()
+                } else {
+                    vp.w
+                };
+
+                renderer.push_clip(vp);
                 for (idx, st) in LOFI_STATIONS.iter().enumerate() {
-                    let row_rc = RectF::new(pad, ry, inner_w, row_h);
+                    let row_y = vp.y - eff_scroll + idx as f32 * (row_h + row_gap);
+                    if row_y + row_h < vp.y || row_y > vp.y + vp.h {
+                        continue;
+                    }
+                    let row_rc = RectF::new(vp.x, row_y, row_w, row_h);
                     let is_active = radio.active_station == Some(idx);
                     let is_live = is_active && (radio.is_playing || radio.is_buffering);
                     let hov = hover_idx == Some(zones.len());
@@ -3472,7 +4544,9 @@ fn paint_flyout(hwnd: HWND) {
                     );
 
                     if is_active {
-                        let tag_lbl = if radio.is_buffering {
+                        let tag_lbl = if radio.is_reconnecting {
+                            "RETRY"
+                        } else if radio.is_buffering {
                             "WAIT"
                         } else if radio.is_playing {
                             "LIVE"
@@ -3490,16 +4564,17 @@ fn paint_flyout(hwnd: HWND) {
                         );
                     }
 
-                    zones.push(HitZone {
-                        rect: row_rc,
-                        action: FlyoutAction::RadioSelectStation(idx),
-                    });
-                    ry += row_h + row_gap;
+                    push_clipped_zone(
+                        &mut zones,
+                        vp,
+                        row_rc,
+                        FlyoutAction::RadioSelectStation(idx),
+                    );
                 }
+                draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
+                renderer.pop_clip();
 
                 // Bottom Radio Volume Slider
-                let vol_y = ry + (4.0 * s).round();
-                let vol_h = (30.0 * s).round();
                 let spk_rc = RectF::new(pad, vol_y, 24.0 * s, vol_h);
                 let spk_glyph = if radio.volume_pct == 0 {
                     "\u{E74F}"
@@ -3605,7 +4680,7 @@ fn paint_flyout(hwnd: HWND) {
                         if !drawn_live {
                             if let Some(store) = &icons {
                                 if let Some((ckey, px)) =
-                                    store.get_or_queue(&app.key, &app.exe_path, None, 24)
+                                    store.get_or_queue(&app.key, &app.exe_path, None, None, 24)
                                 {
                                     if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
                                         renderer.draw_bitmap(&bmp, icon_r, anim_open);
@@ -4249,6 +5324,27 @@ fn execute_flyout_action(action: FlyoutAction) {
             }
             invalidate_flyout(hwnd);
         }
+        FlyoutAction::FocusNotificationApp(app_name) => {
+            let needle = app_name.trim().to_ascii_lowercase();
+            let target_hwnd = if needle.is_empty() {
+                None
+            } else {
+                let g = flyout_lock().lock();
+                g.items
+                    .iter()
+                    .find(|it| {
+                        !it.windows.is_empty()
+                            && (it.name.to_ascii_lowercase().contains(&needle)
+                                || needle.contains(&it.name.to_ascii_lowercase())
+                                || it.key.to_ascii_lowercase().contains(&needle))
+                    })
+                    .and_then(|it| it.primary_hwnd())
+            };
+            if let Some(target) = target_hwnd {
+                hide_flyout();
+                window_tracker::activate_or_toggle_window(target, false, false);
+            }
+        }
         FlyoutAction::CalToggleCollapse => {
             let (smooth, snap_geom) = {
                 let mut g = flyout_lock().lock();
@@ -4274,6 +5370,7 @@ fn execute_flyout_action(action: FlyoutAction) {
             if smooth {
                 start_anim_timer(hwnd);
             } else if let Some((x, y, w_px, h_px)) = snap_geom {
+                update_cached_flyout_rect(x, y, w_px, h_px);
                 resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
                 unsafe {
                     let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOACTIVATE);
@@ -4328,8 +5425,29 @@ fn execute_flyout_action(action: FlyoutAction) {
             window_tracker::activate_or_toggle_window(target_hwnd, false, false);
         }
         FlyoutAction::CloseWindow(target_hwnd) => {
+            {
+                let mut g = flyout_lock().lock();
+                    if let Some(pos) = g.tv_windows.iter().position(|w| w.hwnd == target_hwnd) {
+                        let did = g.tv_windows[pos].desktop_id;
+                        g.tv_windows.remove(pos);
+                        if let Some(id) = did {
+                            if let Some(d) = g.vd_snapshot.desktops.iter_mut().find(|d| d.id == id) {
+                                d.window_count = d.window_count.saturating_sub(1);
+                            }
+                        }
+                    }
+                    g.alt_tab_windows.retain(|w| w.hwnd != target_hwnd);
+                    if !g.alt_tab_windows.is_empty() && g.alt_tab_selected >= g.alt_tab_windows.len() {
+                        g.alt_tab_selected = g.alt_tab_windows.len() - 1;
+                    }
+                for it in &mut g.items {
+                    it.windows.retain(|w| w.hwnd != target_hwnd);
+                }
+            }
             window_tracker::close_window(target_hwnd);
+            invalidate_flyout(hwnd);
             unsafe {
+                let _ = SetTimer(hwnd, TIMER_TASKVIEW_REFRESH, 240, None);
                 let _ = PostMessageW(
                     bar_hwnd,
                     WM_APP_FLYOUT_COMMAND,
@@ -4339,16 +5457,91 @@ fn execute_flyout_action(action: FlyoutAction) {
             }
         }
         FlyoutAction::DesktopPrev => {
-            hide_flyout();
-            send_win_ctrl_key(0x25); // VK_LEFT
+            let cur = flyout_lock().lock().vd_snapshot.current_idx;
+            if cur > 0 {
+                window_tracker::switch_to_desktop_step(cur, cur - 1);
+                unsafe {
+                    let _ = SetTimer(hwnd, TIMER_TASKVIEW_REFRESH, 220, None);
+                }
+            }
         }
         FlyoutAction::DesktopNext => {
-            hide_flyout();
-            send_win_ctrl_key(0x27); // VK_RIGHT
+            let (cur, len) = {
+                let g = flyout_lock().lock();
+                (g.vd_snapshot.current_idx, g.vd_snapshot.desktops.len())
+            };
+            if cur + 1 < len {
+                window_tracker::switch_to_desktop_step(cur, cur + 1);
+                unsafe {
+                    let _ = SetTimer(hwnd, TIMER_TASKVIEW_REFRESH, 220, None);
+                }
+            }
         }
         FlyoutAction::DesktopNew => {
+            window_tracker::create_new_desktop();
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_TASKVIEW_REFRESH, 260, None);
+            }
+        }
+        FlyoutAction::DesktopSwitch(target_idx) => {
+            let cur = flyout_lock().lock().vd_snapshot.current_idx;
             hide_flyout();
-            send_win_ctrl_key(0x44); // 'D'
+            if target_idx != cur {
+                window_tracker::switch_to_desktop_step(cur, target_idx);
+            }
+        }
+        FlyoutAction::DesktopClose(target_idx) => {
+            let (cur, len) = {
+                let g = flyout_lock().lock();
+                (g.vd_snapshot.current_idx, g.vd_snapshot.desktops.len())
+            };
+            if len > 1 {
+                window_tracker::close_desktop_at(cur, target_idx);
+                unsafe {
+                    let _ = SetTimer(hwnd, TIMER_TASKVIEW_REFRESH, 320, None);
+                }
+            }
+        }
+        FlyoutAction::MoveWindowNextDesktop {
+            hwnd: target_hwnd,
+            current_desktop_idx,
+        } => {
+            let next_desk = {
+                let g = flyout_lock().lock();
+                let len = g.vd_snapshot.desktops.len();
+                if len > 1 {
+                    let nidx = (current_desktop_idx + 1) % len;
+                    g.vd_snapshot.desktops.get(nidx).map(|d| (nidx, d.id))
+                } else {
+                    None
+                }
+            };
+            if let Some((nidx, next_id)) = next_desk {
+                if window_tracker::move_window_to_desktop(target_hwnd, next_id) {
+                    {
+                        let mut g = flyout_lock().lock();
+                        if let Some(w) = g.tv_windows.iter_mut().find(|w| w.hwnd == target_hwnd) {
+                            w.desktop_id = Some(next_id);
+                        }
+                        let ids: Vec<[u8; 16]> = g.vd_snapshot.desktops.iter().map(|d| d.id).collect();
+                        for (idx, id) in ids.into_iter().enumerate() {
+                            let c = g.tv_windows.iter().filter(|w| w.desktop_id == Some(id)).count();
+                            g.vd_snapshot.desktops[idx].window_count = c;
+                        }
+                        let _ = nidx;
+                    }
+                    invalidate_flyout(hwnd);
+                    unsafe {
+                        let _ = SetTimer(hwnd, TIMER_TASKVIEW_REFRESH, 150, None);
+                        let _ = PostMessageW(
+                            bar_hwnd,
+                            WM_APP_FLYOUT_COMMAND,
+                            WPARAM(CMD_REFRESH_WINDOWS),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
         }
         FlyoutAction::LaunchGroupNew(key) => {
             let target = {
@@ -4394,14 +5587,20 @@ fn execute_flyout_action(action: FlyoutAction) {
                 let mut g = flyout_lock().lock();
                 let (eff, is_r) = effective_media_status(&g.snapshot.media, &g.snapshot.radio);
                 if is_r {
-                    g.snapshot.radio.is_playing = !g.snapshot.radio.is_playing;
-                    g.snapshot.radio.is_buffering = false;
+                    let next = !(g.snapshot.radio.is_playing
+                        || g.snapshot.radio.is_buffering
+                        || g.snapshot.radio.is_reconnecting);
+                    g.snapshot.radio.is_playing = next;
+                    g.snapshot.radio.is_buffering = next;
+                    g.snapshot.radio.is_reconnecting = false;
                 } else if eff.active {
                     g.snapshot.media.is_playing = !g.snapshot.media.is_playing;
                 } else {
                     g.snapshot.radio.active_station = Some(0);
                     g.snapshot.radio.is_playing = true;
                     g.snapshot.radio.is_buffering = true;
+                    g.snapshot.radio.is_reconnecting = false;
+                    g.snapshot.radio.error.clear();
                     invalidate_flyout(hwnd);
                     drop(g);
                     if let Some(w) = worker {
@@ -4480,13 +5679,18 @@ fn execute_flyout_action(action: FlyoutAction) {
                 let mut g = flyout_lock().lock();
                 let same = g.snapshot.radio.active_station == Some(idx);
                 if same {
-                    let next = !(g.snapshot.radio.is_playing || g.snapshot.radio.is_buffering);
+                    let next = !(g.snapshot.radio.is_playing
+                        || g.snapshot.radio.is_buffering
+                        || g.snapshot.radio.is_reconnecting);
                     g.snapshot.radio.is_playing = next;
                     g.snapshot.radio.is_buffering = next;
+                    g.snapshot.radio.is_reconnecting = false;
+                    g.snapshot.radio.error.clear();
                 } else {
                     g.snapshot.radio.active_station = Some(idx);
                     g.snapshot.radio.is_playing = true;
                     g.snapshot.radio.is_buffering = true;
+                    g.snapshot.radio.is_reconnecting = false;
                     g.snapshot.radio.error.clear();
                 }
                 same
@@ -4506,6 +5710,7 @@ fn execute_flyout_action(action: FlyoutAction) {
                 g.snapshot.radio.active_station = None;
                 g.snapshot.radio.is_playing = false;
                 g.snapshot.radio.is_buffering = false;
+                g.snapshot.radio.is_reconnecting = false;
                 g.snapshot.radio.error.clear();
             }
             invalidate_flyout(hwnd);
@@ -4562,6 +5767,7 @@ fn handle_tray_right_click(hwnd: HWND, x: f32, y: f32) {
         let items = [MenuItem::action(ID_NATIVE_EMPTY, "Open native Windows tray").with_glyph("\u{E70E}")];
         {
             flyout_lock().lock().in_context_menu = true;
+            set_flyout_in_menu(true);
         }
         let choice = unsafe {
             show_popup_menu(
@@ -4576,6 +5782,7 @@ fn handle_tray_right_click(hwnd: HWND, x: f32, y: f32) {
         };
         {
             flyout_lock().lock().in_context_menu = false;
+            set_flyout_in_menu(false);
         }
         if choice == Some(ID_NATIVE_EMPTY) {
             hide_flyout();
@@ -4586,6 +5793,14 @@ fn handle_tray_right_click(hwnd: HWND, x: f32, y: f32) {
                     WPARAM(CMD_PEEK_NATIVE_TRAY),
                     LPARAM(0),
                 );
+            }
+        } else if choice.is_none() {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+            }
+            if !point_in_rect_atomics(pt, &FLYOUT_RECT_L, &FLYOUT_RECT_T, &FLYOUT_RECT_R, &FLYOUT_RECT_B) {
+                hide_flyout();
             }
         }
         return;
@@ -4605,6 +5820,7 @@ fn handle_tray_right_click(hwnd: HWND, x: f32, y: f32) {
             g.tray_menu_owner_pid = entry.running_pid;
             g.tray_menu_started = Some(Instant::now());
         }
+        set_flyout_in_menu(true);
         unsafe {
             let _ = SetTimer(hwnd, TIMER_TRAY_MENU_WATCH, 120, None);
         }
@@ -4649,6 +5865,7 @@ fn handle_tray_right_click(hwnd: HWND, x: f32, y: f32) {
 
     {
         flyout_lock().lock().in_context_menu = true;
+        set_flyout_in_menu(true);
     }
     let choice = unsafe {
         show_popup_menu(
@@ -4663,6 +5880,7 @@ fn handle_tray_right_click(hwnd: HWND, x: f32, y: f32) {
     };
     {
         flyout_lock().lock().in_context_menu = false;
+        set_flyout_in_menu(false);
     }
 
     match choice {
@@ -4701,7 +5919,15 @@ fn handle_tray_right_click(hwnd: HWND, x: f32, y: f32) {
             TrayManager::close_tray_app(menu_entry.running_pid);
             hide_flyout();
         }
-        _ => {}
+        _ => {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+            }
+            if !point_in_rect_atomics(pt, &FLYOUT_RECT_L, &FLYOUT_RECT_T, &FLYOUT_RECT_R, &FLYOUT_RECT_B) {
+                hide_flyout();
+            }
+        }
     }
 }
 
@@ -4726,6 +5952,15 @@ unsafe extern "system" fn flyout_wnd_proc(
             let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        WM_APP_FLYOUT_HIDE => {
+            if wparam.0 == FLYOUT_OPEN_GEN.load(Ordering::Acquire) as usize {
+                let in_menu = flyout_lock().lock().in_context_menu;
+                if !in_menu {
+                    hide_flyout();
+                }
+            }
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let in_menu = flyout_lock().lock().in_context_menu;
@@ -4739,14 +5974,28 @@ unsafe extern "system" fn flyout_wnd_proc(
                     g.tray_menu_owner_pid = None;
                     g.tray_menu_started = None;
                 }
+                set_flyout_in_menu(false);
                 let _ = KillTimer(hwnd, TIMER_TRAY_MENU_WATCH);
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if wparam.0 as u16 == 0x1B {
+            let vk = wparam.0 as u16;
+            if vk == 0x1B {
                 // VK_ESCAPE
                 hide_flyout();
+            } else {
+                let is_tv = {
+                    let g = flyout_lock().lock();
+                    g.visible && matches!(g.kind, FlyoutKind::TaskView)
+                };
+                if is_tv {
+                    match vk {
+                        0x25 => execute_flyout_action(FlyoutAction::DesktopPrev), // VK_LEFT
+                        0x27 => execute_flyout_action(FlyoutAction::DesktopNext), // VK_RIGHT
+                        _ => {}
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -4768,6 +6017,25 @@ unsafe extern "system" fn flyout_wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
                     if release_flyout_renderer_if_hidden() {
                         trim_working_set();
+                    }
+                }
+                TIMER_TASKVIEW_REFRESH => {
+                    let _ = KillTimer(hwnd, TIMER_TASKVIEW_REFRESH);
+                    let (vis, bar_hwnd) = {
+                        let g = flyout_lock().lock();
+                        (g.visible && matches!(g.kind, FlyoutKind::TaskView), g.bar_hwnd)
+                    };
+                    if vis {
+                        refresh_taskview_state();
+                        invalidate_flyout(hwnd);
+                        if !bar_hwnd.0.is_null() {
+                            let _ = PostMessageW(
+                                bar_hwnd,
+                                WM_APP_FLYOUT_COMMAND,
+                                WPARAM(CMD_REFRESH_WINDOWS),
+                                LPARAM(0),
+                            );
+                        }
                     }
                 }
                 TIMER_TRAY_MENU_WATCH => {
@@ -4799,6 +6067,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                             g.tray_menu_owner_pid = None;
                             g.tray_menu_started = None;
                         }
+                        set_flyout_in_menu(false);
                         return LRESULT(0);
                     }
                     if elapsed < Duration::from_millis(450) {
@@ -5135,7 +6404,14 @@ unsafe extern "system" fn flyout_wnd_proc(
             handle_tray_right_click(hwnd, x, y);
             LRESULT(0)
         }
-        WM_DESTROY => LRESULT(0),
+        WM_DESTROY => {
+            clear_alt_tab_thumbnails();
+            uninstall_flyout_mouse_hook();
+            FLYOUT_VISIBLE.store(false, Ordering::Release);
+            set_flyout_in_menu(false);
+            FLYOUT_HWND_RAW.store(0, Ordering::Release);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -5261,6 +6537,7 @@ pub fn show_volume_osd(
     if hwnd.0.is_null() {
         return;
     }
+    clear_alt_tab_thumbnails();
     apply_acrylic_backdrop(
         hwnd,
         palette.mode,

@@ -16,6 +16,80 @@ pub struct WindowEntry {
     pub is_active: bool,
     pub is_flashing: bool,
     pub monitor_id: isize,
+    pub desktop_id: Option<[u8; 16]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualDesktopInfo {
+    pub id: [u8; 16],
+    pub index: usize,
+    pub name: String,
+    pub is_current: bool,
+    pub window_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualDesktopSnapshot {
+    pub desktops: Vec<VirtualDesktopInfo>,
+    pub current_idx: usize,
+}
+
+/// Splits a raw Windows `VirtualDesktopIDs` `REG_BINARY` blob into 16-byte GUID arrays.
+pub fn parse_virtual_desktop_ids(bytes: &[u8]) -> Vec<[u8; 16]> {
+    bytes
+        .chunks_exact(16)
+        .map(|chunk| {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            arr
+        })
+        .collect()
+}
+
+/// Formats a Windows little-endian binary GUID as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub fn format_guid_braced(bytes: &[u8; 16]) -> String {
+    let d1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let d2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let d3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        d1, d2, d3, bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+        bytes[15]
+    )
+}
+
+/// Returns `true` for the native Windows Task View overlay (NOT `Alt+Tab` "Task Switching").
+pub fn is_native_task_view_window(class_name: &str, title: &str) -> bool {
+    if class_name == "MultitaskingViewFrame" {
+        return true;
+    }
+    class_name == "XamlExplorerHostIslandWindow" && title.trim().eq_ignore_ascii_case("Task View")
+}
+
+/// Returns `true` for the native Windows `Alt+Tab` switcher overlay (fallback safety net).
+pub fn is_native_alt_tab_window(class_name: &str, title: &str) -> bool {
+    if matches!(class_name, "TaskSwitcherWnd" | "ForegroundStaging") {
+        return true;
+    }
+    class_name == "XamlExplorerHostIslandWindow"
+        && title.trim().eq_ignore_ascii_case("Task Switching")
+}
+
+/// Returns `true` if a system notification should remain visible given persistent
+/// per-ID dismissals and the last "Clear all" cutoff timestamp (100ns FILETIME).
+pub fn should_keep_notification(
+    notif_id: i64,
+    arrival_100ns: i64,
+    dismissed_ids: &std::collections::HashSet<i64>,
+    cleared_before_100ns: i64,
+) -> bool {
+    if dismissed_ids.contains(&notif_id) {
+        return false;
+    }
+    if arrival_100ns > 0 && arrival_100ns <= cleared_before_100ns {
+        return false;
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,12 +126,67 @@ impl TaskbarItem {
             .filter(|s| !s.is_empty())
     }
 
+    pub fn icon_aumid(&self) -> Option<&str> {
+        if let Some(aumid) = self
+            .windows
+            .iter()
+            .find(|w| w.is_active)
+            .and_then(|w| w.aumid.as_deref())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .find_map(|w| w.aumid.as_deref().filter(|s| !s.is_empty()))
+            })
+        {
+            return Some(aumid);
+        }
+        if let Some(pin) = &self.pinned {
+            let target = pin.target.trim();
+            if target.len() > "shell:AppsFolder\\".len()
+                && target[.."shell:AppsFolder\\".len()].eq_ignore_ascii_case("shell:AppsFolder\\")
+            {
+                let rest = &target["shell:AppsFolder\\".len()..];
+                if !rest.is_empty() {
+                    return Some(rest);
+                }
+            }
+            if pin.id.contains('!') {
+                return Some(pin.id.as_str());
+            }
+        }
+        None
+    }
+
     pub fn primary_hwnd(&self) -> Option<isize> {
         self.windows
             .iter()
             .find(|w| w.is_active)
             .or_else(|| self.windows.first())
             .map(|w| w.hwnd)
+    }
+}
+
+/// Parses a Windows icon resource specification like `"shell32.dll,-16739"` or
+/// `"\"C:\\Windows\\System32\\imageres.dll\",-109"` into `(path, index)`.
+pub fn parse_icon_resource_index(s: &str) -> Option<(&str, i32)> {
+    let trimmed = s.trim();
+    let (raw_path, raw_idx) = trimmed.rsplit_once(',')?;
+    let idx: i32 = raw_idx.trim().parse().ok()?;
+    let path = raw_path.trim().trim_matches('"');
+    if path.is_empty() {
+        return None;
+    }
+    let low = path.to_ascii_lowercase();
+    let is_icon_host = low.ends_with(".exe")
+        || low.ends_with(".dll")
+        || low.ends_with(".ico")
+        || low.ends_with(".cpl")
+        || low.ends_with(".mun");
+    if is_icon_host {
+        Some((path, idx))
+    } else {
+        None
     }
 }
 
@@ -311,6 +440,276 @@ pub fn clean_web_app_title(title: &str) -> String {
     trimmed.to_string()
 }
 
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded: Option<char> = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_cdata_and_strip_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(cdata_start) = rest.find("<![CDATA[") {
+            let before = &rest[..cdata_start];
+            let mut in_tag = false;
+            for ch in before.chars() {
+                match ch {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    _ if !in_tag => out.push(ch),
+                    _ => {}
+                }
+            }
+            let after_start = &rest[cdata_start + 9..];
+            if let Some(cdata_end) = after_start.find("]]>") {
+                out.push_str(&after_start[..cdata_end]);
+                rest = &after_start[cdata_end + 3..];
+            } else {
+                out.push_str(after_start);
+                break;
+            }
+        } else {
+            let mut buf = String::with_capacity(rest.len());
+            let mut in_tag = false;
+            for ch in rest.chars() {
+                match ch {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    _ if !in_tag => buf.push(ch),
+                    _ => {}
+                }
+            }
+            out.push_str(&decode_xml_entities(&buf));
+            break;
+        }
+    }
+    out
+}
+
+/// Extracts inner text of `<text ...>...</text>` elements from Windows toast XML payloads in
+/// document order, skipping attribution lines, decoding XML entities, and unwrapping CDATA.
+pub fn parse_toast_xml_texts(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let bytes = xml.as_bytes();
+    while pos < bytes.len() {
+        let Some(rel_open) = xml[pos..].find("<text") else {
+            break;
+        };
+        let open_start = pos + rel_open;
+        let after_name = open_start + 5;
+        if after_name >= bytes.len() {
+            break;
+        }
+        let next_b = bytes[after_name];
+        if !matches!(next_b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+            pos = after_name;
+            continue;
+        }
+        let Some(rel_gt) = xml[after_name..].find('>') else {
+            break;
+        };
+        let gt_pos = after_name + rel_gt;
+        let attrs = &xml[after_name..gt_pos];
+        if attrs.trim_end().ends_with('/') {
+            pos = gt_pos + 1;
+            continue;
+        }
+        let content_start = gt_pos + 1;
+        let Some(rel_close) = xml[content_start..].find("</text>") else {
+            break;
+        };
+        let content_end = content_start + rel_close;
+        pos = content_end + 7;
+
+        let attrs_low = attrs.to_ascii_lowercase();
+        if attrs_low.contains("placement=\"attribution\"")
+            || attrs_low.contains("placement='attribution'")
+        {
+            continue;
+        }
+
+        let inner = &xml[content_start..content_end];
+        let text = if inner.contains("<![CDATA[") {
+            let mut combined = String::with_capacity(inner.len());
+            let mut r = inner;
+            while !r.is_empty() {
+                if let Some(cs) = r.find("<![CDATA[") {
+                    combined.push_str(&extract_cdata_and_strip_tags(&r[..cs]));
+                    let a = &r[cs + 9..];
+                    if let Some(ce) = a.find("]]>") {
+                        combined.push_str(&a[..ce]);
+                        r = &a[ce + 3..];
+                    } else {
+                        combined.push_str(a);
+                        break;
+                    }
+                } else {
+                    combined.push_str(&extract_cdata_and_strip_tags(r));
+                    break;
+                }
+            }
+            combined
+        } else {
+            extract_cdata_and_strip_tags(inner)
+        };
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn strip_trailing_publisher_hash(s: &str) -> &str {
+    if let Some(us) = s.rfind('_') {
+        let suffix = &s[us + 1..];
+        if (10..=14).contains(&suffix.len())
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return &s[..us];
+        }
+    }
+    s
+}
+
+fn split_camel_and_separators(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len() + 8);
+    let chars: Vec<char> = segment.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '_' | '-') {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if i > 0 && ch.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if (prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_lower))
+                && !out.is_empty()
+                && !out.ends_with(' ')
+            {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+/// Resolves a readable app name for a notification entry from an optional handler `DisplayName`
+/// asset and the `NotificationHandler.PrimaryId` string.
+pub fn friendly_notification_app_name(display_name: Option<&str>, primary_id: &str) -> String {
+    if let Some(s) = display_name.map(str::trim) {
+        if !s.is_empty() && !s.starts_with('@') && !s.starts_with("ms-resource:") {
+            return s.to_string();
+        }
+    }
+    let trimmed = primary_id.trim();
+    if trimmed.is_empty() {
+        return "Notification".to_string();
+    }
+    let no_bang = trimmed.split('!').next().unwrap_or(trimmed).trim();
+    let cleaned = strip_trailing_publisher_hash(no_bang).trim();
+    if cleaned.is_empty() {
+        return "Notification".to_string();
+    }
+    if cleaned.contains('\\') || cleaned.contains('/') {
+        let name = friendly_app_name(cleaned, "Notification");
+        return if name.trim().is_empty() {
+            "Notification".to_string()
+        } else {
+            name
+        };
+    }
+
+    let low = cleaned.to_ascii_lowercase();
+    let known = if low.contains("screensketch") {
+        Some("Snipping Tool")
+    } else if low.contains("sechealthui") || low.contains("securityandmaintenance") {
+        Some("Windows Security")
+    } else if low.contains("discord") {
+        Some("Discord")
+    } else if low.contains("whatsapp") {
+        Some("WhatsApp")
+    } else if low.contains("telegram") {
+        Some("Telegram")
+    } else if low.contains("spotify") {
+        Some("Spotify")
+    } else if low.contains("slack") {
+        Some("Slack")
+    } else if low.contains("teams") {
+        Some("Microsoft Teams")
+    } else if low.contains("outlook") {
+        Some("Outlook")
+    } else if low.contains("chrome") {
+        Some("Google Chrome")
+    } else if low.contains("msedge") {
+        Some("Microsoft Edge")
+    } else if low.contains("firefox") {
+        Some("Firefox")
+    } else if low.contains("brave") {
+        Some("Brave")
+    } else if low.contains("steam") {
+        Some("Steam")
+    } else if low.contains("vscode") || low.contains("visualstudiocode") {
+        Some("Visual Studio Code")
+    } else {
+        None
+    };
+    if let Some(name) = known {
+        return name.to_string();
+    }
+
+    let seg = cleaned
+        .split('.')
+        .rev()
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .unwrap_or(cleaned);
+    let formatted = split_camel_and_separators(seg);
+    if formatted.is_empty() {
+        if low.contains("windows.shell.bluelight") || low.contains("systemtoast") {
+            "Windows".to_string()
+        } else {
+            "Notification".to_string()
+        }
+    } else if low.contains("systemtoast") {
+        "Windows".to_string()
+    } else {
+        formatted
+    }
+}
+
 /// Maps an executable path (or filename) to a clean human-readable app name, falling back to
 /// `fallback_title` when `exe_path` is empty.
 pub fn friendly_app_name(exe_path: &str, fallback_title: &str) -> String {
@@ -436,6 +835,23 @@ pub struct LofiStation {
     pub name: &'static str,
     pub subtitle: &'static str,
     pub url: &'static str,
+    pub fallback_urls: &'static [&'static str],
+}
+
+impl LofiStation {
+    pub fn url_count(&self) -> usize {
+        1 + self.fallback_urls.len()
+    }
+
+    pub fn stream_url(&self, mirror_idx: usize) -> &'static str {
+        let count = self.url_count();
+        let slot = mirror_idx % count;
+        if slot == 0 {
+            self.url
+        } else {
+            self.fallback_urls[slot - 1]
+        }
+    }
 }
 
 pub const LOFI_STATIONS: &[LofiStation] = &[
@@ -444,24 +860,83 @@ pub const LOFI_STATIONS: &[LofiStation] = &[
         name: "Lofi Beats",
         subtitle: "Chill hip-hop & study beats",
         url: "https://play.streamafrica.net/lofiradio",
+        fallback_urls: &["https://ice1.somafm.com/fluid-128-mp3"],
     },
     LofiStation {
         id: "chillhop",
         name: "Chillhop",
         subtitle: "Jazzhop & mellow grooves",
         url: "https://fluxfm.streamabc.net/flx-chillhop-mp3-128-8581707",
+        fallback_urls: &["https://streams.fluxfm.de/Chillhop/mp3-128/streams.fluxfm.de/"],
     },
     LofiStation {
         id: "groove_salad",
         name: "Groove Salad",
         subtitle: "Ambient downtempo · SomaFM",
         url: "https://ice1.somafm.com/groovesalad-128-mp3",
+        fallback_urls: &[
+            "https://ice2.somafm.com/groovesalad-128-mp3",
+            "https://ice4.somafm.com/groovesalad-128-mp3",
+            "https://ice6.somafm.com/groovesalad-128-mp3",
+        ],
     },
     LofiStation {
         id: "vaporwaves",
         name: "Vaporwaves",
         subtitle: "Late-night synth & chillwave",
         url: "https://ice1.somafm.com/vaporwaves-128-mp3",
+        fallback_urls: &[
+            "https://ice2.somafm.com/vaporwaves-128-mp3",
+            "https://ice4.somafm.com/vaporwaves-128-mp3",
+        ],
+    },
+    LofiStation {
+        id: "fluid",
+        name: "Fluid",
+        subtitle: "Instrumental hip-hop & liquid · SomaFM",
+        url: "https://ice1.somafm.com/fluid-128-mp3",
+        fallback_urls: &[
+            "https://ice2.somafm.com/fluid-128-mp3",
+            "https://ice4.somafm.com/fluid-128-mp3",
+        ],
+    },
+    LofiStation {
+        id: "nightride",
+        name: "Nightride FM",
+        subtitle: "Synthwave & outrun · Nightride",
+        url: "https://stream.nightride.fm/nightride.mp3",
+        fallback_urls: &["https://stream.nightride.fm/datawave.mp3"],
+    },
+    LofiStation {
+        id: "chillsynth",
+        name: "Chillsynth",
+        subtitle: "Dreamy retro & focus · Nightride",
+        url: "https://stream.nightride.fm/chillsynth.mp3",
+        fallback_urls: &["https://stream.nightride.fm/nightride.mp3"],
+    },
+    LofiStation {
+        id: "drone_zone",
+        name: "Drone Zone",
+        subtitle: "Deep focus space ambient · SomaFM",
+        url: "https://ice1.somafm.com/dronezone-128-mp3",
+        fallback_urls: &[
+            "https://ice2.somafm.com/dronezone-128-mp3",
+            "https://ice4.somafm.com/dronezone-128-mp3",
+        ],
+    },
+    LofiStation {
+        id: "swiss_jazz",
+        name: "Radio Swiss Jazz",
+        subtitle: "Smooth & classic jazz",
+        url: "https://stream.srg-ssr.ch/m/rsj/mp3_128",
+        fallback_urls: &["https://stream.srg-ssr.ch/m/rsc_de/mp3_128"],
+    },
+    LofiStation {
+        id: "radio_paradise",
+        name: "Radio Paradise",
+        subtitle: "Mellow eclectic mix",
+        url: "https://stream.radioparadise.com/mellow-192",
+        fallback_urls: &["https://stream.radioparadise.com/mellow-128"],
     },
 ];
 
@@ -470,6 +945,7 @@ pub struct RadioStatus {
     pub active_station: Option<usize>,
     pub is_playing: bool,
     pub is_buffering: bool,
+    pub is_reconnecting: bool,
     pub volume_pct: u8,
     pub error: String,
 }
@@ -480,6 +956,7 @@ impl Default for RadioStatus {
             active_station: None,
             is_playing: false,
             is_buffering: false,
+            is_reconnecting: false,
             volume_pct: 55,
             error: String::new(),
         }
@@ -490,8 +967,10 @@ impl Default for RadioStatus {
 pub fn effective_media_status(smtc: &MediaStatus, radio: &RadioStatus) -> (MediaStatus, bool) {
     if let Some(idx) = radio.active_station {
         if let Some(st) = LOFI_STATIONS.get(idx) {
-            if radio.is_playing || radio.is_buffering || !smtc.active {
-                let artist = if radio.is_buffering {
+            if radio.is_playing || radio.is_buffering || radio.is_reconnecting || !smtc.active {
+                let artist = if radio.is_reconnecting {
+                    "Reconnecting...".to_string()
+                } else if radio.is_buffering {
                     "Connecting...".to_string()
                 } else {
                     st.subtitle.to_string()
@@ -499,7 +978,7 @@ pub fn effective_media_status(smtc: &MediaStatus, radio: &RadioStatus) -> (Media
                 return (
                     MediaStatus {
                         active: true,
-                        is_playing: radio.is_playing || radio.is_buffering,
+                        is_playing: radio.is_playing || radio.is_buffering || radio.is_reconnecting,
                         title: st.name.to_string(),
                         artist,
                         source_app: "Lofi Radio".to_string(),
@@ -720,6 +1199,7 @@ mod tests {
             is_active: active,
             is_flashing: false,
             monitor_id: 1,
+            desktop_id: None,
         }
     }
 
@@ -924,10 +1404,19 @@ mod tests {
 
     #[test]
     fn effective_media_status_prefers_playing_radio_and_validates_catalog() {
-        assert_eq!(LOFI_STATIONS.len(), 4);
+        assert!(LOFI_STATIONS.len() >= 10);
+        let mut seen_ids = std::collections::HashSet::new();
         for st in LOFI_STATIONS {
+            assert!(seen_ids.insert(st.id), "duplicate station id: {}", st.id);
             assert!(st.url.starts_with("https://"));
             assert!(!st.name.is_empty());
+            assert!(!st.fallback_urls.is_empty());
+            for fb in st.fallback_urls {
+                assert!(fb.starts_with("https://"));
+            }
+            assert_eq!(st.stream_url(0), st.url);
+            assert_eq!(st.stream_url(1), st.fallback_urls[0]);
+            assert_eq!(st.stream_url(st.url_count()), st.url);
         }
         let smtc_idle = MediaStatus::default();
         let radio_idle = RadioStatus::default();
@@ -938,6 +1427,7 @@ mod tests {
             active_station: Some(0),
             is_playing: true,
             is_buffering: false,
+            is_reconnecting: false,
             volume_pct: 55,
             error: String::new(),
         };
@@ -952,9 +1442,138 @@ mod tests {
         let (eff1, is_r1) = effective_media_status(&smtc_play, &radio_play);
         assert!(is_r1 && eff1.active && eff1.title == "Lofi Beats");
 
+        let mut radio_recon = radio_play.clone();
+        radio_recon.is_playing = false;
+        radio_recon.is_reconnecting = true;
+        let (eff_r, is_rr) = effective_media_status(&smtc_play, &radio_recon);
+        assert!(is_rr && eff_r.is_playing && eff_r.artist == "Reconnecting...");
+
         let mut radio_paused = radio_play.clone();
         radio_paused.is_playing = false;
         let (eff2, is_r2) = effective_media_status(&smtc_play, &radio_paused);
         assert!(!is_r2 && eff2.title == "Other");
+    }
+
+    #[test]
+    fn parses_toast_xml_texts_and_skips_attribution() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text id="1">New Message</text><text>Hello &amp; welcome &lt;user&gt; &#x2764;</text><text placement="attribution">via App</text><text placement='attribution'>ignored</text><text><![CDATA[Line <b>raw</b> & ok]]></text></binding></visual></toast>"#;
+        let texts = parse_toast_xml_texts(xml);
+        assert_eq!(
+            texts,
+            vec![
+                "New Message".to_string(),
+                "Hello & welcome <user> \u{2764}".to_string(),
+                "Line <b>raw</b> & ok".to_string(),
+            ]
+        );
+        assert_eq!(parse_toast_xml_texts("<toast><visual/></toast>"), Vec::<String>::new());
+        let single = r#"<toast><visual><binding template="ToastGeneric"><text/><text>  Done!  </text></binding></visual></toast>"#;
+        assert_eq!(parse_toast_xml_texts(single), vec!["Done!".to_string()]);
+    }
+
+    #[test]
+    fn formats_friendly_notification_app_names() {
+        assert_eq!(
+            friendly_notification_app_name(Some("Custom App"), "Vendor.Pkg_8wekyb3d8bbwe!App"),
+            "Custom App"
+        );
+        assert_eq!(
+            friendly_notification_app_name(Some("ms-resource:DisplayName"), "com.squirrel.Discord.Discord"),
+            "Discord"
+        );
+        assert_eq!(
+            friendly_notification_app_name(Some("@{pkg}"), "DolbyLaboratories.DolbyAccess_rz1tebttyb220!App"),
+            "Dolby Access"
+        );
+        assert_eq!(
+            friendly_notification_app_name(None, "Microsoft.ScreenSketch_8wekyb3d8bbwe!App"),
+            "Snipping Tool"
+        );
+        assert_eq!(
+            friendly_notification_app_name(None, "Windows.SystemToast.SecurityAndMaintenance"),
+            "Windows Security"
+        );
+        assert_eq!(friendly_notification_app_name(None, ""), "Notification");
+    }
+
+    #[test]
+    fn parses_virtual_desktop_ids_and_formats_guid() {
+        let mut blob = Vec::new();
+        let g1: [u8; 16] = [
+            0xC9, 0x01, 0x49, 0x18, 0x97, 0xA6, 0x9D, 0x4C, 0x8E, 0xAE, 0x7B, 0xC7, 0xAB, 0x6F,
+            0x76, 0xA2,
+        ];
+        let g2: [u8; 16] = [
+            0xE9, 0xE2, 0xE4, 0x0F, 0xA9, 0x18, 0x5A, 0x45, 0xAA, 0x06, 0xD9, 0x52, 0xEE, 0xD7,
+            0xC8, 0x50,
+        ];
+        blob.extend_from_slice(&g1);
+        blob.extend_from_slice(&g2);
+        blob.extend_from_slice(&[0xAA, 0xBB]); // trailing partial bytes ignored
+
+        let parsed = parse_virtual_desktop_ids(&blob);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            format_guid_braced(&parsed[0]),
+            "{184901C9-A697-4C9D-8EAE-7BC7AB6F76A2}"
+        );
+        assert_eq!(
+            format_guid_braced(&parsed[1]),
+            "{0FE4E2E9-18A9-455A-AA06-D952EED7C850}"
+        );
+    }
+
+    #[test]
+    fn identifies_native_task_view_and_excludes_alt_tab() {
+        assert!(is_native_task_view_window("MultitaskingViewFrame", ""));
+        assert!(is_native_task_view_window("XamlExplorerHostIslandWindow", "Task View"));
+        assert!(is_native_task_view_window("XamlExplorerHostIslandWindow", "  task view "));
+        assert!(!is_native_task_view_window("XamlExplorerHostIslandWindow", "Task Switching"));
+        assert!(!is_native_task_view_window("XamlExplorerHostIslandWindow", ""));
+        assert!(!is_native_task_view_window("ApplicationFrameWindow", "Task View"));
+    }
+
+    #[test]
+    fn identifies_native_alt_tab_and_excludes_task_view() {
+        assert!(is_native_alt_tab_window("XamlExplorerHostIslandWindow", "Task Switching"));
+        assert!(is_native_alt_tab_window("XamlExplorerHostIslandWindow", " task switching "));
+        assert!(is_native_alt_tab_window("TaskSwitcherWnd", ""));
+        assert!(is_native_alt_tab_window("ForegroundStaging", ""));
+        assert!(!is_native_alt_tab_window("XamlExplorerHostIslandWindow", "Task View"));
+        assert!(!is_native_alt_tab_window("MultitaskingViewFrame", ""));
+    }
+
+    #[test]
+    fn filters_dismissed_and_cleared_notifications() {
+        let mut dismissed = std::collections::HashSet::new();
+        dismissed.insert(42);
+        let cutoff = 1_000_000i64;
+
+        assert!(!should_keep_notification(42, 2_000_000, &dismissed, cutoff));
+        assert!(!should_keep_notification(99, 1_000_000, &dismissed, cutoff));
+        assert!(!should_keep_notification(99, 999_999, &dismissed, cutoff));
+        assert!(should_keep_notification(99, 1_000_001, &dismissed, cutoff));
+        assert!(should_keep_notification(99, 0, &dismissed, cutoff));
+        assert!(!should_keep_notification(42, 0, &dismissed, cutoff));
+    }
+
+    #[test]
+    fn parses_icon_resource_index_strings() {
+        assert_eq!(
+            parse_icon_resource_index("shell32.dll,-16739"),
+            Some(("shell32.dll", -16739))
+        );
+        assert_eq!(
+            parse_icon_resource_index("\"C:\\Windows\\System32\\imageres.dll\",-109"),
+            Some(("C:\\Windows\\System32\\imageres.dll", -109))
+        );
+        assert_eq!(
+            parse_icon_resource_index("app.exe,0"),
+            Some(("app.exe", 0))
+        );
+        assert_eq!(parse_icon_resource_index("C:\\Apps\\a,b\\app.exe"), None);
+        assert_eq!(parse_icon_resource_index("plain.exe"), None);
+        assert_eq!(parse_icon_resource_index(",0"), None);
+        assert_eq!(parse_icon_resource_index("file.txt,0"), None);
     }
 }

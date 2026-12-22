@@ -96,6 +96,10 @@ pub struct Config {
     pub show_tooltips: bool,
     #[serde(default = "default_true")]
     pub show_media_player: bool,
+    #[serde(default = "default_true")]
+    pub replace_task_view: bool,
+    #[serde(default = "default_true")]
+    pub replace_alt_tab: bool,
 }
 
 impl Default for Config {
@@ -123,6 +127,8 @@ impl Default for Config {
             smooth_animations: true,
             show_tooltips: true,
             show_media_player: true,
+            replace_task_view: true,
+            replace_alt_tab: true,
         }
     }
 }
@@ -911,5 +917,19 @@ mod tests {
             Some(r"C:\Apps\app.exe".to_string())
         );
         assert_eq!(clean_icon_resource("@shell32.dll,-123"), None);
+    }
+
+    #[test]
+    fn config_defaults_and_roundtrips_replace_alt_tab() {
+        let cfg = Config::default();
+        assert!(cfg.replace_task_view);
+        assert!(cfg.replace_alt_tab);
+        let parsed_empty: Config = toml::from_str("").expect("empty toml parses");
+        assert!(parsed_empty.replace_alt_tab);
+        let mut custom = cfg.clone();
+        custom.replace_alt_tab = false;
+        let encoded = toml::to_string(&custom).expect("serialize");
+        let decoded: Config = toml::from_str(&encoded).expect("deserialize");
+        assert!(!decoded.replace_alt_tab);
     }
 }

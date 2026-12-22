@@ -1,6 +1,7 @@
 use crate::d2d::IconPixels;
 use parking_lot::Mutex;
 use rust_taskbar::config::Config;
+use rust_taskbar::model::parse_icon_resource_index;
 use rust_taskbar::theme::{
     parse_apps_use_light_theme_dword, parse_colorization_argb, BackdropKind, RgbColor, ThemeMode,
     DEFAULT_ACCENT_RGB,
@@ -11,6 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
+use std::time::Instant;
 use windows::core::{GUID, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -18,8 +20,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
-use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, STGM_READ,
@@ -27,33 +29,36 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
+    MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+    VK_CONTROL, VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_RWIN, VK_UP,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW,
-    ShellExecuteW, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
-    SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SLGP_RAWPATH,
+    ExtractIconExW, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
+    SHGetFileInfoW, ShellExecuteW, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_SMALLICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CopyIcon, DestroyIcon, FindWindowW,
     GetClassLongPtrW, GetForegroundWindow, GetIconInfo, GetWindowThreadProcessId, LoadIconW,
     LoadImageW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ASFW_ANY,
     GCLP_HICON, GCLP_HICONSM, HICON, HWND_BROADCAST, ICONINFO, ICON_BIG, ICON_SMALL, ICON_SMALL2,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WM_GETICON,
-    WM_SETTINGCHANGE,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_LOADFROMFILE, SMTO_ABORTIFHUNG,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
+    WM_GETICON, WM_SETTINGCHANGE,
 };
 
 pub const WM_APP_TOGGLE_START: u32 = 0x8000 + 4; // matches quicksearch::ui::WM_APP_TOGGLE_START
+pub const WINLITE_INJECT_TAG: usize = 0x574C_5442;
 
 pub use win_lite_core::win_util::{
     apply_window_shape, get_memory_usage_mb, hbitmap_to_pbgra, to_wide, trim_working_set,
@@ -256,6 +261,125 @@ pub fn write_hkcu_dword(subkey: &str, name: &str, val: u32) -> bool {
         let ok = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_DWORD, Some(bytes)).is_ok();
         let _ = RegCloseKey(hkey);
         ok
+    }
+}
+
+pub fn read_hkcu_binary(subkey: &str, name: &str) -> Option<Vec<u8>> {
+    let subkey_w = to_wide(subkey);
+    let name_w = to_wide(name);
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut sz: u32 = 0;
+        let mut rtype = REG_BINARY;
+        let probe_ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut rtype),
+            None,
+            Some(&mut sz),
+        )
+        .is_ok()
+            && rtype == REG_BINARY
+            && sz > 0;
+        if !probe_ok {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; sz as usize];
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut rtype),
+            Some(buf.as_mut_ptr()),
+            Some(&mut sz),
+        )
+        .is_ok()
+            && rtype == REG_BINARY;
+        let _ = RegCloseKey(hkey);
+        if ok {
+            buf.truncate(sz as usize);
+            Some(buf)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn read_hkcu_string(subkey: &str, name: &str) -> Option<String> {
+    let subkey_w = to_wide(subkey);
+    let name_w = to_wide(name);
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut sz: u32 = 0;
+        let mut rtype = REG_SZ;
+        let probe_ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut rtype),
+            None,
+            Some(&mut sz),
+        )
+        .is_ok()
+            && rtype == REG_SZ
+            && sz >= 2;
+        if !probe_ok {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; sz as usize];
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut rtype),
+            Some(buf.as_mut_ptr()),
+            Some(&mut sz),
+        )
+        .is_ok()
+            && rtype == REG_SZ;
+        let _ = RegCloseKey(hkey);
+        if !ok {
+            return None;
+        }
+        buf.truncate(sz as usize);
+        let u16s: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let trimmed = String::from_utf16_lossy(&u16s)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
     }
 }
 
@@ -517,31 +641,56 @@ pub fn broadcast_winlite_theme_changed() {
     win_lite_core::theme::win::broadcast_theme_changed();
 }
 
-pub fn send_win_ctrl_key(vk: u16) {
-    let k = VIRTUAL_KEY(vk);
-    let make = |vk: VIRTUAL_KEY, up: bool| INPUT {
+fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
+    matches!(vk, VK_LWIN | VK_RWIN | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN)
+}
+
+fn make_tagged_key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
+                wScan: scan,
+                dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: WINLITE_INJECT_TAG,
             },
         },
-    };
+    }
+}
+
+pub fn send_single_key_tagged(vk: VIRTUAL_KEY) {
     let inputs = [
-        make(VK_LWIN, false),
-        make(VK_CONTROL, false),
-        make(k, false),
-        make(k, true),
-        make(VK_CONTROL, true),
-        make(VK_LWIN, true),
+        make_tagged_key_input(vk, false),
+        make_tagged_key_input(vk, true),
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn inject_dummy_mask_key() {
+    send_single_key_tagged(VIRTUAL_KEY(0xE8));
+}
+
+pub fn send_win_ctrl_key(vk: u16) {
+    let k = VIRTUAL_KEY(vk);
+    let inputs = [
+        make_tagged_key_input(VK_LWIN, false),
+        make_tagged_key_input(VK_CONTROL, false),
+        make_tagged_key_input(k, false),
+        make_tagged_key_input(k, true),
+        make_tagged_key_input(VK_CONTROL, true),
+        make_tagged_key_input(VK_LWIN, true),
     ];
     unsafe {
         let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
@@ -552,6 +701,7 @@ pub fn send_win_ctrl_key(vk: u16) {
 struct IconRequest {
     key: String,
     source: String,
+    aumid: Option<String>,
     hwnd_fallback: Option<isize>,
     size: i32,
 }
@@ -559,6 +709,7 @@ struct IconRequest {
 struct IconMap {
     cap: usize,
     icons: HashMap<String, Option<Arc<IconPixels>>>,
+    failed_at: HashMap<String, (Instant, u8)>,
     order: VecDeque<String>,
     pending: HashSet<String>,
 }
@@ -574,6 +725,7 @@ impl AsyncIconStore {
         let map = Arc::new(Mutex::new(IconMap {
             cap: 256,
             icons: HashMap::new(),
+            failed_at: HashMap::new(),
             order: VecDeque::new(),
             pending: HashSet::new(),
         }));
@@ -594,9 +746,11 @@ impl AsyncIconStore {
                     }
                 }
 
+                let mut any_ready = false;
                 for item in batch {
                     let pixels = extract_icon_pixels(
                         &item.source,
+                        item.aumid.as_deref(),
                         item.hwnd_fallback,
                         item.size,
                     )
@@ -604,17 +758,50 @@ impl AsyncIconStore {
 
                     let mut g = worker_map.lock();
                     g.pending.remove(&item.key);
-                    if !g.icons.contains_key(&item.key) && g.icons.len() >= g.cap {
-                        if let Some(evict) = g.order.pop_front() {
-                            g.icons.remove(&evict);
+                    if let Some(px) = pixels {
+                        g.failed_at.remove(&item.key);
+                        if !g.icons.contains_key(&item.key) && g.icons.len() >= g.cap {
+                            if let Some(evict) = g.order.pop_front() {
+                                g.icons.remove(&evict);
+                            }
                         }
+                        g.order.retain(|k| k != &item.key);
+                        g.order.push_back(item.key.clone());
+                        g.icons.insert(item.key, Some(px));
+                        any_ready = true;
+                    } else if item.hwnd_fallback.is_some() {
+                        let attempts = g
+                            .failed_at
+                            .get(&item.key)
+                            .map(|&(_, n)| n.saturating_add(1))
+                            .unwrap_or(1);
+                        if attempts >= 3 {
+                            g.failed_at.remove(&item.key);
+                            if !g.icons.contains_key(&item.key) && g.icons.len() >= g.cap {
+                                if let Some(evict) = g.order.pop_front() {
+                                    g.icons.remove(&evict);
+                                }
+                            }
+                            g.order.retain(|k| k != &item.key);
+                            g.order.push_back(item.key.clone());
+                            g.icons.insert(item.key, None);
+                        } else {
+                            g.failed_at.insert(item.key, (Instant::now(), attempts));
+                        }
+                    } else {
+                        g.failed_at.remove(&item.key);
+                        if !g.icons.contains_key(&item.key) && g.icons.len() >= g.cap {
+                            if let Some(evict) = g.order.pop_front() {
+                                g.icons.remove(&evict);
+                            }
+                        }
+                        g.order.retain(|k| k != &item.key);
+                        g.order.push_back(item.key.clone());
+                        g.icons.insert(item.key, None);
                     }
-                    g.order.retain(|k| k != &item.key);
-                    g.order.push_back(item.key.clone());
-                    g.icons.insert(item.key, pixels);
                 }
 
-                if !worker_repaint.swap(true, Ordering::SeqCst) {
+                if any_ready && !worker_repaint.swap(true, Ordering::SeqCst) {
                     unsafe {
                         let _ = PostMessageW(
                             HWND(hwnd_raw as *mut _),
@@ -638,24 +825,52 @@ impl AsyncIconStore {
         &self,
         cache_id: &str,
         source: &str,
+        aumid: Option<&str>,
         hwnd_fallback: Option<isize>,
         size: i32,
     ) -> Option<(String, Arc<IconPixels>)> {
-        let key = format!("{cache_id}|{source}@{size}");
+        let aumid_clean = aumid.map(str::trim).filter(|s| !s.is_empty());
+        let key = format!("{cache_id}|{source}|{}@{size}", aumid_clean.unwrap_or(""));
         let mut g = self.map.lock();
         if let Some(cached) = g.icons.get(&key) {
             return cached.as_ref().map(|px| (key, Arc::clone(px)));
+        }
+        if let Some((when, _)) = g.failed_at.get(&key) {
+            if when.elapsed().as_millis() < 1500 {
+                return None;
+            }
         }
         if g.pending.insert(key.clone()) {
             let _ = self.tx.send(IconRequest {
                 key,
                 source: source.to_string(),
+                aumid: aumid_clean.map(str::to_string),
                 hwnd_fallback,
                 size,
             });
         }
         None
     }
+}
+
+fn expand_env_prefixes(input: &str) -> String {
+    let mut out = input.to_string();
+    for (var, env_key) in [
+        ("%SystemRoot%", "SystemRoot"),
+        ("%WINDIR%", "WINDIR"),
+        ("%ProgramFiles(x86)%", "ProgramFiles(x86)"),
+        ("%ProgramFiles%", "ProgramFiles"),
+        ("%LocalAppData%", "LOCALAPPDATA"),
+    ] {
+        let low_out = out.to_ascii_lowercase();
+        let low_var = var.to_ascii_lowercase();
+        if let Some(pos) = low_out.find(&low_var) {
+            if let Ok(val) = std::env::var(env_key) {
+                out.replace_range(pos..pos + var.len(), &val);
+            }
+        }
+    }
+    out
 }
 
 /// Expands Windows KnownFolder GUID prefixes (from `NotifyIconSettings`) and resolves bare
@@ -665,7 +880,12 @@ pub fn expand_shell_icon_path(source: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    let expanded_env = expand_env_prefixes(trimmed);
+    let trimmed = expanded_env.trim().trim_matches('"');
     let low = trimmed.to_ascii_lowercase();
+    if low == "ms-settings:" {
+        return "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".to_string();
+    }
     if low == "explorer.exe" || low.ends_with("\\explorer.exe") {
         if let Some(exp) = Config::default().resolved_rust_explorer() {
             return exp;
@@ -687,7 +907,7 @@ pub fn expand_shell_icon_path(source: &str) -> String {
     }
 
     if !trimmed.contains('\\') && !trimmed.contains('/') && !trimmed.contains(':') {
-        for dir in ["C:\\Windows\\System32", "C:\\Windows"] {
+        for dir in ["C:\\Windows\\System32", "C:\\Windows", "C:\\Windows\\SysWOW64"] {
             let candidate = format!("{dir}\\{trimmed}");
             if Path::new(&candidate).is_file() {
                 return candidate;
@@ -698,7 +918,118 @@ pub fn expand_shell_icon_path(source: &str) -> String {
     trimmed.to_string()
 }
 
-fn extract_icon_pixels(source: &str, hwnd_fallback: Option<isize>, size: i32) -> Option<IconPixels> {
+fn well_known_system_aumid(source: &str) -> Option<&'static str> {
+    let trimmed = source.trim().trim_matches('"').to_ascii_lowercase();
+    if trimmed == "ms-settings:" {
+        return Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel");
+    }
+    let name = trimmed.rsplit(['\\', '/']).next().unwrap_or(&trimmed);
+    match name {
+        "systemsettings.exe" => Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"),
+        "wt.exe" | "windowsterminal.exe" => Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+        "calculatorapp.exe" | "calc.exe" => Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+        "mspaint.exe" => Some("Microsoft.Paint_8wekyb3d8bbwe!App"),
+        "notepad.exe" => Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+        "snippingtool.exe" => Some("Microsoft.ScreenSketch_8wekyb3d8bbwe!App"),
+        "photos.exe" | "microsoft.photos.exe" => Some("Microsoft.Windows.Photos_8wekyb3d8bbwe!App"),
+        "winstore.app.exe" => Some("Microsoft.WindowsStore_8wekyb3d8bbwe!App"),
+        _ => None,
+    }
+}
+
+fn load_ico_file_pixels(path: &str, size: i32) -> Option<IconPixels> {
+    let wide = to_wide(path);
+    unsafe {
+        let raw = LoadImageW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_LOADFROMFILE,
+        )
+        .ok()?;
+        let hicon = HICON(raw.0);
+        let px = hicon_to_pbgra(hicon);
+        let _ = DestroyIcon(hicon);
+        px
+    }
+}
+
+fn extract_via_extract_icon_ex(path: &str, index: i32, size: i32) -> Option<IconPixels> {
+    let wide = to_wide(path);
+    let mut large = HICON::default();
+    let mut small = HICON::default();
+    let count = unsafe {
+        ExtractIconExW(
+            PCWSTR(wide.as_ptr()),
+            index,
+            Some(&mut large),
+            Some(&mut small),
+            1,
+        )
+    };
+    if count == 0 {
+        return None;
+    }
+    let primary = if size > 20 { large } else { small };
+    let secondary = if size > 20 { small } else { large };
+    let px = unsafe {
+        let mut out = None;
+        if !primary.is_invalid() && !primary.0.is_null() {
+            out = hicon_to_pbgra(primary);
+        }
+        if out.is_none() && !secondary.is_invalid() && !secondary.0.is_null() {
+            out = hicon_to_pbgra(secondary);
+        }
+        if !large.is_invalid() && !large.0.is_null() {
+            let _ = DestroyIcon(large);
+        }
+        if !small.is_invalid() && !small.0.is_null() {
+            let _ = DestroyIcon(small);
+        }
+        out
+    };
+    px
+}
+
+fn extract_icon_pixels(
+    source: &str,
+    aumid: Option<&str>,
+    hwnd_fallback: Option<isize>,
+    size: i32,
+) -> Option<IconPixels> {
+    // Step A: explicit `,index` resource or `.ico` file (e.g., PWAs, shell32.dll,-16739)
+    let raw_source = source.trim();
+    if let Some((res_path, idx)) = parse_icon_resource_index(raw_source) {
+        let expanded = expand_shell_icon_path(res_path);
+        if let Some(px) = extract_via_extract_icon_ex(&expanded, idx, size) {
+            return Some(px);
+        }
+    }
+    let source_clean = raw_source.trim_matches('"');
+    let source_is_ico = source_clean.to_ascii_lowercase().ends_with(".ico");
+    if source_is_ico {
+        let expanded = expand_shell_icon_path(source_clean);
+        if let Some(px) = extract_via_shell_item(&expanded, size)
+            .or_else(|| load_ico_file_pixels(&expanded, size))
+            .or_else(|| {
+                let size_flag = if size >= 24 { SHGFI_LARGEICON } else { SHGFI_SMALLICON };
+                query_shfi_pixels(&expanded, FILE_ATTRIBUTE_NORMAL, SHGFI_ICON | size_flag)
+            })
+        {
+            return Some(px);
+        }
+    }
+
+    // Step B: UWP / MSIX / Windows 11 system apps via shell:AppsFolder\<AUMID>
+    if let Some(id) = aumid.map(str::trim).filter(|s| !s.is_empty() && s.contains('!')) {
+        if let Some(px) = extract_via_shell_item(&format!("shell:AppsFolder\\{id}"), size) {
+            return Some(px);
+        }
+    }
+
+    // Step C: Live HWND HICON
     if let Some(h_raw) = hwnd_fallback {
         let hwnd = HWND(h_raw as *mut _);
         if let Some(px) = extract_hwnd_hicon(hwnd) {
@@ -706,25 +1037,10 @@ fn extract_icon_pixels(source: &str, hwnd_fallback: Option<isize>, size: i32) ->
         }
     }
 
+    // Step D: Source path extraction
     let expanded = expand_shell_icon_path(source);
     let trimmed = expanded.trim();
     if !trimmed.is_empty() {
-        if trimmed.eq_ignore_ascii_case("ms-settings:") {
-            if let Some(px) = extract_via_shell_item(
-                "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
-                size,
-            ) {
-                return Some(px);
-            }
-        }
-        if trimmed.eq_ignore_ascii_case("wt.exe") {
-            if let Some(px) = extract_via_shell_item(
-                "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
-                size,
-            ) {
-                return Some(px);
-            }
-        }
         if let Some(px) = extract_via_shell_item(trimmed, size) {
             return Some(px);
         }
@@ -732,20 +1048,27 @@ fn extract_icon_pixels(source: &str, hwnd_fallback: Option<isize>, size: i32) ->
         if let Some(px) = query_shfi_pixels(trimmed, FILE_ATTRIBUTE_NORMAL, SHGFI_ICON | size_flag) {
             return Some(px);
         }
+        let low_trimmed = trimmed.to_ascii_lowercase();
+        if low_trimmed.ends_with(".exe") || low_trimmed.ends_with(".dll") {
+            if let Some(px) = extract_via_extract_icon_ex(trimmed, 0, size) {
+                return Some(px);
+            }
+        }
     }
 
-    query_shfi_pixels(
-        "app.exe",
-        FILE_ATTRIBUTE_NORMAL,
-        SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
-    )
-    .or_else(|| {
-        query_shfi_pixels(
-            "folder",
-            FILE_ATTRIBUTE_DIRECTORY,
-            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
-        )
-    })
+    // Step E: Well-known system app AUMID fallback & non-`!` AUMID fallback
+    if let Some(wk) = well_known_system_aumid(source).or_else(|| well_known_system_aumid(trimmed)) {
+        if let Some(px) = extract_via_shell_item(&format!("shell:AppsFolder\\{wk}"), size) {
+            return Some(px);
+        }
+    }
+    if let Some(id) = aumid.map(str::trim).filter(|s| !s.is_empty() && !s.contains('!')) {
+        if let Some(px) = extract_via_shell_item(&format!("shell:AppsFolder\\{id}"), size) {
+            return Some(px);
+        }
+    }
+
+    None
 }
 
 fn extract_hwnd_hicon(hwnd: HWND) -> Option<IconPixels> {
@@ -794,12 +1117,18 @@ fn extract_via_shell_item(path: &str, size: i32) -> Option<IconPixels> {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
         let sz = SIZE { cx: size, cy: size };
-        let hbitmap: HBITMAP = factory
-            .GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
-            .ok()?;
-        let px = hbitmap_to_pbgra(hbitmap);
-        let _ = DeleteObject(hbitmap);
-        px
+        // First try ICONONLY; if unavailable or blank (common for MSIX/Store/System apps),
+        // retry without ICONONLY so Shell can return the packaged tile/logo bitmap.
+        for flags in [SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, SIIGBF_BIGGERSIZEOK] {
+            if let Ok(hbitmap) = factory.GetImage(sz, flags) {
+                let px = hbitmap_to_pbgra(hbitmap);
+                let _ = DeleteObject(hbitmap);
+                if px.is_some() {
+                    return px;
+                }
+            }
+        }
+        None
     }
 }
 

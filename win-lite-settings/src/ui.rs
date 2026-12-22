@@ -113,6 +113,8 @@ enum Action {
     ToggleTbMultiMon,
     ToggleTbFreezeWidgets,
     ToggleTbFreezeShellExp,
+    ToggleTbReplaceTaskView,
+    ToggleTbReplaceAltTab,
     OpenTbConfig,
     RestartTb,
     RestoreNativeTb,
@@ -492,7 +494,7 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
             Action::ToggleTbPosition => {
                 s.settings.taskbar.position = toggle_taskbar_position(s.settings.taskbar.position);
                 save_tb = true;
-                s.status_note = "Taskbar position saved (restart Taskbar if edge did not move)".to_string();
+                s.status_note = "Taskbar position updated".to_string();
             }
             Action::ToggleTbAlignment => {
                 s.settings.taskbar.alignment = toggle_taskbar_alignment(s.settings.taskbar.alignment);
@@ -563,6 +565,14 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
             }
             Action::ToggleTbFreezeShellExp => {
                 s.settings.taskbar.freeze_shell_experience_host = !s.settings.taskbar.freeze_shell_experience_host;
+                save_tb = true;
+            }
+            Action::ToggleTbReplaceTaskView => {
+                s.settings.taskbar.replace_task_view = !s.settings.taskbar.replace_task_view;
+                save_tb = true;
+            }
+            Action::ToggleTbReplaceAltTab => {
+                s.settings.taskbar.replace_alt_tab = !s.settings.taskbar.replace_alt_tab;
                 save_tb = true;
             }
             Action::StepExplorerZoom(pct) => {
@@ -1949,6 +1959,8 @@ unsafe fn paint(hwnd: HWND) {
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Hover tooltips", "Show tooltips when hovering taskbar buttons & tray icons", tb.show_tooltips, clip_top, clip_bot, Action::ToggleTbTooltips);
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Auto-Hide on Fullscreen", "Drop behind fullscreen games & videos", tb.auto_hide_on_fullscreen, clip_top, clip_bot, Action::ToggleTbAutoHideFs);
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Multi-Monitor", "Mirror taskbar onto secondary monitors", tb.multi_monitor, clip_top, clip_bot, Action::ToggleTbMultiMon);
+                y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Replace native Task View", "Intercept Win+Tab keyboard shortcut (Taskbar button always active)", tb.replace_task_view, clip_top, clip_bot, Action::ToggleTbReplaceTaskView);
+                y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Replace native Alt+Tab", "Intercept Alt+Tab keyboard shortcut with live window previews", tb.replace_alt_tab, clip_top, clip_bot, Action::ToggleTbReplaceAltTab);
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Freeze Widgets (Guardian)", "Suspend widgets.exe / widgetservice.exe to save RAM", tb.freeze_widgets, clip_top, clip_bot, Action::ToggleTbFreezeWidgets);
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Freeze ShellExperienceHost", "Optional aggressive RAM trim for stock shell host", tb.freeze_shell_experience_host, clip_top, clip_bot, Action::ToggleTbFreezeShellExp);
 

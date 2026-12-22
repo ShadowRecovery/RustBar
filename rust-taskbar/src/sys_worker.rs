@@ -49,6 +49,7 @@ pub enum SysCmd {
     RadioPrevStation,
     RadioStop,
     RadioSetVolume(u8),
+    SyncRadioOnly,
     ApplyDisplayTopology(DisplayTopology),
     RefreshNotifications,
     DismissNotification {
@@ -605,20 +606,38 @@ fn run_worker_loop(handle: Arc<SysWorkerHandle>) {
                     }
                     handle.post_sys_updated();
                 }
+                SysCmd::SyncRadioOnly => {
+                    let radio_st = radio.sync_state();
+                    let changed = {
+                        let mut g = handle.cache.lock();
+                        if g.snapshot.radio != radio_st {
+                            g.snapshot.radio = radio_st;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        handle.post_sys_updated();
+                        handle.post_sync_bar_status();
+                    }
+                }
                 SysCmd::ApplyDisplayTopology(topo) => {
                     let _ = sys_info::set_display_topology(topo);
                     bright.reset_probe();
                 }
                 SysCmd::RefreshNotifications => {
-                    let (available, items) = notifications::query_winrt_notifications();
-                    notif_state.replace_winrt(available, items);
-                    sync_notif_cache(&handle.cache, &notif_state);
-                    handle.post_notifs_updated();
+                    if notif_state.refresh_system_notifications() {
+                        sync_notif_cache(&handle.cache, &notif_state);
+                        handle.post_notifs_updated();
+                    }
                 }
                 SysCmd::DismissNotification { id, winrt_id } => {
                     if let Some(wid) = winrt_id {
                         notifications::dismiss_winrt_notification(wid);
                         notif_state.dismiss_winrt_cached(wid);
+                    } else if let Some(wpn_id) = notifications::is_wpn_notif_id(id) {
+                        notif_state.dismiss_wpn(wpn_id);
                     } else {
                         notif_state.dismiss_local(id);
                     }
@@ -626,7 +645,9 @@ fn run_worker_loop(handle: Arc<SysWorkerHandle>) {
                     handle.post_notifs_updated();
                 }
                 SysCmd::ClearNotifications => {
-                    notifications::clear_winrt_notifications();
+                    if notif_state.winrt_available {
+                        notifications::clear_winrt_notifications();
+                    }
                     notif_state.clear_all();
                     sync_notif_cache(&handle.cache, &notif_state);
                     handle.post_notifs_updated();

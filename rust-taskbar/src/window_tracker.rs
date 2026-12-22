@@ -1,14 +1,24 @@
 use rust_taskbar::config::{
     canonical_app_key, canonical_app_key_with_args, clean_icon_resource, parse_relaunch_command,
 };
-use rust_taskbar::model::WindowEntry;
+use rust_taskbar::model::{
+    format_guid_braced, parse_virtual_desktop_ids, VirtualDesktopInfo, VirtualDesktopSnapshot,
+    WindowEntry,
+};
 use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use windows::core::{GUID, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, S_FALSE, S_OK, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -16,6 +26,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
 };
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -245,30 +256,94 @@ impl Drop for OwnedHandle {
     }
 }
 
+fn query_process_aumid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    type GetAumidFn = unsafe extern "system" fn(HANDLE, *mut u32, *mut u16) -> i32;
+    unsafe {
+        let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(PCWSTR(k32.as_ptr())).ok()?;
+        let proc_addr = GetProcAddress(hmod, PCSTR(b"GetApplicationUserModelId\0".as_ptr()))?;
+        let get_aumid: GetAumidFn = std::mem::transmute(proc_addr);
+
+        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let handle = OwnedHandle(raw);
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let rc = get_aumid(handle.0, &mut len, buf.as_mut_ptr());
+        if rc == 0 && len > 1 {
+            let s = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+}
+
+fn lookup_exe_name_by_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let _guard = OwnedHandle(snap);
+        let mut pe = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..std::mem::zeroed()
+        };
+        if Process32FirstW(_guard.0, &mut pe).is_err() {
+            return None;
+        }
+        loop {
+            if pe.th32ProcessID == pid {
+                let end = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                let trimmed = name.trim();
+                return if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            if Process32NextW(_guard.0, &mut pe).is_err() {
+                break;
+            }
+        }
+        None
+    }
+}
+
 fn query_process_exe(pid: u32) -> String {
     if pid == 0 {
         return String::new();
     }
     unsafe {
-        let Ok(raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return String::new();
-        };
-        let handle = OwnedHandle(raw);
-        let mut buf = [0u16; 520];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle.0,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
-        if ok && len > 0 {
-            String::from_utf16_lossy(&buf[..len as usize])
-        } else {
-            String::new()
+        if let Ok(raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let handle = OwnedHandle(raw);
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            if ok && len > 0 {
+                return String::from_utf16_lossy(&buf[..len as usize]);
+            }
         }
     }
+    // Elevated/admin processes (Taskmgr, regedit, mmc, etc.) reject OpenProcess
+    // from a non-admin taskbar; Toolhelp32 still exposes their exe filename.
+    lookup_exe_name_by_pid(pid).unwrap_or_default()
 }
 
 struct UwpChildCtx {
@@ -307,7 +382,170 @@ fn resolve_uwp_child_exe(hwnd: HWND, host_pid: u32) -> Option<(u32, String)> {
     ctx.found
 }
 
-unsafe fn should_include_window(hwnd: HWND, own_pid: u32) -> Option<(u32, String, String)> {
+struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    fn init_sta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let should_uninit = hr == S_OK || hr == S_FALSE;
+        Self { should_uninit }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[inline]
+fn guid_to_bytes(g: GUID) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&g.data1.to_le_bytes());
+    b[4..6].copy_from_slice(&g.data2.to_le_bytes());
+    b[6..8].copy_from_slice(&g.data3.to_le_bytes());
+    b[8..16].copy_from_slice(&g.data4);
+    b
+}
+
+#[inline]
+fn bytes_to_guid(b: [u8; 16]) -> GUID {
+    GUID {
+        data1: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        data2: u16::from_le_bytes([b[4], b[5]]),
+        data3: u16::from_le_bytes([b[6], b[7]]),
+        data4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+    }
+}
+
+const VD_REG_ROOT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
+
+pub fn query_virtual_desktops() -> VirtualDesktopSnapshot {
+    let ids = crate::win_util::read_hkcu_binary(VD_REG_ROOT, "VirtualDesktopIDs")
+        .map(|b| parse_virtual_desktop_ids(&b))
+        .unwrap_or_default();
+    let cur_bytes = crate::win_util::read_hkcu_binary(VD_REG_ROOT, "CurrentVirtualDesktop")
+        .and_then(|b| {
+            if b.len() == 16 {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&b);
+                Some(arr)
+            } else {
+                None
+            }
+        });
+
+    if ids.is_empty() {
+        return VirtualDesktopSnapshot {
+            desktops: vec![VirtualDesktopInfo {
+                id: cur_bytes.unwrap_or([0u8; 16]),
+                index: 0,
+                name: "Desktop 1".to_string(),
+                is_current: true,
+                window_count: 0,
+            }],
+            current_idx: 0,
+        };
+    }
+
+    let mut current_idx = 0usize;
+    let mut desktops = Vec::with_capacity(ids.len());
+    for (index, id) in ids.into_iter().enumerate() {
+        let is_current = cur_bytes == Some(id);
+        if is_current {
+            current_idx = index;
+        }
+        let guid_str = format_guid_braced(&id);
+        let subkey = format!("{VD_REG_ROOT}\\Desktops\\{guid_str}");
+        let name = crate::win_util::read_hkcu_string(&subkey, "Name")
+            .unwrap_or_else(|| format!("Desktop {}", index + 1));
+        desktops.push(VirtualDesktopInfo {
+            id,
+            index,
+            name,
+            is_current,
+            window_count: 0,
+        });
+    }
+    if cur_bytes.is_none() || !desktops.iter().any(|d| d.is_current) {
+        if let Some(first) = desktops.first_mut() {
+            first.is_current = true;
+            current_idx = 0;
+        }
+    }
+    VirtualDesktopSnapshot {
+        desktops,
+        current_idx,
+    }
+}
+
+pub fn move_window_to_desktop(hwnd_raw: isize, target_desktop_id: [u8; 16]) -> bool {
+    let _com = ComInitGuard::init_sta();
+    unsafe {
+        let Ok(vdm) = CoCreateInstance::<_, IVirtualDesktopManager>(
+            &VirtualDesktopManager,
+            None,
+            CLSCTX_ALL,
+        ) else {
+            return false;
+        };
+        let guid = bytes_to_guid(target_desktop_id);
+        vdm.MoveWindowToDesktop(HWND(hwnd_raw as *mut _), &guid).is_ok()
+    }
+}
+
+pub fn switch_to_desktop_step(from_idx: usize, to_idx: usize) {
+    let delta = to_idx as isize - from_idx as isize;
+    if delta == 0 {
+        return;
+    }
+    let vk: u16 = if delta > 0 { 0x27 } else { 0x25 }; // VK_RIGHT / VK_LEFT
+    let steps = delta.unsigned_abs();
+    if steps == 1 {
+        crate::win_util::send_win_ctrl_key(vk);
+    } else {
+        std::thread::spawn(move || {
+            for i in 0..steps {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                }
+                crate::win_util::send_win_ctrl_key(vk);
+            }
+        });
+    }
+}
+
+pub fn create_new_desktop() {
+    crate::win_util::send_win_ctrl_key(0x44); // 'D'
+}
+
+pub fn close_desktop_at(current_idx: usize, target_idx: usize) {
+    std::thread::spawn(move || {
+        let delta = target_idx as isize - current_idx as isize;
+        if delta != 0 {
+            let vk: u16 = if delta > 0 { 0x27 } else { 0x25 };
+            let steps = delta.unsigned_abs();
+            for i in 0..steps {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                }
+                crate::win_util::send_win_ctrl_key(vk);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(110));
+        }
+        crate::win_util::send_win_ctrl_key(0x73); // VK_F4
+    });
+}
+
+unsafe fn should_include_window(
+    hwnd: HWND,
+    own_pid: u32,
+    include_other_desktops: bool,
+) -> Option<(u32, String, String, u32)> {
     if !IsWindowVisible(hwnd).as_bool() {
         return None;
     }
@@ -318,15 +556,16 @@ unsafe fn should_include_window(hwnd: HWND, own_pid: u32) -> Option<(u32, String
     }
 
     let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(
+    let _ = DwmGetWindowAttribute(
         hwnd,
         DWMWA_CLOAKED,
         &mut cloaked as *mut _ as *mut _,
         size_of::<u32>() as u32,
-    )
-    .is_ok()
-        && cloaked != 0
-    {
+    );
+    if !include_other_desktops && cloaked != 0 {
+        return None;
+    }
+    if include_other_desktops && cloaked != 0 && cloaked != 2 {
         return None;
     }
 
@@ -372,21 +611,50 @@ unsafe fn should_include_window(hwnd: HWND, own_pid: u32) -> Option<(u32, String
         return None;
     }
 
-    Some((pid, cls, title))
+    Some((pid, cls, title, cloaked))
 }
 
-struct EnumCtx {
+struct EnumCtx<'a> {
     own_pid: u32,
     fg_hwnd: isize,
     flashing: HashSet<isize>,
+    include_other_desktops: bool,
+    vdm: Option<&'a IVirtualDesktopManager>,
+    desktop_ids: &'a [[u8; 16]],
+    current_desktop_id: Option<[u8; 16]>,
     entries: Vec<WindowEntry>,
 }
 
 unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let ctx = &mut *(lparam.0 as *mut EnumCtx);
-    if let Some((mut pid, cls, title)) = should_include_window(hwnd, ctx.own_pid) {
+    let ctx = &mut *(lparam.0 as *mut EnumCtx<'_>);
+    if let Some((mut pid, cls, title, cloaked)) =
+        should_include_window(hwnd, ctx.own_pid, ctx.include_other_desktops)
+    {
+        let mut desktop_id: Option<[u8; 16]> = None;
+        if ctx.include_other_desktops {
+            if let Some(vdm) = ctx.vdm {
+                if let Ok(g) = vdm.GetWindowDesktopId(hwnd) {
+                    let b = guid_to_bytes(g);
+                    if b != [0u8; 16] {
+                        desktop_id = Some(b);
+                    }
+                }
+            }
+            if cloaked != 0 {
+                // Only keep shell-cloaked windows that belong to a real virtual desktop.
+                let valid = desktop_id
+                    .map(|id| ctx.desktop_ids.contains(&id))
+                    .unwrap_or(false);
+                if !valid {
+                    return BOOL(1);
+                }
+            } else if desktop_id.is_none() {
+                desktop_id = ctx.current_desktop_id;
+            }
+        }
+
         let mut exe_path = query_process_exe(pid);
-        let props = read_window_app_props(hwnd);
+        let mut props = read_window_app_props(hwnd);
         let relaunch_args = props
             .relaunch_cmd
             .as_deref()
@@ -405,19 +673,43 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 }
             });
             if let Some((child_pid, child_exe, child_key)) = resolved {
+                if props.aumid.is_none() {
+                    props.aumid = query_process_aumid(child_pid);
+                }
+                let enriched_key = canonical_app_key_with_args(
+                    &child_exe,
+                    &relaunch_args,
+                    props.aumid.as_deref(),
+                );
                 pid = child_pid;
                 exe_path = child_exe;
-                app_key = child_key;
+                app_key = if !enriched_key.is_empty() && enriched_key != "uwp-frame" {
+                    enriched_key
+                } else {
+                    child_key
+                };
             } else {
                 let low_title = title.to_ascii_lowercase();
                 if low_title.contains("settings") {
                     app_key = "settings".to_string();
+                    if props.aumid.is_none() {
+                        props.aumid = Some(
+                            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+                                .to_string(),
+                        );
+                    }
                 } else if low_title.contains("terminal") {
                     app_key = "wt".to_string();
+                    if props.aumid.is_none() {
+                        props.aumid =
+                            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string());
+                    }
                 } else {
                     app_key = format!("uwp:{low_title}");
                 }
             }
+        } else if props.aumid.is_none() {
+            props.aumid = query_process_aumid(pid);
         }
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let hwnd_raw = hwnd.0 as isize;
@@ -435,6 +727,7 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             is_active: hwnd_raw == ctx.fg_hwnd,
             is_flashing: ctx.flashing.contains(&hwnd_raw),
             monitor_id: hmon.0 as isize,
+            desktop_id,
         });
     }
     BOOL(1)
@@ -449,6 +742,37 @@ pub fn enumerate_taskbar_windows(
         own_pid,
         fg_hwnd: fg,
         flashing: flashing.clone(),
+        include_other_desktops: false,
+        vdm: None,
+        desktop_ids: &[],
+        current_desktop_id: None,
+        entries: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.entries
+}
+
+pub fn enumerate_all_desktop_windows(
+    own_pid: u32,
+    flashing: &HashSet<isize>,
+    desktop_ids: &[[u8; 16]],
+    current_desktop_id: [u8; 16],
+) -> Vec<WindowEntry> {
+    let _com = ComInitGuard::init_sta();
+    let vdm: Option<IVirtualDesktopManager> = unsafe {
+        CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok()
+    };
+    let fg = unsafe { GetForegroundWindow().0 as isize };
+    let mut ctx = EnumCtx {
+        own_pid,
+        fg_hwnd: fg,
+        flashing: flashing.clone(),
+        include_other_desktops: true,
+        vdm: vdm.as_ref(),
+        desktop_ids,
+        current_desktop_id: Some(current_desktop_id),
         entries: Vec::new(),
     };
     unsafe {

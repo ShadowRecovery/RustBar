@@ -127,6 +127,10 @@ impl Config {
         Self::data_dir().join("pinned.json")
     }
 
+    pub fn app_folders_path() -> PathBuf {
+        Self::data_dir().join("app_folders.json")
+    }
+
     pub fn index_cache_path() -> PathBuf {
         Self::data_dir().join("index_cache.json")
     }
@@ -324,6 +328,178 @@ pub fn save_pinned(pins: &[String]) {
     if let Ok(json) = serde_json::to_string_pretty(pins) {
         let _ = fs::write(Config::pinned_path(), json);
     }
+}
+
+/// A user-created folder in the Start Menu "All apps" section.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub apps: Vec<String>,
+}
+
+/// Loads Start Menu "All apps" folders from disk, returning an empty list if missing or invalid.
+pub fn load_app_folders() -> Vec<AppFolder> {
+    let Ok(raw) = fs::read_to_string(Config::app_folders_path()) else {
+        return Vec::new();
+    };
+    let Ok(mut folders) = serde_json::from_str::<Vec<AppFolder>>(&raw) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    folders.retain(|f| {
+        let ok = !f.id.trim().is_empty() && !f.name.trim().is_empty();
+        ok && seen.insert(f.id.clone())
+    });
+    folders
+}
+
+/// Persists Start Menu "All apps" folders to disk.
+pub fn save_app_folders(folders: &[AppFolder]) {
+    let dir = Config::data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(json) = serde_json::to_string_pretty(folders) {
+        let _ = fs::write(Config::app_folders_path(), json);
+    }
+}
+
+/// Creates a new folder inserted at index 0 so it appears immediately at the top of "All apps".
+/// Removes any `initial_apps` from existing folders first (an app belongs to at most one folder).
+/// Returns the newly created folder's `id`.
+pub fn create_app_folder(
+    folders: &mut Vec<AppFolder>,
+    name: &str,
+    initial_apps: &[&str],
+) -> String {
+    let mut n = 1usize;
+    let id = loop {
+        let candidate = format!("folder-{n}");
+        if !folders.iter().any(|f| f.id == candidate) {
+            break candidate;
+        }
+        n += 1;
+    };
+
+    let trimmed = name.trim();
+    let folder_name = if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if !folders
+        .iter()
+        .any(|f| f.name.eq_ignore_ascii_case("New folder"))
+    {
+        "New folder".to_string()
+    } else {
+        let mut idx = 2usize;
+        loop {
+            let candidate = format!("New folder {idx}");
+            if !folders
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            idx += 1;
+        }
+    };
+
+    let mut apps = Vec::new();
+    for &app in initial_apps {
+        let clean = app.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        remove_app_from_folder(folders, clean);
+        if !apps.iter().any(|a: &String| a.eq_ignore_ascii_case(clean)) {
+            apps.push(clean.to_string());
+        }
+    }
+
+    folders.insert(
+        0,
+        AppFolder {
+            id: id.clone(),
+            name: folder_name,
+            apps,
+        },
+    );
+    id
+}
+
+/// Moves `app_name` into the folder with `folder_id` (removing it from any previous folder first).
+/// Returns `true` if `folders` changed.
+pub fn add_app_to_folder(folders: &mut [AppFolder], folder_id: &str, app_name: &str) -> bool {
+    let clean = app_name.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let Some(target_idx) = folders.iter().position(|f| f.id == folder_id) else {
+        return false;
+    };
+    if folders[target_idx]
+        .apps
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(clean))
+    {
+        return false;
+    }
+    for (i, folder) in folders.iter_mut().enumerate() {
+        if i != target_idx {
+            folder.apps.retain(|a| !a.eq_ignore_ascii_case(clean));
+        }
+    }
+    folders[target_idx].apps.push(clean.to_string());
+    true
+}
+
+/// Removes `app_name` from whichever folder contains it. Returns `true` if removed.
+pub fn remove_app_from_folder(folders: &mut [AppFolder], app_name: &str) -> bool {
+    let clean = app_name.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let mut removed = false;
+    for folder in folders.iter_mut() {
+        let before = folder.apps.len();
+        folder.apps.retain(|a| !a.eq_ignore_ascii_case(clean));
+        if folder.apps.len() != before {
+            removed = true;
+        }
+    }
+    removed
+}
+
+/// Renames `folder_id` to `new_name` (trimmed). Rejects blank names. Returns `true` if changed.
+pub fn rename_app_folder(folders: &mut [AppFolder], folder_id: &str, new_name: &str) -> bool {
+    let clean = new_name.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if let Some(folder) = folders.iter_mut().find(|f| f.id == folder_id) {
+        if folder.name != clean {
+            folder.name = clean.to_string();
+            return true;
+        }
+    }
+    false
+}
+
+/// Deletes the folder with `folder_id` (its apps return to the A–Z list). Returns `true` if removed.
+pub fn delete_app_folder(folders: &mut Vec<AppFolder>, folder_id: &str) -> bool {
+    let before = folders.len();
+    folders.retain(|f| f.id != folder_id);
+    folders.len() != before
+}
+
+/// Looks up the folder currently containing `app_name` (case-insensitive).
+pub fn folder_of_app<'a>(folders: &'a [AppFolder], app_name: &str) -> Option<&'a AppFolder> {
+    let clean = app_name.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    folders
+        .iter()
+        .find(|f| f.apps.iter().any(|a| a.eq_ignore_ascii_case(clean)))
 }
 
 /// Checks whether a stored pin entry matches an app display name (exact first, >=3-char substring fallback).
@@ -656,5 +832,45 @@ mod tests {
         let loaded = RecentlyInstalledStore::load_from_path(&path);
         let _ = fs::remove_file(&path);
         assert_eq!(loaded, store);
+    }
+
+    #[test]
+    fn app_folders_crud_and_roundtrip() {
+        let mut folders = Vec::new();
+        let f1 = create_app_folder(&mut folders, "", &["Chrome", "chrome", "Edge"]);
+        assert_eq!(f1, "folder-1");
+        assert_eq!(folders[0].name, "New folder");
+        assert_eq!(folders[0].apps, vec!["Chrome", "Edge"]);
+
+        let f2 = create_app_folder(&mut folders, "  ", &["edge", "Discord"]);
+        assert_eq!(f2, "folder-2");
+        assert_eq!(folders[0].id, "folder-2");
+        assert_eq!(folders[0].name, "New folder 2");
+        assert_eq!(folders[0].apps, vec!["edge", "Discord"]);
+        // Edge was moved out of folder-1 automatically
+        assert_eq!(folder_of_app(&folders, "Edge").map(|f| f.id.as_str()), Some("folder-2"));
+        assert_eq!(folders[1].apps, vec!["Chrome"]);
+
+        assert!(rename_app_folder(&mut folders, &f2, "  Chat & Web "));
+        assert_eq!(folders[0].name, "Chat & Web");
+        assert!(!rename_app_folder(&mut folders, &f2, "   "));
+        assert!(!rename_app_folder(&mut folders, &f2, "Chat & Web"));
+
+        assert!(add_app_to_folder(&mut folders, &f1, "Discord"));
+        assert!(!add_app_to_folder(&mut folders, &f1, "discord"));
+        assert_eq!(folder_of_app(&folders, "Discord").map(|f| f.id.as_str()), Some("folder-1"));
+        assert_eq!(folders[0].apps, vec!["edge"]);
+
+        assert!(remove_app_from_folder(&mut folders, "EDGE"));
+        assert!(folder_of_app(&folders, "edge").is_none());
+        assert!(!remove_app_from_folder(&mut folders, "missing"));
+
+        let json = serde_json::to_string_pretty(&folders).unwrap();
+        let decoded: Vec<AppFolder> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, folders);
+
+        assert!(delete_app_folder(&mut folders, &f1));
+        assert!(!delete_app_folder(&mut folders, "nonexistent"));
+        assert_eq!(folders.len(), 1);
     }
 }
