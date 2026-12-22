@@ -2,8 +2,8 @@ use crate::notifications::{self, NotificationCenterState};
 use crate::sys_info::{self, CachedAudioEndpoint, CachedBrightness};
 use parking_lot::{Condvar, Mutex};
 use rust_taskbar::model::{
-    AppAudioSession, DisplayTopology, NotificationEntry, NotificationSource,
-    SystemStatusSnapshot, WifiNetworkEntry,
+    AppAudioSession, BluetoothDeviceEntry, DisplayTopology, NotificationEntry,
+    NotificationSource, SystemStatusSnapshot, WifiNetworkEntry,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
@@ -28,10 +28,15 @@ pub enum SysCmd {
     RefreshBarStatus,
     RefreshQuickSettingsSnapshot(isize),
     ToggleWifi,
-    LoadWifiNetworks,
+    LoadWifiNetworks { rescan: bool },
     ConnectWifi(String),
     DisconnectWifi,
     ToggleBluetooth,
+    LoadBluetoothDevices,
+    ToggleBluetoothDevice {
+        address: u64,
+        connect: bool,
+    },
     ToggleAirplane,
     CyclePowerMode,
     ToggleNightLight,
@@ -72,11 +77,15 @@ pub enum SysCmd {
 pub struct SysCache {
     pub snapshot: SystemStatusSnapshot,
     pub wifi_networks: Vec<WifiNetworkEntry>,
+    pub wifi_location_blocked: bool,
+    pub bluetooth_devices: Vec<BluetoothDeviceEntry>,
     pub audio_sessions: Vec<AppAudioSession>,
     pub notifications: Vec<NotificationEntry>,
     pub dnd_enabled: bool,
     pub winrt_notifs_available: bool,
     pub loading_wifi: bool,
+    pub loading_bluetooth: bool,
+    pub busy_bt_address: Option<u64>,
     pub loading_audio: bool,
 }
 
@@ -402,58 +411,132 @@ fn run_worker_loop(handle: Arc<SysWorkerHandle>) {
                 }
                 SysCmd::ToggleWifi => {
                     let _ = sys_info::toggle_wifi_radio_inline();
+                    std::thread::sleep(Duration::from_millis(250));
                     let wifi = sys_info::query_wifi();
                     let airplane = sys_info::query_airplane_mode();
+                    let (nets, loc_blocked) = sys_info::list_wifi_networks(false);
                     {
                         let mut g = handle.cache.lock();
                         g.snapshot.wifi = wifi;
                         g.snapshot.airplane_mode = airplane;
+                        g.wifi_networks = nets;
+                        g.wifi_location_blocked = loc_blocked;
                     }
                     handle.post_sys_updated();
                     handle.post_sync_bar_status();
                 }
-                SysCmd::LoadWifiNetworks => {
+                SysCmd::LoadWifiNetworks { rescan } => {
                     {
                         handle.cache.lock().loading_wifi = true;
                     }
                     handle.post_sys_updated();
-                    let nets = sys_info::list_wifi_networks();
-                    {
-                        let mut g = handle.cache.lock();
-                        g.wifi_networks = nets;
-                        g.loading_wifi = false;
-                    }
-                    handle.post_sys_updated();
-                }
-                SysCmd::ConnectWifi(ssid) => {
-                    let _ = sys_info::connect_wifi_profile(&ssid);
                     let wifi = sys_info::query_wifi();
-                    let nets = sys_info::list_wifi_networks();
+                    let (nets, loc_blocked) = sys_info::list_wifi_networks(rescan);
                     {
                         let mut g = handle.cache.lock();
                         g.snapshot.wifi = wifi;
                         g.wifi_networks = nets;
+                        g.wifi_location_blocked = loc_blocked;
+                        g.loading_wifi = false;
+                    }
+                    handle.post_sys_updated();
+                    handle.post_sync_bar_status();
+                }
+                SysCmd::ConnectWifi(ssid) => {
+                    if sys_info::connect_wifi_profile(&ssid) {
+                        std::thread::sleep(Duration::from_millis(350));
+                    } else {
+                        sys_info::open_wifi_settings();
+                    }
+                    let wifi = sys_info::query_wifi();
+                    let (nets, loc_blocked) = sys_info::list_wifi_networks(false);
+                    {
+                        let mut g = handle.cache.lock();
+                        g.snapshot.wifi = wifi;
+                        g.wifi_networks = nets;
+                        g.wifi_location_blocked = loc_blocked;
                     }
                     handle.post_sys_updated();
                     handle.post_sync_bar_status();
                 }
                 SysCmd::DisconnectWifi => {
                     let _ = sys_info::disconnect_wifi();
+                    std::thread::sleep(Duration::from_millis(200));
                     let wifi = sys_info::query_wifi();
-                    let nets = sys_info::list_wifi_networks();
+                    let (nets, loc_blocked) = sys_info::list_wifi_networks(false);
                     {
                         let mut g = handle.cache.lock();
                         g.snapshot.wifi = wifi;
                         g.wifi_networks = nets;
+                        g.wifi_location_blocked = loc_blocked;
                     }
                     handle.post_sys_updated();
                     handle.post_sync_bar_status();
                 }
                 SysCmd::ToggleBluetooth => {
-                    let on = sys_info::toggle_bluetooth_radio_inline()
-                        .unwrap_or_else(sys_info::query_bluetooth_enabled_inline);
+                    let _ = sys_info::toggle_bluetooth_radio_inline();
+                    std::thread::sleep(Duration::from_millis(250));
+                    let (bt_on, bt_name, bt_count) = sys_info::query_bluetooth_summary_inline();
+                    let devs = if bt_on {
+                        sys_info::list_bluetooth_devices()
+                    } else {
+                        Vec::new()
+                    };
                     {
-                        handle.cache.lock().snapshot.bluetooth_on = on;
+                        let mut g = handle.cache.lock();
+                        g.snapshot.bluetooth_on = bt_on;
+                        g.snapshot.bluetooth_connected_name = bt_name;
+                        g.snapshot.bluetooth_connected_count = bt_count;
+                        g.bluetooth_devices = devs;
+                    }
+                    handle.post_sys_updated();
+                }
+                SysCmd::LoadBluetoothDevices => {
+                    {
+                        handle.cache.lock().loading_bluetooth = true;
+                    }
+                    handle.post_sys_updated();
+                    let (bt_on, bt_name, bt_count) = sys_info::query_bluetooth_summary_inline();
+                    let devs = if bt_on {
+                        sys_info::list_bluetooth_devices()
+                    } else {
+                        Vec::new()
+                    };
+                    {
+                        let mut g = handle.cache.lock();
+                        g.snapshot.bluetooth_on = bt_on;
+                        g.snapshot.bluetooth_connected_name = bt_name;
+                        g.snapshot.bluetooth_connected_count = bt_count;
+                        g.bluetooth_devices = devs;
+                        g.loading_bluetooth = false;
+                    }
+                    handle.post_sys_updated();
+                }
+                SysCmd::ToggleBluetoothDevice { address, connect } => {
+                    {
+                        handle.cache.lock().busy_bt_address = Some(address);
+                    }
+                    handle.post_sys_updated();
+                    let ok = sys_info::set_bluetooth_audio_connected(address, connect);
+                    if ok {
+                        std::thread::sleep(Duration::from_millis(700));
+                        let (bt_on, bt_name, bt_count) = sys_info::query_bluetooth_summary_inline();
+                        let devs = if bt_on {
+                            sys_info::list_bluetooth_devices()
+                        } else {
+                            Vec::new()
+                        };
+                        {
+                            let mut g = handle.cache.lock();
+                            g.snapshot.bluetooth_on = bt_on;
+                            g.snapshot.bluetooth_connected_name = bt_name;
+                            g.snapshot.bluetooth_connected_count = bt_count;
+                            g.bluetooth_devices = devs;
+                            g.busy_bt_address = None;
+                        }
+                    } else {
+                        sys_info::open_bluetooth_settings();
+                        handle.cache.lock().busy_bt_address = None;
                     }
                     handle.post_sys_updated();
                 }

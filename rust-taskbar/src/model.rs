@@ -272,6 +272,7 @@ pub fn merge_pins_and_windows(pins: &[PinnedApp], windows: &[WindowEntry]) -> Ve
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiStatus {
     pub available: bool,
+    pub radio_on: bool,
     pub connected: bool,
     pub ssid: String,
     pub signal_quality: u8,
@@ -281,6 +282,7 @@ impl Default for WifiStatus {
     fn default() -> Self {
         Self {
             available: false,
+            radio_on: false,
             connected: false,
             ssid: String::new(),
             signal_quality: 0,
@@ -801,6 +803,112 @@ pub struct WifiNetworkEntry {
     pub signal_quality: u8,
     pub secured: bool,
     pub connected: bool,
+    pub in_range: bool,
+    pub has_profile: bool,
+}
+
+/// Filters Wi-Fi networks for the Quick Settings Wi-Fi subpage tabs.
+///
+/// - `Available` tab (`saved_tab == false`): live in-range networks only; when Location
+///   Privacy blocks scanning, shows only the currently connected network.
+/// - `Saved` tab (`saved_tab == true`): saved networks that are currently in range when
+///   scanning is allowed, or all saved profiles when Location Privacy blocks scanning.
+pub fn filter_wifi_networks_for_tab(
+    all: &[WifiNetworkEntry],
+    saved_tab: bool,
+    location_blocked: bool,
+) -> Vec<WifiNetworkEntry> {
+    all.iter()
+        .filter(|n| {
+            if saved_tab {
+                if location_blocked {
+                    n.has_profile
+                } else {
+                    n.has_profile && n.in_range
+                }
+            } else if location_blocked {
+                n.connected
+            } else {
+                n.in_range
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BluetoothDeviceCategory {
+    Audio,
+    Phone,
+    Input,
+    Computer,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothDeviceEntry {
+    pub address: u64,
+    pub name: String,
+    pub connected: bool,
+    pub category: BluetoothDeviceCategory,
+    pub battery_pct: Option<u8>,
+    pub audio_capable: bool,
+}
+
+pub fn signal_bars_to_pct(bars: u8) -> u8 {
+    match bars {
+        0 => 0,
+        1 => 20,
+        2 => 40,
+        3 => 60,
+        4 => 80,
+        _ => 100,
+    }
+}
+
+pub fn bt_category_from_cod(cod: u32) -> BluetoothDeviceCategory {
+    match (cod >> 8) & 0x1F {
+        0x04 => BluetoothDeviceCategory::Audio,
+        0x02 => BluetoothDeviceCategory::Phone,
+        0x05 => BluetoothDeviceCategory::Input,
+        0x01 => BluetoothDeviceCategory::Computer,
+        _ => BluetoothDeviceCategory::Other,
+    }
+}
+
+pub fn bt_device_glyph(cat: BluetoothDeviceCategory) -> &'static str {
+    match cat {
+        BluetoothDeviceCategory::Audio => "\u{E7F6}",
+        BluetoothDeviceCategory::Phone => "\u{E8EA}",
+        BluetoothDeviceCategory::Input => "\u{E962}",
+        BluetoothDeviceCategory::Computer => "\u{E7F8}",
+        BluetoothDeviceCategory::Other => "\u{E702}",
+    }
+}
+
+/// Extracts a 12-hex-digit Bluetooth MAC address from a Windows PnP instance ID.
+pub fn parse_bt_mac_from_instance_id(instance_id: &str) -> Option<u64> {
+    let last_seg = instance_id.rsplit('\\').next()?;
+    for tok in last_seg.split(['&', '_']) {
+        if tok.len() == 12 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u64::from_str_radix(tok, 16).ok();
+        }
+    }
+    let upper = instance_id.to_ascii_uppercase();
+    for marker in ["BLUETOOTHDEVICE_", "DEV_"] {
+        if let Some(pos) = upper.find(marker) {
+            let rest = &upper[pos + marker.len()..];
+            let cand: String = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_hexdigit())
+                .map(|b| b as char)
+                .collect();
+            if cand.len() == 12 {
+                return u64::from_str_radix(&cand, 16).ok();
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -996,6 +1104,8 @@ pub fn effective_media_status(smtc: &MediaStatus, radio: &RadioStatus) -> (Media
 pub struct SystemStatusSnapshot {
     pub wifi: WifiStatus,
     pub bluetooth_on: bool,
+    pub bluetooth_connected_name: String,
+    pub bluetooth_connected_count: usize,
     pub airplane_mode: bool,
     pub night_light_on: bool,
     pub hotspot_on: bool,
@@ -1273,6 +1383,7 @@ mod tests {
         assert_ne!(wifi_glyph(&wifi_off), "\u{E704}");
         let wifi_strong = WifiStatus {
             available: true,
+            radio_on: true,
             connected: true,
             ssid: "Home".into(),
             signal_quality: 90,
@@ -1575,5 +1686,105 @@ mod tests {
         assert_eq!(parse_icon_resource_index("plain.exe"), None);
         assert_eq!(parse_icon_resource_index(",0"), None);
         assert_eq!(parse_icon_resource_index("file.txt,0"), None);
+    }
+
+    #[test]
+    fn converts_signal_bars_and_parses_bt_metadata() {
+        assert_eq!(signal_bars_to_pct(0), 0);
+        assert_eq!(signal_bars_to_pct(1), 20);
+        assert_eq!(signal_bars_to_pct(2), 40);
+        assert_eq!(signal_bars_to_pct(3), 60);
+        assert_eq!(signal_bars_to_pct(4), 80);
+        assert_eq!(signal_bars_to_pct(5), 100);
+        assert_eq!(signal_bars_to_pct(6), 100);
+
+        assert_eq!(bt_category_from_cod(0x240404), BluetoothDeviceCategory::Audio);
+        assert_eq!(bt_category_from_cod(0x5A420C), BluetoothDeviceCategory::Phone);
+        assert_eq!(bt_category_from_cod(0x002540), BluetoothDeviceCategory::Input);
+        assert_eq!(bt_category_from_cod(0x00010C), BluetoothDeviceCategory::Computer);
+        assert_eq!(bt_category_from_cod(0), BluetoothDeviceCategory::Other);
+
+        assert_eq!(bt_device_glyph(BluetoothDeviceCategory::Audio), "\u{E7F6}");
+        assert_eq!(bt_device_glyph(BluetoothDeviceCategory::Phone), "\u{E8EA}");
+        assert_eq!(bt_device_glyph(BluetoothDeviceCategory::Input), "\u{E962}");
+        assert_eq!(bt_device_glyph(BluetoothDeviceCategory::Computer), "\u{E7F8}");
+        assert_eq!(bt_device_glyph(BluetoothDeviceCategory::Other), "\u{E702}");
+
+        assert_eq!(
+            parse_bt_mac_from_instance_id(
+                r"BTHENUM\{0000111E-0000-1000-8000-00805F9B34FB}_VID&000105D6_PID&000A\7&168C4F3B&0&2D03DBF02ABD_C00000000"
+            ),
+            Some(0x2D03DBF02ABD)
+        );
+        assert_eq!(
+            parse_bt_mac_from_instance_id(
+                r"BTHENUM\DEV_2D03DBF02ABD\7&168C4F3B&0&BLUETOOTHDEVICE_2D03DBF02ABD"
+            ),
+            Some(0x2D03DBF02ABD)
+        );
+        assert_eq!(parse_bt_mac_from_instance_id(r"USB\VID_8087&PID_0036\5&16D8DA44&0&10"), None);
+        assert_eq!(parse_bt_mac_from_instance_id("invalid"), None);
+    }
+
+    #[test]
+    fn filters_wifi_networks_for_available_and_saved_tabs() {
+        let all = vec![
+            WifiNetworkEntry {
+                ssid: "Home".into(),
+                signal_quality: 80,
+                secured: true,
+                connected: true,
+                in_range: true,
+                has_profile: true,
+            },
+            WifiNetworkEntry {
+                ssid: "Neighbor".into(),
+                signal_quality: 55,
+                secured: true,
+                connected: false,
+                in_range: true,
+                has_profile: false,
+            },
+            WifiNetworkEntry {
+                ssid: "Work".into(),
+                signal_quality: 65,
+                secured: true,
+                connected: false,
+                in_range: true,
+                has_profile: true,
+            },
+            WifiNetworkEntry {
+                ssid: "OldCafe".into(),
+                signal_quality: 0,
+                secured: true,
+                connected: false,
+                in_range: false,
+                has_profile: true,
+            },
+        ];
+
+        let avail_live: Vec<_> = filter_wifi_networks_for_tab(&all, false, false)
+            .into_iter()
+            .map(|n| n.ssid)
+            .collect();
+        assert_eq!(avail_live, vec!["Home", "Neighbor", "Work"]);
+
+        let saved_live: Vec<_> = filter_wifi_networks_for_tab(&all, true, false)
+            .into_iter()
+            .map(|n| n.ssid)
+            .collect();
+        assert_eq!(saved_live, vec!["Home", "Work"]);
+
+        let avail_blocked: Vec<_> = filter_wifi_networks_for_tab(&all, false, true)
+            .into_iter()
+            .map(|n| n.ssid)
+            .collect();
+        assert_eq!(avail_blocked, vec!["Home"]);
+
+        let saved_blocked: Vec<_> = filter_wifi_networks_for_tab(&all, true, true)
+            .into_iter()
+            .map(|n| n.ssid)
+            .collect();
+        assert_eq!(saved_blocked, vec!["Home", "Work", "OldCafe"]);
     }
 }

@@ -17,8 +17,9 @@ use rust_taskbar::calendar::{
 use rust_taskbar::config::{load_tray_prefs, save_tray_prefs, Config, TaskbarPosition, TrayPrefs};
 use rust_taskbar::layout::RectF;
 use rust_taskbar::model::{
-    battery_summary, effective_media_status, friendly_app_name, volume_glyph, wifi_glyph,
-    AppAudioSession, BatteryStatus, DisplayTopology, KeyboardLayoutInfo, NotificationEntry,
+    battery_summary, bt_device_glyph, effective_media_status, filter_wifi_networks_for_tab,
+    friendly_app_name, volume_glyph, wifi_glyph, AppAudioSession, BatteryStatus,
+    BluetoothDeviceEntry, DisplayTopology, KeyboardLayoutInfo, NotificationEntry,
     NotificationSource, PowerMode, SystemStatusSnapshot, TaskbarItem, TrayAppEntry,
     VirtualDesktopSnapshot, WifiNetworkEntry, WindowEntry, LOFI_STATIONS,
 };
@@ -215,9 +216,16 @@ pub const CMD_TRAY_PREFS_CHANGED: usize = 8;
 enum QuickSettingsPage {
     Main,
     Wifi,
+    Bluetooth,
     Themes,
     Project,
     Audio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WifiTab {
+    Available,
+    Saved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,9 +245,20 @@ enum FlyoutAction {
     QsBackMain,
     ToggleWifiRadio,
     OpenWifiPage,
+    SelectWifiTab(WifiTab),
+    RefreshWifiNetworks,
+    OpenLocationSettings,
+    OpenWifiSettings,
     ConnectWifi(String),
     DisconnectWifi,
     ToggleBluetoothRadio,
+    OpenBluetoothPage,
+    RefreshBluetoothDevices,
+    ToggleBluetoothDevice {
+        address: u64,
+        connect: bool,
+    },
+    OpenBluetoothSettings,
     ToggleAirplaneInPlace,
     CyclePowerMode,
     ToggleNightLight,
@@ -331,10 +350,15 @@ struct FlyoutState {
     tray_prefs: TrayPrefs,
     snapshot: SystemStatusSnapshot,
     wifi_networks: Vec<WifiNetworkEntry>,
+    wifi_location_blocked: bool,
+    wifi_tab: WifiTab,
+    bluetooth_devices: Vec<BluetoothDeviceEntry>,
     audio_sessions: Vec<AppAudioSession>,
     notifications: Vec<NotificationEntry>,
     dnd_enabled: bool,
     loading_wifi: bool,
+    loading_bluetooth: bool,
+    busy_bt_address: Option<u64>,
     loading_audio: bool,
     app_slider_rects: Vec<(u32, RectF)>,
     items: Vec<TaskbarItem>,
@@ -415,10 +439,15 @@ fn flyout_lock() -> &'static Mutex<FlyoutState> {
             tray_prefs: TrayPrefs::default(),
             snapshot: SystemStatusSnapshot::default(),
             wifi_networks: Vec::new(),
+            wifi_location_blocked: false,
+            wifi_tab: WifiTab::Available,
+            bluetooth_devices: Vec::new(),
             audio_sessions: Vec::new(),
             notifications: Vec::new(),
             dnd_enabled: false,
             loading_wifi: false,
+            loading_bluetooth: false,
+            busy_bt_address: None,
             loading_audio: false,
             app_slider_rects: Vec::new(),
             items: Vec::new(),
@@ -668,6 +697,7 @@ fn qs_height_dip(page: QuickSettingsPage, has_brightness: bool) -> f32 {
             }
         }
         QuickSettingsPage::Wifi
+        | QuickSettingsPage::Bluetooth
         | QuickSettingsPage::Themes
         | QuickSettingsPage::Project
         | QuickSettingsPage::Audio => 436.0,
@@ -1262,6 +1292,7 @@ pub fn toggle_flyout(
         g.in_context_menu = false;
         g.kind = kind;
         g.qs_page = QuickSettingsPage::Main;
+        g.wifi_tab = WifiTab::Available;
         g.active_preset = preset;
         g.palette = palette;
         g.scale = s;
@@ -1276,10 +1307,14 @@ pub fn toggle_flyout(
         g.tray_prefs = tray_prefs;
         g.snapshot = cache.snapshot;
         g.wifi_networks = cache.wifi_networks;
+        g.wifi_location_blocked = cache.wifi_location_blocked;
+        g.bluetooth_devices = cache.bluetooth_devices;
         g.audio_sessions = cache.audio_sessions;
         g.notifications = cache.notifications;
         g.dnd_enabled = cache.dnd_enabled;
         g.loading_wifi = cache.loading_wifi;
+        g.loading_bluetooth = cache.loading_bluetooth;
+        g.busy_bt_address = cache.busy_bt_address;
         g.loading_audio = cache.loading_audio;
         g.app_slider_rects.clear();
         g.tray_icon_rects.clear();
@@ -1454,7 +1489,11 @@ pub fn on_flyout_sys_updated() {
             g.snapshot.radio.volume_pct = prev_radio_vol;
         }
         g.wifi_networks = cache.wifi_networks;
+        g.wifi_location_blocked = cache.wifi_location_blocked;
+        g.bluetooth_devices = cache.bluetooth_devices;
         g.loading_wifi = cache.loading_wifi;
+        g.loading_bluetooth = cache.loading_bluetooth;
+        g.busy_bt_address = cache.busy_bt_address;
         g.loading_audio = cache.loading_audio;
 
         // Preserve active slider drags so background refreshes never fight the user's cursor.
@@ -1680,7 +1719,7 @@ fn step_animations(hwnd: HWND) {
         // Step per-tile hover/active smoothing for Quick Settings Main page.
         if matches!(g.kind, FlyoutKind::QuickSettings) && g.qs_page == QuickSettingsPage::Main {
             let active_flags = [
-                g.snapshot.wifi.connected,
+                g.snapshot.wifi.connected || g.snapshot.wifi.radio_on,
                 g.snapshot.bluetooth_on,
                 g.snapshot.airplane_mode,
                 matches!(g.snapshot.power_mode, Some(PowerMode::HighPerformance)),
@@ -1693,7 +1732,7 @@ fn step_animations(hwnd: HWND) {
             let hovered_tile = g.hover_idx.and_then(|idx| {
                 g.zones.get(idx).and_then(|z| match z.action {
                     FlyoutAction::ToggleWifiRadio | FlyoutAction::OpenWifiPage => Some(0),
-                    FlyoutAction::ToggleBluetoothRadio => Some(1),
+                    FlyoutAction::ToggleBluetoothRadio | FlyoutAction::OpenBluetoothPage => Some(1),
                     FlyoutAction::ToggleAirplaneInPlace => Some(2),
                     FlyoutAction::CyclePowerMode => Some(3),
                     FlyoutAction::ToggleNightLight => Some(4),
@@ -1792,10 +1831,15 @@ fn paint_flyout(hwnd: HWND) {
         h,
         snapshot,
         wifi_networks,
+        wifi_location_blocked,
+        wifi_tab,
+        bluetooth_devices,
         audio_sessions,
         notifications,
         dnd_enabled,
         loading_wifi,
+        loading_bluetooth,
+        busy_bt_address,
         loading_audio,
         items,
         vd_snapshot,
@@ -1841,10 +1885,15 @@ fn paint_flyout(hwnd: HWND) {
             g.height,
             g.snapshot.clone(),
             g.wifi_networks.clone(),
+            g.wifi_location_blocked,
+            g.wifi_tab,
+            g.bluetooth_devices.clone(),
             g.audio_sessions.clone(),
             g.notifications.clone(),
             g.dnd_enabled,
             g.loading_wifi,
+            g.loading_bluetooth,
+            g.busy_bt_address,
             g.loading_audio,
             g.items.clone(),
             g.vd_snapshot.clone(),
@@ -1937,15 +1986,21 @@ fn paint_flyout(hwnd: HWND) {
                         let wifi_label = if snapshot.wifi.connected && !snapshot.wifi.ssid.is_empty()
                         {
                             snapshot.wifi.ssid.clone()
+                        } else if snapshot.wifi.radio_on {
+                            "Wi-Fi".to_string()
                         } else if snapshot.wifi.available {
                             "Wi-Fi Off".to_string()
                         } else {
                             "Wi-Fi".to_string()
                         };
-                        let bt_label = if snapshot.bluetooth_on {
-                            "Bluetooth".to_string()
-                        } else {
+                        let bt_label = if !snapshot.bluetooth_on {
                             "BT Off".to_string()
+                        } else if snapshot.bluetooth_connected_count > 1 {
+                            format!("{} connected", snapshot.bluetooth_connected_count)
+                        } else if !snapshot.bluetooth_connected_name.is_empty() {
+                            snapshot.bluetooth_connected_name.clone()
+                        } else {
+                            "Bluetooth".to_string()
                         };
                         let power_label = snapshot
                             .power_mode
@@ -1970,7 +2025,7 @@ fn paint_flyout(hwnd: HWND) {
                             TileSpec {
                                 glyph: wifi_glyph(&snapshot.wifi),
                                 label: wifi_label,
-                                active: snapshot.wifi.connected,
+                                active: snapshot.wifi.connected || snapshot.wifi.radio_on,
                                 primary: FlyoutAction::ToggleWifiRadio,
                                 chevron: Some(FlyoutAction::OpenWifiPage),
                             },
@@ -1979,7 +2034,7 @@ fn paint_flyout(hwnd: HWND) {
                                 label: bt_label,
                                 active: snapshot.bluetooth_on,
                                 primary: FlyoutAction::ToggleBluetoothRadio,
-                                chevron: None,
+                                chevron: Some(FlyoutAction::OpenBluetoothPage),
                             },
                             TileSpec {
                                 glyph: "\u{E709}",
@@ -2308,6 +2363,7 @@ fn paint_flyout(hwnd: HWND) {
                             hover_idx,
                             &mut zones,
                         );
+                        let wifi_is_on = snapshot.wifi.connected || snapshot.wifi.radio_on;
                         let toggle_r = RectF::new(
                             w - pad - 62.0 * s + slide_dx,
                             pad - 4.0,
@@ -2320,11 +2376,11 @@ fn paint_flyout(hwnd: HWND) {
                             toggle_r,
                             8.0 * s,
                             thov,
-                            snapshot.wifi.connected,
+                            wifi_is_on,
                             &pal,
                         );
                         renderer.draw_text(
-                            if snapshot.wifi.connected { "On" } else { "Off" },
+                            if wifi_is_on { "On" } else { "Off" },
                             toggle_r,
                             11.5 * s,
                             FontKind::SemiBold,
@@ -2337,25 +2393,133 @@ fn paint_flyout(hwnd: HWND) {
                             action: FlyoutAction::ToggleWifiRadio,
                         });
 
+                        let ref_r = RectF::new(
+                            toggle_r.x - 32.0 * s,
+                            pad - 4.0,
+                            26.0 * s,
+                            26.0 * s,
+                        );
+                        let rhov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, ref_r, 8.0 * s, rhov, false, &pal);
+                        renderer.draw_text(
+                            "\u{E72C}",
+                            ref_r,
+                            12.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            if loading_wifi { pal.accent } else { pal.text },
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: ref_r,
+                            action: FlyoutAction::RefreshWifiNetworks,
+                        });
+
+                        // 2-segment tab bar: Available / Saved
+                        let tab_y = pad + 32.0 * s;
+                        let tab_h = 26.0 * s;
+                        let tab_gap = 6.0 * s;
+                        let tab_w = ((w - pad * 2.0 - tab_gap) * 0.5).floor();
+                        let avail_nets =
+                            filter_wifi_networks_for_tab(&wifi_networks, false, wifi_location_blocked);
+                        let saved_nets =
+                            filter_wifi_networks_for_tab(&wifi_networks, true, wifi_location_blocked);
+                        let avail_lbl = if !wifi_location_blocked && !avail_nets.is_empty() {
+                            format!("Available ({})", avail_nets.len())
+                        } else {
+                            "Available".to_string()
+                        };
+                        let saved_lbl = if !saved_nets.is_empty() {
+                            format!("Saved ({})", saved_nets.len())
+                        } else {
+                            "Saved".to_string()
+                        };
+                        for (i, (tab, lbl)) in [
+                            (WifiTab::Available, avail_lbl.as_str()),
+                            (WifiTab::Saved, saved_lbl.as_str()),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let tr = RectF::new(
+                                pad + slide_dx + i as f32 * (tab_w + tab_gap),
+                                tab_y,
+                                tab_w,
+                                tab_h,
+                            );
+                            let active = wifi_tab == tab;
+                            let hov = hover_idx == Some(zones.len());
+                            draw_glass_card(&renderer, tr, 8.0 * s, hov, active, &pal);
+                            renderer.draw_text(
+                                lbl,
+                                tr,
+                                11.0 * s,
+                                if active {
+                                    FontKind::SemiBold
+                                } else {
+                                    FontKind::Medium
+                                },
+                                Align::Center,
+                                if active { pal.text } else { pal.muted },
+                                false,
+                            );
+                            zones.push(HitZone {
+                                rect: tr,
+                                action: FlyoutAction::SelectWifiTab(tab),
+                            });
+                        }
+
+                        let visible_nets = if wifi_tab == WifiTab::Saved {
+                            &saved_nets
+                        } else {
+                            &avail_nets
+                        };
+                        let show_loc_notice =
+                            wifi_tab == WifiTab::Available && wifi_location_blocked;
+                        let notice_h = 84.0 * s;
+
+                        let footer_h = 30.0 * s;
+                        let vp_top = tab_y + tab_h + 8.0 * s;
                         let vp = RectF::new(
                             pad,
-                            pad + 34.0 * s,
+                            vp_top,
                             w - pad * 2.0,
-                            (h - pad * 2.0 - 34.0 * s).max(24.0),
+                            (h - pad - footer_h - 6.0 * s - vp_top).max(24.0),
                         );
                         scroll_viewport = vp;
                         let step_h = 50.0 * s;
-                        let content_h = if wifi_networks.is_empty() {
+                        let mut content_h = if visible_nets.is_empty() {
                             0.0
                         } else {
-                            wifi_networks.len() as f32 * step_h - 6.0 * s
+                            visible_nets.len() as f32 * step_h - 6.0 * s
                         };
+                        if show_loc_notice {
+                            if content_h > 0.0 {
+                                content_h += 8.0 * s;
+                            }
+                            content_h += notice_h;
+                        }
                         scroll_content_h = content_h;
                         scroll_max = (content_h - vp.h).max(0.0);
                         let eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+                        let row_w = if scroll_max > 0.0 {
+                            vp.w - 8.0 * s
+                        } else {
+                            vp.w
+                        };
 
                         renderer.push_clip(vp);
-                        if loading_wifi && wifi_networks.is_empty() {
+                        if !wifi_is_on && visible_nets.is_empty() && !show_loc_notice {
+                            renderer.draw_text(
+                                "Wi-Fi is turned off",
+                                RectF::new(vp.x + slide_dx, vp.y + 18.0 * s, vp.w, 36.0 * s),
+                                12.0 * s,
+                                FontKind::Regular,
+                                Align::Center,
+                                pal.muted,
+                                false,
+                            );
+                        } else if loading_wifi && visible_nets.is_empty() && !show_loc_notice {
                             renderer.draw_text(
                                 "Scanning Wi-Fi networks…",
                                 RectF::new(vp.x + slide_dx, vp.y + 18.0 * s, vp.w, 36.0 * s),
@@ -2365,9 +2529,18 @@ fn paint_flyout(hwnd: HWND) {
                                 pal.muted,
                                 false,
                             );
-                        } else if wifi_networks.is_empty() {
+                        } else if visible_nets.is_empty() && !show_loc_notice {
+                            let empty_msg = if wifi_tab == WifiTab::Saved {
+                                if wifi_location_blocked {
+                                    "No saved Wi-Fi networks found"
+                                } else {
+                                    "No saved networks currently in range"
+                                }
+                            } else {
+                                "No nearby Wi-Fi networks found"
+                            };
                             renderer.draw_text(
-                                "No Wi-Fi networks found (or Location Privacy blocked SSID scan)",
+                                empty_msg,
                                 RectF::new(vp.x + slide_dx, vp.y + 16.0 * s, vp.w, 44.0 * s),
                                 12.0 * s,
                                 FontKind::Regular,
@@ -2376,13 +2549,8 @@ fn paint_flyout(hwnd: HWND) {
                                 false,
                             );
                         } else {
-                            let row_w = if scroll_max > 0.0 {
-                                vp.w - 8.0 * s
-                            } else {
-                                vp.w
-                            };
                             let mut ry = vp.y - eff_scroll;
-                            for net in &wifi_networks {
+                            for net in visible_nets {
                                 let row_r = RectF::new(vp.x + slide_dx, ry, row_w, 44.0 * s);
                                 if ry + 44.0 * s >= vp.y && ry <= vp.y + vp.h {
                                     let hov = hover_idx == Some(zones.len());
@@ -2394,12 +2562,14 @@ fn paint_flyout(hwnd: HWND) {
                                         net.connected,
                                         &pal,
                                     );
-                                    let w_glyph = if net.signal_quality >= 75 {
-                                        "\u{E701}"
+                                    let (w_glyph, w_color) = if !net.in_range {
+                                        ("\u{E701}", pal.muted)
+                                    } else if net.signal_quality >= 75 {
+                                        ("\u{E701}", if net.connected { pal.accent } else { pal.text })
                                     } else if net.signal_quality >= 40 {
-                                        "\u{E874}"
+                                        ("\u{E874}", if net.connected { pal.accent } else { pal.text })
                                     } else {
-                                        "\u{E873}"
+                                        ("\u{E873}", if net.connected { pal.accent } else { pal.text })
                                     };
                                     renderer.draw_text(
                                         w_glyph,
@@ -2407,7 +2577,7 @@ fn paint_flyout(hwnd: HWND) {
                                         15.0 * s,
                                         FontKind::Glyph,
                                         Align::Center,
-                                        if net.connected { pal.accent } else { pal.text },
+                                        w_color,
                                         false,
                                     );
                                     renderer.draw_text(
@@ -2425,7 +2595,17 @@ fn paint_flyout(hwnd: HWND) {
                                         true,
                                     );
                                     let sub = if net.connected {
-                                        format!("Connected · {}%", net.signal_quality)
+                                        if net.signal_quality > 0 {
+                                            format!("Connected · {}%", net.signal_quality)
+                                        } else {
+                                            "Connected".to_string()
+                                        }
+                                    } else if !net.in_range {
+                                        "Saved profile".to_string()
+                                    } else if wifi_tab == WifiTab::Saved {
+                                        format!("Available · {}%", net.signal_quality)
+                                    } else if net.has_profile {
+                                        format!("Saved · {}%", net.signal_quality)
                                     } else if net.secured {
                                         format!("Secured · {}%", net.signal_quality)
                                     } else {
@@ -2442,7 +2622,7 @@ fn paint_flyout(hwnd: HWND) {
                                         10.5 * s,
                                         FontKind::Regular,
                                         Align::Left,
-                                        pal.muted,
+                                        if net.connected { pal.accent } else { pal.muted },
                                         true,
                                     );
                                     let act_lbl = if net.connected {
@@ -2477,9 +2657,380 @@ fn paint_flyout(hwnd: HWND) {
                                 }
                                 ry += step_h;
                             }
+
+                            if show_loc_notice {
+                                if !visible_nets.is_empty() {
+                                    ry += 2.0 * s;
+                                }
+                                let card_r = RectF::new(vp.x + slide_dx, ry, row_w, notice_h);
+                                if ry + notice_h >= vp.y && ry <= vp.y + vp.h {
+                                    draw_glass_card(&renderer, card_r, 10.0 * s, false, false, &pal);
+                                    renderer.draw_text(
+                                        "Nearby scan requires Location",
+                                        RectF::new(
+                                            card_r.x + 12.0 * s,
+                                            card_r.y + 8.0 * s,
+                                            card_r.w - 24.0 * s,
+                                            17.0 * s,
+                                        ),
+                                        11.5 * s,
+                                        FontKind::SemiBold,
+                                        Align::Left,
+                                        pal.text,
+                                        true,
+                                    );
+                                    renderer.draw_text(
+                                        "Windows 11 blocks live Wi-Fi scans while Location is off.",
+                                        RectF::new(
+                                            card_r.x + 12.0 * s,
+                                            card_r.y + 25.0 * s,
+                                            card_r.w - 24.0 * s,
+                                            22.0 * s,
+                                        ),
+                                        10.0 * s,
+                                        FontKind::Regular,
+                                        Align::Left,
+                                        pal.muted,
+                                        false,
+                                    );
+                                    let btn_gap = 8.0 * s;
+                                    let btn_w = ((card_r.w - 24.0 * s - btn_gap) * 0.5).floor();
+                                    let btn_y = card_r.y + card_r.h - 32.0 * s;
+                                    let btn_h = 24.0 * s;
+                                    let loc_r = RectF::new(card_r.x + 12.0 * s, btn_y, btn_w, btn_h);
+                                    let lhov = hover_idx == Some(zones.len());
+                                    draw_glass_card(&renderer, loc_r, 7.0 * s, lhov, true, &pal);
+                                    renderer.draw_text(
+                                        "Enable Location",
+                                        loc_r,
+                                        10.5 * s,
+                                        FontKind::SemiBold,
+                                        Align::Center,
+                                        pal.text,
+                                        false,
+                                    );
+                                    push_clipped_zone(
+                                        &mut zones,
+                                        vp,
+                                        loc_r,
+                                        FlyoutAction::OpenLocationSettings,
+                                    );
+
+                                    let sav_r = RectF::new(
+                                        loc_r.x + btn_w + btn_gap,
+                                        btn_y,
+                                        btn_w,
+                                        btn_h,
+                                    );
+                                    let shov = hover_idx == Some(zones.len());
+                                    draw_glass_card(&renderer, sav_r, 7.0 * s, shov, false, &pal);
+                                    renderer.draw_text(
+                                        "Saved tab",
+                                        sav_r,
+                                        10.5 * s,
+                                        FontKind::Medium,
+                                        Align::Center,
+                                        pal.muted,
+                                        false,
+                                    );
+                                    push_clipped_zone(
+                                        &mut zones,
+                                        vp,
+                                        sav_r,
+                                        FlyoutAction::SelectWifiTab(WifiTab::Saved),
+                                    );
+                                }
+                            }
                         }
                         draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
                         renderer.pop_clip();
+
+                        let foot_r = RectF::new(
+                            pad + slide_dx,
+                            h - pad - footer_h,
+                            w - pad * 2.0,
+                            footer_h,
+                        );
+                        let fhov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, foot_r, 8.0 * s, fhov, false, &pal);
+                        renderer.draw_text(
+                            "More Wi-Fi settings",
+                            RectF::new(foot_r.x + 10.0 * s, foot_r.y, foot_r.w - 34.0 * s, foot_r.h),
+                            11.0 * s,
+                            FontKind::Medium,
+                            Align::Left,
+                            pal.muted,
+                            true,
+                        );
+                        renderer.draw_text(
+                            "\u{E8A7}",
+                            RectF::new(foot_r.x + foot_r.w - 26.0 * s, foot_r.y, 18.0 * s, foot_r.h),
+                            11.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            pal.muted,
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: foot_r,
+                            action: FlyoutAction::OpenWifiSettings,
+                        });
+                    }
+                    QuickSettingsPage::Bluetooth => {
+                        draw_subpage_header(
+                            &renderer,
+                            "Bluetooth",
+                            pad + slide_dx,
+                            w,
+                            s,
+                            &pal,
+                            hover_idx,
+                            &mut zones,
+                        );
+                        let toggle_r = RectF::new(
+                            w - pad - 62.0 * s + slide_dx,
+                            pad - 4.0,
+                            62.0 * s,
+                            26.0 * s,
+                        );
+                        let thov = hover_idx == Some(zones.len());
+                        draw_glass_card(
+                            &renderer,
+                            toggle_r,
+                            8.0 * s,
+                            thov,
+                            snapshot.bluetooth_on,
+                            &pal,
+                        );
+                        renderer.draw_text(
+                            if snapshot.bluetooth_on { "On" } else { "Off" },
+                            toggle_r,
+                            11.5 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            pal.text,
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: toggle_r,
+                            action: FlyoutAction::ToggleBluetoothRadio,
+                        });
+
+                        let ref_r = RectF::new(
+                            toggle_r.x - 32.0 * s,
+                            pad - 4.0,
+                            26.0 * s,
+                            26.0 * s,
+                        );
+                        let rhov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, ref_r, 8.0 * s, rhov, false, &pal);
+                        renderer.draw_text(
+                            "\u{E72C}",
+                            ref_r,
+                            12.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            if loading_bluetooth { pal.accent } else { pal.text },
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: ref_r,
+                            action: FlyoutAction::RefreshBluetoothDevices,
+                        });
+
+                        let footer_h = 30.0 * s;
+                        let vp = RectF::new(
+                            pad,
+                            pad + 34.0 * s,
+                            w - pad * 2.0,
+                            (h - pad * 2.0 - 34.0 * s - footer_h - 6.0 * s).max(24.0),
+                        );
+                        scroll_viewport = vp;
+                        let step_h = 50.0 * s;
+                        let content_h = if !snapshot.bluetooth_on || bluetooth_devices.is_empty() {
+                            0.0
+                        } else {
+                            bluetooth_devices.len() as f32 * step_h - 6.0 * s
+                        };
+                        scroll_content_h = content_h;
+                        scroll_max = (content_h - vp.h).max(0.0);
+                        let eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+
+                        renderer.push_clip(vp);
+                        if !snapshot.bluetooth_on {
+                            renderer.draw_text(
+                                "Bluetooth is turned off",
+                                RectF::new(vp.x + slide_dx, vp.y + 18.0 * s, vp.w, 36.0 * s),
+                                12.0 * s,
+                                FontKind::Regular,
+                                Align::Center,
+                                pal.muted,
+                                false,
+                            );
+                        } else if loading_bluetooth && bluetooth_devices.is_empty() {
+                            renderer.draw_text(
+                                "Loading Bluetooth devices…",
+                                RectF::new(vp.x + slide_dx, vp.y + 18.0 * s, vp.w, 36.0 * s),
+                                12.0 * s,
+                                FontKind::Regular,
+                                Align::Center,
+                                pal.muted,
+                                false,
+                            );
+                        } else if bluetooth_devices.is_empty() {
+                            renderer.draw_text(
+                                "No paired Bluetooth devices found",
+                                RectF::new(vp.x + slide_dx, vp.y + 16.0 * s, vp.w, 44.0 * s),
+                                12.0 * s,
+                                FontKind::Regular,
+                                Align::Center,
+                                pal.muted,
+                                false,
+                            );
+                        } else {
+                            let row_w = if scroll_max > 0.0 {
+                                vp.w - 8.0 * s
+                            } else {
+                                vp.w
+                            };
+                            let mut ry = vp.y - eff_scroll;
+                            for dev in &bluetooth_devices {
+                                let row_r = RectF::new(vp.x + slide_dx, ry, row_w, 44.0 * s);
+                                if ry + 44.0 * s >= vp.y && ry <= vp.y + vp.h {
+                                    let is_busy = busy_bt_address == Some(dev.address);
+                                    let hov = hover_idx == Some(zones.len());
+                                    draw_glass_card(
+                                        &renderer,
+                                        row_r,
+                                        10.0 * s,
+                                        hov,
+                                        dev.connected,
+                                        &pal,
+                                    );
+                                    renderer.draw_text(
+                                        bt_device_glyph(dev.category),
+                                        RectF::new(row_r.x + 10.0 * s, ry, 24.0 * s, 44.0 * s),
+                                        15.0 * s,
+                                        FontKind::Glyph,
+                                        Align::Center,
+                                        if dev.connected { pal.accent } else { pal.text },
+                                        false,
+                                    );
+                                    renderer.draw_text(
+                                        &dev.name,
+                                        RectF::new(
+                                            row_r.x + 42.0 * s,
+                                            ry + 4.0 * s,
+                                            row_r.w - 114.0 * s,
+                                            20.0 * s,
+                                        ),
+                                        12.5 * s,
+                                        FontKind::SemiBold,
+                                        Align::Left,
+                                        pal.text,
+                                        true,
+                                    );
+                                    let sub = if is_busy {
+                                        if dev.connected {
+                                            "Disconnecting…".to_string()
+                                        } else {
+                                            "Connecting…".to_string()
+                                        }
+                                    } else if dev.connected {
+                                        match dev.battery_pct {
+                                            Some(p) => format!("Connected · {}%", p),
+                                            None => "Connected".to_string(),
+                                        }
+                                    } else {
+                                        "Paired".to_string()
+                                    };
+                                    renderer.draw_text(
+                                        &sub,
+                                        RectF::new(
+                                            row_r.x + 42.0 * s,
+                                            ry + 23.0 * s,
+                                            row_r.w - 114.0 * s,
+                                            16.0 * s,
+                                        ),
+                                        10.5 * s,
+                                        FontKind::Regular,
+                                        Align::Left,
+                                        if dev.connected { pal.accent } else { pal.muted },
+                                        true,
+                                    );
+                                    let act_lbl = if is_busy {
+                                        "…"
+                                    } else if dev.connected {
+                                        if dev.audio_capable {
+                                            "Disconnect"
+                                        } else {
+                                            "Manage"
+                                        }
+                                    } else if dev.audio_capable {
+                                        "Connect"
+                                    } else {
+                                        "Settings"
+                                    };
+                                    renderer.draw_text(
+                                        act_lbl,
+                                        RectF::new(
+                                            row_r.x + row_r.w - 78.0 * s,
+                                            ry,
+                                            68.0 * s,
+                                            44.0 * s,
+                                        ),
+                                        11.0 * s,
+                                        FontKind::Medium,
+                                        Align::Right,
+                                        if dev.connected { pal.accent } else { pal.muted },
+                                        false,
+                                    );
+                                    let act = if dev.audio_capable {
+                                        FlyoutAction::ToggleBluetoothDevice {
+                                            address: dev.address,
+                                            connect: !dev.connected,
+                                        }
+                                    } else {
+                                        FlyoutAction::OpenBluetoothSettings
+                                    };
+                                    push_clipped_zone(&mut zones, vp, row_r, act);
+                                }
+                                ry += step_h;
+                            }
+                        }
+                        draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
+                        renderer.pop_clip();
+
+                        let foot_r = RectF::new(
+                            pad + slide_dx,
+                            h - pad - footer_h,
+                            w - pad * 2.0,
+                            footer_h,
+                        );
+                        let fhov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, foot_r, 8.0 * s, fhov, false, &pal);
+                        renderer.draw_text(
+                            "More Bluetooth settings",
+                            RectF::new(foot_r.x + 10.0 * s, foot_r.y, foot_r.w - 34.0 * s, foot_r.h),
+                            11.0 * s,
+                            FontKind::Medium,
+                            Align::Left,
+                            pal.muted,
+                            true,
+                        );
+                        renderer.draw_text(
+                            "\u{E8A7}",
+                            RectF::new(foot_r.x + foot_r.w - 26.0 * s, foot_r.y, 18.0 * s, foot_r.h),
+                            11.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            pal.muted,
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: foot_r,
+                            action: FlyoutAction::OpenBluetoothSettings,
+                        });
                     }
                     QuickSettingsPage::Themes => {
                         draw_subpage_header(
@@ -5108,7 +5659,11 @@ fn execute_flyout_action(action: FlyoutAction) {
             {
                 let mut g = flyout_lock().lock();
                 if g.snapshot.wifi.available {
-                    g.snapshot.wifi.connected = !g.snapshot.wifi.connected;
+                    let next = !(g.snapshot.wifi.connected || g.snapshot.wifi.radio_on);
+                    g.snapshot.wifi.radio_on = next;
+                    if !next {
+                        g.snapshot.wifi.connected = false;
+                    }
                 }
             }
             if let Some(w) = worker {
@@ -5117,10 +5672,36 @@ fn execute_flyout_action(action: FlyoutAction) {
             invalidate_flyout(hwnd);
         }
         FlyoutAction::OpenWifiPage => {
+            {
+                let mut g = flyout_lock().lock();
+                g.wifi_tab = WifiTab::Available;
+                g.anim.scroll_y.snap_to(0.0);
+            }
             switch_qs_page(hwnd, QuickSettingsPage::Wifi, true);
             if let Some(w) = worker {
-                w.send(SysCmd::LoadWifiNetworks);
+                w.send(SysCmd::LoadWifiNetworks { rescan: false });
             }
+        }
+        FlyoutAction::SelectWifiTab(tab) => {
+            {
+                let mut g = flyout_lock().lock();
+                g.wifi_tab = tab;
+                g.anim.scroll_y.snap_to(0.0);
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::RefreshWifiNetworks => {
+            if let Some(w) = worker {
+                w.send(SysCmd::LoadWifiNetworks { rescan: true });
+            }
+        }
+        FlyoutAction::OpenLocationSettings => {
+            hide_flyout();
+            sys_info::open_location_settings();
+        }
+        FlyoutAction::OpenWifiSettings => {
+            hide_flyout();
+            sys_info::open_wifi_settings();
         }
         FlyoutAction::ConnectWifi(ssid) => {
             if let Some(w) = worker {
@@ -5146,6 +5727,31 @@ fn execute_flyout_action(action: FlyoutAction) {
                 w.send(SysCmd::ToggleBluetooth);
             }
             invalidate_flyout(hwnd);
+        }
+        FlyoutAction::OpenBluetoothPage => {
+            switch_qs_page(hwnd, QuickSettingsPage::Bluetooth, true);
+            if let Some(w) = worker {
+                w.send(SysCmd::LoadBluetoothDevices);
+            }
+        }
+        FlyoutAction::RefreshBluetoothDevices => {
+            if let Some(w) = worker {
+                w.send(SysCmd::LoadBluetoothDevices);
+            }
+        }
+        FlyoutAction::ToggleBluetoothDevice { address, connect } => {
+            {
+                let mut g = flyout_lock().lock();
+                g.busy_bt_address = Some(address);
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::ToggleBluetoothDevice { address, connect });
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::OpenBluetoothSettings => {
+            hide_flyout();
+            sys_info::open_bluetooth_settings();
         }
         FlyoutAction::ToggleAirplaneInPlace => {
             {

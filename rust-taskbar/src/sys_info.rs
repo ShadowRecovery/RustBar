@@ -1,10 +1,11 @@
 use crate::win_util::{expand_shell_icon_path, force_foreground, shell_open, to_wide};
 use parking_lot::Mutex;
 use rust_taskbar::model::{
-    AppAudioSession, AudioStatus, BatteryStatus, DisplayTopology, KeyboardLayoutInfo, PowerMode,
-    SystemStatusSnapshot, WifiNetworkEntry, WifiStatus,
+    bt_category_from_cod, parse_bt_mac_from_instance_id, signal_bars_to_pct, AppAudioSession,
+    AudioStatus, BatteryStatus, BluetoothDeviceCategory, BluetoothDeviceEntry, DisplayTopology,
+    KeyboardLayoutInfo, PowerMode, SystemStatusSnapshot, WifiNetworkEntry, WifiStatus,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,22 +31,27 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator,
+    eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2, IDeviceTopology,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE, DEVICE_STATE_UNPLUGGED,
+};
+use windows::Win32::Media::KernelStreaming::{
+    IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSPROPERTY_TYPE_GET,
 };
 use windows::Win32::NetworkManagement::WiFi::{
     dot11_BSS_type_any, wlan_connection_mode_profile, wlan_interface_state_connected,
     wlan_intf_opcode_current_connection, WlanCloseHandle, WlanConnect, WlanDisconnect,
-    WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle,
-    WlanQueryInterface, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES,
-    WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
+    WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanGetProfileList,
+    WlanOpenHandle, WlanQueryInterface, WlanScan, WLAN_AVAILABLE_NETWORK_CONNECTED,
+    WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES,
+    WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_INFO_LIST,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -509,131 +515,301 @@ fn query_radio_state(kind: RadioKind) -> Option<bool> {
     with_mta_winrt(move || query_radio_state_inline(kind)).flatten()
 }
 
-pub fn query_wifi() -> WifiStatus {
-    unsafe {
-        let mut neg_ver: u32 = 0;
-        let mut handle = windows::Win32::Foundation::HANDLE::default();
-        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
-            return WifiStatus::default();
-        }
-        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        let mut status = WifiStatus::default();
-        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-            let count = (*list_ptr).dwNumberOfItems;
-            if count > 0 {
-                status.available = true;
-                let ifaces = std::slice::from_raw_parts(
-                    (*list_ptr).InterfaceInfo.as_ptr(),
-                    count as usize,
-                );
-                for iface in ifaces {
-                    if iface.isState == wlan_interface_state_connected {
-                        status.connected = true;
-                        status.ssid = "Wi-Fi".to_string();
-                        status.signal_quality = 100;
-                        let mut data_sz: u32 = 0;
-                        let mut data_ptr: *mut c_void = std::ptr::null_mut();
-                        if WlanQueryInterface(
-                            handle,
-                            &iface.InterfaceGuid,
-                            wlan_intf_opcode_current_connection,
-                            None,
-                            &mut data_sz,
-                            &mut data_ptr,
-                            None,
-                        ) == 0
-                            && !data_ptr.is_null()
-                        {
-                            let conn = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
-                            let ssid_len = (conn.wlanAssociationAttributes.dot11Ssid.uSSIDLength
-                                as usize)
-                                .min(32);
-                            let ssid_bytes =
-                                &conn.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len];
-                            let parsed_ssid = String::from_utf8_lossy(ssid_bytes).into_owned();
-                            if !parsed_ssid.trim().is_empty() {
-                                status.ssid = parsed_ssid;
-                            }
-                            status.signal_quality =
-                                conn.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
-                            WlanFreeMemory(data_ptr);
-                        }
-                        break;
-                    }
-                }
-            }
-            WlanFreeMemory(list_ptr as *const c_void);
-        }
-        let _ = WlanCloseHandle(handle, None);
-        status
+fn extract_winrt_wlan_profile(
+    profile: &windows::Networking::Connectivity::ConnectionProfile,
+) -> Option<(String, u8)> {
+    if !profile.IsWlanConnectionProfile().unwrap_or(false) {
+        return None;
     }
+    let ssid = profile
+        .WlanConnectionProfileDetails()
+        .ok()
+        .and_then(|d| d.GetConnectedSsid().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            profile
+                .ProfileName()
+                .ok()
+                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    let sig = profile
+        .GetSignalBars()
+        .ok()
+        .and_then(|r| r.Value().ok())
+        .map(signal_bars_to_pct)
+        .unwrap_or(75);
+    Some((ssid, sig))
 }
 
-pub fn list_wifi_networks() -> Vec<WifiNetworkEntry> {
-    let mut out = Vec::new();
+fn query_winrt_connected_wifi() -> Option<(String, u8)> {
+    if let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() {
+        if let Some(res) = extract_winrt_wlan_profile(&profile) {
+            return Some(res);
+        }
+    }
+    if let Ok(profiles) = NetworkInformation::GetConnectionProfiles() {
+        let count = profiles.Size().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(p) = profiles.GetAt(i) {
+                if let Some(res) = extract_winrt_wlan_profile(&p) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn query_wifi() -> WifiStatus {
+    let radio_on = query_radio_state_inline(RadioKind::WiFi);
+    let mut status = WifiStatus::default();
+    let mut got_wlan_attrs = false;
     unsafe {
         let mut neg_ver: u32 = 0;
         let mut handle = windows::Win32::Foundation::HANDLE::default();
-        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
-            return out;
-        }
-        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-            let count = (*list_ptr).dwNumberOfItems;
-            if count > 0 {
-                let ifaces = std::slice::from_raw_parts(
-                    (*list_ptr).InterfaceInfo.as_ptr(),
-                    count as usize,
-                );
-                let mut seen = HashSet::new();
-                for iface in ifaces {
-                    let mut net_list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-                    if WlanGetAvailableNetworkList(
-                        handle,
-                        &iface.InterfaceGuid,
-                        0,
-                        None,
-                        &mut net_list_ptr,
-                    ) == 0
-                        && !net_list_ptr.is_null()
-                    {
-                        let ncount = (*net_list_ptr).dwNumberOfItems;
-                        let nets = std::slice::from_raw_parts(
-                            (*net_list_ptr).Network.as_ptr(),
-                            ncount as usize,
-                        );
-                        for net in nets {
-                            let slen = (net.dot11Ssid.uSSIDLength as usize).min(32);
-                            if slen == 0 {
-                                continue;
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) == 0 {
+            let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+            if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
+                let count = (*list_ptr).dwNumberOfItems;
+                if count > 0 {
+                    status.available = true;
+                    let ifaces = std::slice::from_raw_parts(
+                        (*list_ptr).InterfaceInfo.as_ptr(),
+                        count as usize,
+                    );
+                    for iface in ifaces {
+                        if iface.isState == wlan_interface_state_connected {
+                            status.connected = true;
+                            status.ssid = "Wi-Fi".to_string();
+                            status.signal_quality = 100;
+                            let mut data_sz: u32 = 0;
+                            let mut data_ptr: *mut c_void = std::ptr::null_mut();
+                            if WlanQueryInterface(
+                                handle,
+                                &iface.InterfaceGuid,
+                                wlan_intf_opcode_current_connection,
+                                None,
+                                &mut data_sz,
+                                &mut data_ptr,
+                                None,
+                            ) == 0
+                                && !data_ptr.is_null()
+                            {
+                                let conn = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
+                                let ssid_len = (conn.wlanAssociationAttributes.dot11Ssid.uSSIDLength
+                                    as usize)
+                                    .min(32);
+                                let ssid_bytes =
+                                    &conn.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len];
+                                let parsed_ssid = String::from_utf8_lossy(ssid_bytes).into_owned();
+                                if !parsed_ssid.trim().is_empty() {
+                                    status.ssid = parsed_ssid;
+                                }
+                                status.signal_quality =
+                                    conn.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
+                                got_wlan_attrs = true;
+                                WlanFreeMemory(data_ptr);
                             }
-                            let ssid =
-                                String::from_utf8_lossy(&net.dot11Ssid.ucSSID[..slen]).into_owned();
-                            if ssid.trim().is_empty() || !seen.insert(ssid.clone()) {
-                                continue;
-                            }
-                            out.push(WifiNetworkEntry {
-                                ssid,
-                                signal_quality: net.wlanSignalQuality.min(100) as u8,
-                                secured: net.bSecurityEnabled.as_bool(),
-                                connected: (net.dwFlags & 1) != 0,
-                            });
+                            break;
                         }
-                        WlanFreeMemory(net_list_ptr as *const c_void);
                     }
                 }
+                WlanFreeMemory(list_ptr as *const c_void);
             }
-            WlanFreeMemory(list_ptr as *const c_void);
+            let _ = WlanCloseHandle(handle, None);
         }
-        let _ = WlanCloseHandle(handle, None);
     }
+    status.radio_on = radio_on.unwrap_or(status.connected || status.available);
+    if !got_wlan_attrs || !status.connected || status.ssid.is_empty() || status.ssid == "Wi-Fi" {
+        if let Some((ssid, sig)) = query_winrt_connected_wifi() {
+            status.available = true;
+            status.radio_on = true;
+            status.connected = true;
+            status.ssid = ssid;
+            if !got_wlan_attrs {
+                status.signal_quality = sig;
+            }
+        }
+    }
+    status
+}
+
+pub fn list_wifi_networks(trigger_scan: bool) -> (Vec<WifiNetworkEntry>, bool) {
+    let cur_wifi = query_wifi();
+    let mut by_ssid: HashMap<String, WifiNetworkEntry> = HashMap::new();
+    let mut location_blocked = false;
+    unsafe {
+        let mut neg_ver: u32 = 0;
+        let mut handle = windows::Win32::Foundation::HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) == 0 {
+            let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+            if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
+                let count = (*list_ptr).dwNumberOfItems;
+                if count > 0 {
+                    let ifaces = std::slice::from_raw_parts(
+                        (*list_ptr).InterfaceInfo.as_ptr(),
+                        count as usize,
+                    );
+                    for iface in ifaces {
+                        if trigger_scan {
+                            let scan_rc = WlanScan(handle, &iface.InterfaceGuid, None, None, None);
+                            if scan_rc == 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(600));
+                            } else if scan_rc == 5 {
+                                location_blocked = true;
+                            }
+                        }
+
+                        let mut net_list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST =
+                            std::ptr::null_mut();
+                        let rc = WlanGetAvailableNetworkList(
+                            handle,
+                            &iface.InterfaceGuid,
+                            0,
+                            None,
+                            &mut net_list_ptr,
+                        );
+                        if rc == 0 && !net_list_ptr.is_null() {
+                            let ncount = (*net_list_ptr).dwNumberOfItems;
+                            let nets = std::slice::from_raw_parts(
+                                (*net_list_ptr).Network.as_ptr(),
+                                ncount as usize,
+                            );
+                            for net in nets {
+                                let slen = (net.dot11Ssid.uSSIDLength as usize).min(32);
+                                if slen == 0 {
+                                    continue;
+                                }
+                                let ssid = String::from_utf8_lossy(&net.dot11Ssid.ucSSID[..slen])
+                                    .into_owned();
+                                if ssid.trim().is_empty() {
+                                    continue;
+                                }
+                                let key = ssid.to_ascii_lowercase();
+                                let sig = net.wlanSignalQuality.min(100) as u8;
+                                let secured = net.bSecurityEnabled.as_bool();
+                                let has_profile =
+                                    (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0;
+                                let connected = (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED)
+                                    != 0
+                                    || (cur_wifi.connected
+                                        && !cur_wifi.ssid.is_empty()
+                                        && ssid.eq_ignore_ascii_case(&cur_wifi.ssid));
+                                if let Some(existing) = by_ssid.get_mut(&key) {
+                                    existing.connected |= connected;
+                                    existing.has_profile |= has_profile;
+                                    existing.in_range = true;
+                                    existing.secured |= secured;
+                                    existing.signal_quality = existing.signal_quality.max(sig);
+                                } else {
+                                    by_ssid.insert(
+                                        key,
+                                        WifiNetworkEntry {
+                                            ssid,
+                                            signal_quality: sig,
+                                            secured,
+                                            connected,
+                                            in_range: true,
+                                            has_profile,
+                                        },
+                                    );
+                                }
+                            }
+                            WlanFreeMemory(net_list_ptr as *const c_void);
+                        } else if rc == 5 {
+                            location_blocked = true;
+                        }
+
+                        let mut profile_list_ptr: *mut WLAN_PROFILE_INFO_LIST =
+                            std::ptr::null_mut();
+                        if WlanGetProfileList(
+                            handle,
+                            &iface.InterfaceGuid,
+                            None,
+                            &mut profile_list_ptr,
+                        ) == 0
+                            && !profile_list_ptr.is_null()
+                        {
+                            let pcount = (*profile_list_ptr).dwNumberOfItems;
+                            let profiles = std::slice::from_raw_parts(
+                                (*profile_list_ptr).ProfileInfo.as_ptr(),
+                                pcount as usize,
+                            );
+                            for prof in profiles {
+                                let len = prof
+                                    .strProfileName
+                                    .iter()
+                                    .position(|&c| c == 0)
+                                    .unwrap_or(prof.strProfileName.len());
+                                let name = String::from_utf16_lossy(&prof.strProfileName[..len]);
+                                if name.trim().is_empty() {
+                                    continue;
+                                }
+                                let key = name.to_ascii_lowercase();
+                                if let Some(existing) = by_ssid.get_mut(&key) {
+                                    existing.has_profile = true;
+                                } else if location_blocked {
+                                    let is_conn = cur_wifi.connected
+                                        && !cur_wifi.ssid.is_empty()
+                                        && name.eq_ignore_ascii_case(&cur_wifi.ssid);
+                                    by_ssid.insert(
+                                        key,
+                                        WifiNetworkEntry {
+                                            ssid: name,
+                                            signal_quality: if is_conn {
+                                                cur_wifi.signal_quality
+                                            } else {
+                                                0
+                                            },
+                                            secured: true,
+                                            connected: is_conn,
+                                            in_range: is_conn,
+                                            has_profile: true,
+                                        },
+                                    );
+                                }
+                            }
+                            WlanFreeMemory(profile_list_ptr as *const c_void);
+                        }
+                    }
+                }
+                WlanFreeMemory(list_ptr as *const c_void);
+            }
+            let _ = WlanCloseHandle(handle, None);
+        }
+    }
+    if cur_wifi.connected && !cur_wifi.ssid.is_empty() {
+        let key = cur_wifi.ssid.to_ascii_lowercase();
+        if let Some(existing) = by_ssid.get_mut(&key) {
+            existing.connected = true;
+            existing.in_range = true;
+            existing.has_profile = true;
+            existing.signal_quality = existing.signal_quality.max(cur_wifi.signal_quality);
+        } else {
+            by_ssid.insert(
+                key,
+                WifiNetworkEntry {
+                    ssid: cur_wifi.ssid,
+                    signal_quality: cur_wifi.signal_quality,
+                    secured: true,
+                    connected: true,
+                    in_range: true,
+                    has_profile: true,
+                },
+            );
+        }
+    }
+    let mut out: Vec<WifiNetworkEntry> = by_ssid.into_values().collect();
     out.sort_by(|a, b| {
         b.connected
             .cmp(&a.connected)
+            .then_with(|| b.in_range.cmp(&a.in_range))
             .then_with(|| b.signal_quality.cmp(&a.signal_quality))
             .then_with(|| a.ssid.to_ascii_lowercase().cmp(&b.ssid.to_ascii_lowercase()))
     });
-    out
+    (out, location_blocked)
 }
 
 pub fn connect_wifi_profile(ssid: &str) -> bool {
@@ -1187,6 +1363,383 @@ pub fn query_bluetooth_enabled() -> bool {
     query_bluetooth_api_fallback()
 }
 
+#[repr(C)]
+struct BtDeviceSearchParams {
+    dw_size: u32,
+    f_return_authenticated: i32,
+    f_return_remembered: i32,
+    f_return_unknown: i32,
+    f_return_connected: i32,
+    f_issue_inquiry: i32,
+    c_timeout_multiplier: u8,
+    h_radio: HANDLE,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BtSystemTime {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[repr(C)]
+struct BtDeviceInfo {
+    dw_size: u32,
+    address: u64,
+    ul_class_of_device: u32,
+    f_connected: i32,
+    f_remembered: i32,
+    f_authenticated: i32,
+    st_last_seen: BtSystemTime,
+    st_last_used: BtSystemTime,
+    sz_name: [u16; 248],
+}
+
+fn enumerate_bt_raw_devices() -> Vec<(u64, String, u32, bool)> {
+    type FindFirstFn =
+        unsafe extern "system" fn(*const BtDeviceSearchParams, *mut BtDeviceInfo) -> *mut c_void;
+    type FindNextFn = unsafe extern "system" fn(*mut c_void, *mut BtDeviceInfo) -> i32;
+    type FindCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    let mut out = Vec::new();
+    let dll_w = to_wide("BluetoothAPIs.dll");
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(PCWSTR(dll_w.as_ptr())) else {
+            return out;
+        };
+        let (Some(p_first), Some(p_next), Some(p_close)) = (
+            GetProcAddress(hmod, PCSTR(b"BluetoothFindFirstDevice\0".as_ptr())),
+            GetProcAddress(hmod, PCSTR(b"BluetoothFindNextDevice\0".as_ptr())),
+            GetProcAddress(hmod, PCSTR(b"BluetoothFindDeviceClose\0".as_ptr())),
+        ) else {
+            return out;
+        };
+        let find_first: FindFirstFn = std::mem::transmute(p_first);
+        let find_next: FindNextFn = std::mem::transmute(p_next);
+        let find_close: FindCloseFn = std::mem::transmute(p_close);
+
+        let params = BtDeviceSearchParams {
+            dw_size: size_of::<BtDeviceSearchParams>() as u32,
+            f_return_authenticated: 1,
+            f_return_remembered: 1,
+            f_return_unknown: 0,
+            f_return_connected: 1,
+            f_issue_inquiry: 0,
+            c_timeout_multiplier: 0,
+            h_radio: HANDLE::default(),
+        };
+        let mut info: BtDeviceInfo = zeroed();
+        info.dw_size = size_of::<BtDeviceInfo>() as u32;
+
+        let hfind = find_first(&params, &mut info);
+        if hfind.is_null() {
+            return out;
+        }
+        loop {
+            let len = info
+                .sz_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.sz_name.len());
+            let name = String::from_utf16_lossy(&info.sz_name[..len]).trim().to_string();
+            if info.address != 0 && !name.is_empty() {
+                out.push((info.address, name, info.ul_class_of_device, info.f_connected != 0));
+            }
+            info.dw_size = size_of::<BtDeviceInfo>() as u32;
+            if find_next(hfind, &mut info) == 0 {
+                break;
+            }
+        }
+        let _ = find_close(hfind);
+    }
+    out
+}
+
+#[repr(C)]
+struct DevPropKey {
+    fmtid: GUID,
+    pid: u32,
+}
+
+const DEVPKEY_BT_BATTERY_LEVEL: DevPropKey = DevPropKey {
+    fmtid: GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),
+    pid: 2,
+};
+const CM_GETIDLIST_FILTER_ENUMERATOR: u32 = 0x0000_0001;
+const CM_LOCATE_DEVNODE_NORMAL: u32 = 0;
+const DEVPROP_TYPE_BYTE: u32 = 3;
+
+fn query_bluetooth_battery_map() -> HashMap<u64, u8> {
+    type GetListSizeFn = unsafe extern "system" fn(*mut u32, PCWSTR, u32) -> u32;
+    type GetListFn = unsafe extern "system" fn(PCWSTR, *mut u16, u32, u32) -> u32;
+    type LocateFn = unsafe extern "system" fn(*mut u32, PCWSTR, u32) -> u32;
+    type GetPropFn = unsafe extern "system" fn(
+        u32,
+        *const DevPropKey,
+        *mut u32,
+        *mut u8,
+        *mut u32,
+        u32,
+    ) -> u32;
+
+    let mut map = HashMap::new();
+    let dll_w = to_wide("cfgmgr32.dll");
+    let enum_w = to_wide("BTHENUM");
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(PCWSTR(dll_w.as_ptr())) else {
+            return map;
+        };
+        let (Some(p_sz), Some(p_list), Some(p_loc), Some(p_prop)) = (
+            GetProcAddress(hmod, PCSTR(b"CM_Get_Device_ID_List_SizeW\0".as_ptr())),
+            GetProcAddress(hmod, PCSTR(b"CM_Get_Device_ID_ListW\0".as_ptr())),
+            GetProcAddress(hmod, PCSTR(b"CM_Locate_DevNodeW\0".as_ptr())),
+            GetProcAddress(hmod, PCSTR(b"CM_Get_DevNode_PropertyW\0".as_ptr())),
+        ) else {
+            return map;
+        };
+        let get_size: GetListSizeFn = std::mem::transmute(p_sz);
+        let get_list: GetListFn = std::mem::transmute(p_list);
+        let locate: LocateFn = std::mem::transmute(p_loc);
+        let get_prop: GetPropFn = std::mem::transmute(p_prop);
+
+        let mut list_len: u32 = 0;
+        if get_size(
+            &mut list_len,
+            PCWSTR(enum_w.as_ptr()),
+            CM_GETIDLIST_FILTER_ENUMERATOR,
+        ) != 0
+            || list_len < 2
+        {
+            return map;
+        }
+        let mut buf = vec![0u16; list_len as usize];
+        if get_list(
+            PCWSTR(enum_w.as_ptr()),
+            buf.as_mut_ptr(),
+            list_len,
+            CM_GETIDLIST_FILTER_ENUMERATOR,
+        ) != 0
+        {
+            return map;
+        }
+
+        for slice in buf.split(|&c| c == 0) {
+            if slice.is_empty() {
+                continue;
+            }
+            let id_str = String::from_utf16_lossy(slice);
+            let upper = id_str.to_ascii_uppercase();
+            if !upper.contains("{0000111E-") && !upper.contains("DEV_") {
+                continue;
+            }
+            let Some(mac) = parse_bt_mac_from_instance_id(&id_str) else {
+                continue;
+            };
+            let id_w = to_wide(&id_str);
+            let mut devinst: u32 = 0;
+            if locate(&mut devinst, PCWSTR(id_w.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != 0 {
+                continue;
+            }
+            let mut prop_type: u32 = 0;
+            let mut val: u8 = 0;
+            let mut val_len: u32 = 1;
+            if get_prop(
+                devinst,
+                &DEVPKEY_BT_BATTERY_LEVEL,
+                &mut prop_type,
+                &mut val,
+                &mut val_len,
+                0,
+            ) == 0
+                && prop_type == DEVPROP_TYPE_BYTE
+                && val_len >= 1
+                && val <= 100
+            {
+                map.entry(mac).or_insert(val);
+            }
+        }
+    }
+    map
+}
+
+const KSPROPSETID_BT_AUDIO: GUID = GUID::from_u128(0x7fa06c40_b8f6_4c7e_8556_e8c33a12e54d);
+
+unsafe fn pwstr_to_string_and_free(ptr: PWSTR) -> String {
+    if ptr.0.is_null() {
+        return String::new();
+    }
+    let s = ptr.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(ptr.0 as *const c_void));
+    s
+}
+
+fn enumerate_bt_audio_topology_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return ids;
+        };
+        let Ok(coll) = enumerator.EnumAudioEndpoints(
+            eRender,
+            DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0),
+        ) else {
+            return ids;
+        };
+        let count = coll.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(dev) = coll.Item(i) else {
+                continue;
+            };
+            let Ok(topo): windows::core::Result<IDeviceTopology> = dev.Activate(CLSCTX_ALL, None)
+            else {
+                continue;
+            };
+            let Ok(conn) = topo.GetConnector(0) else {
+                continue;
+            };
+            let Ok(raw_id) = conn.GetDeviceIdConnectedTo() else {
+                continue;
+            };
+            let id_str = pwstr_to_string_and_free(raw_id);
+            if id_str.to_ascii_uppercase().contains("BTHENUM") {
+                ids.push(id_str);
+            }
+        }
+    }
+    ids
+}
+
+fn query_bt_audio_macs() -> HashSet<u64> {
+    let mut set = HashSet::new();
+    for id in enumerate_bt_audio_topology_ids() {
+        if let Some(mac) = parse_bt_mac_from_instance_id(&id) {
+            set.insert(mac);
+        }
+    }
+    set
+}
+
+pub fn set_bluetooth_audio_connected(address: u64, connect: bool) -> bool {
+    let mac_hex = format!("{address:012X}");
+    let mut any_ok = false;
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        for topo_id in enumerate_bt_audio_topology_ids() {
+            if !topo_id.to_ascii_uppercase().contains(&mac_hex) {
+                continue;
+            }
+            let topo_w = to_wide(&topo_id);
+            let Ok(dev) = enumerator.GetDevice(PCWSTR(topo_w.as_ptr())) else {
+                continue;
+            };
+            let Ok(ks): windows::core::Result<IKsControl> = dev.Activate(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let prop = KSIDENTIFIER {
+                Anonymous: KSIDENTIFIER_0 {
+                    Anonymous: KSIDENTIFIER_0_0 {
+                        Set: KSPROPSETID_BT_AUDIO,
+                        Id: if connect { 0 } else { 1 },
+                        Flags: KSPROPERTY_TYPE_GET,
+                    },
+                },
+            };
+            let mut bytes_ret: u32 = 0;
+            if ks
+                .KsProperty(
+                    &prop,
+                    size_of::<KSIDENTIFIER>() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes_ret,
+                )
+                .is_ok()
+            {
+                any_ok = true;
+            }
+        }
+    }
+    any_ok
+}
+
+pub fn list_bluetooth_devices() -> Vec<BluetoothDeviceEntry> {
+    let raw = enumerate_bt_raw_devices();
+    let batt_map = query_bluetooth_battery_map();
+    let audio_macs = query_bt_audio_macs();
+    let mut by_addr: HashMap<u64, BluetoothDeviceEntry> = HashMap::new();
+    for (addr, name, cod, connected) in raw {
+        if let Some(existing) = by_addr.get_mut(&addr) {
+            existing.connected |= connected;
+            continue;
+        }
+        let category = bt_category_from_cod(cod);
+        let audio_capable = audio_macs.contains(&addr) || category == BluetoothDeviceCategory::Audio;
+        let battery_pct = batt_map.get(&addr).copied();
+        by_addr.insert(
+            addr,
+            BluetoothDeviceEntry {
+                address: addr,
+                name,
+                connected,
+                category,
+                battery_pct,
+                audio_capable,
+            },
+        );
+    }
+    let mut out: Vec<BluetoothDeviceEntry> = by_addr.into_values().collect();
+    out.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.audio_capable.cmp(&a.audio_capable))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    out
+}
+
+pub fn query_bluetooth_summary_inline() -> (bool, String, usize) {
+    let on = query_bluetooth_enabled_inline();
+    if !on {
+        return (false, String::new(), 0);
+    }
+    let mut seen = HashSet::new();
+    let mut count = 0usize;
+    let mut first_name = String::new();
+    for (addr, name, _, connected) in enumerate_bt_raw_devices() {
+        if connected && seen.insert(addr) {
+            if first_name.is_empty() {
+                first_name = name;
+            }
+            count += 1;
+        }
+    }
+    (true, first_name, count)
+}
+
+pub fn open_location_settings() {
+    shell_open("ms-settings:privacy-location", "");
+}
+
+pub fn open_wifi_settings() {
+    shell_open("ms-settings:network-wifi", "");
+}
+
+pub fn open_bluetooth_settings() {
+    shell_open("ms-settings:bluetooth", "");
+}
+
 pub fn query_airplane_mode() -> bool {
     if AIRPLANE_IN_PLACE.load(Ordering::SeqCst) {
         return true;
@@ -1322,9 +1875,12 @@ pub fn query_snapshot_on_worker(
     bright: &mut CachedBrightness,
 ) -> SystemStatusSnapshot {
     let (mem_pct, mem_used, mem_total) = query_memory_stats();
+    let (bt_on, bt_name, bt_count) = query_bluetooth_summary_inline();
     SystemStatusSnapshot {
         wifi: query_wifi(),
-        bluetooth_on: query_bluetooth_enabled_inline(),
+        bluetooth_on: bt_on,
+        bluetooth_connected_name: bt_name,
+        bluetooth_connected_count: bt_count,
         airplane_mode: query_airplane_mode(),
         night_light_on: is_night_light_enabled(),
         hotspot_on: query_hotspot_inline(),
