@@ -2,6 +2,8 @@
 
 Lightweight native Rust replacements for the heaviest Windows 11 shell surfaces — Start Menu, Search, File Explorer, Taskbar, and flyouts — built with Win32, Direct2D/DirectWrite, and DWM backdrops.
 
+![Win-Lite desktop showing Tokyo Night Settings and Rust Taskbar with Lofi Radio](docs/screenshots/desktop-hero.jpg)
+
 ## Install (Recommended)
 
 1. Download **`WinLite-Setup-vX.Y.Z-x64.exe`** from the [GitHub Releases](https://github.com/Watchdogitsme/Win-lite/releases) page and run it.
@@ -25,6 +27,24 @@ Lightweight native Rust replacements for the heaviest Windows 11 shell surfaces 
 - **Rust Explorer** — Tabbed native File Explorer (`Win+E`) with dual-pane mode, native shell context menus, archive extract/compress, WSL browsing, and OLE drag-and-drop.
 - **Rust Taskbar** — Minimal taskbar with smooth Quick Settings, Notification Center, collapsible Calendar & Focus bar, system tray overflow with native app context menus, and multi-monitor support.
 - **Win-Lite Settings** — Central settings and theme studio (OLED Obsidian, Adaptive Liquid Glass, Mica, Linear Dark, Catppuccin, Tokyo Night, and Custom themes) synced across all apps.
+
+## Screenshots
+
+**Taskbar & Lofi Radio**
+
+![Rust Taskbar with Lofi Radio player](docs/screenshots/taskbar.png)
+
+| Start Menu & App Folders | Spotlight Search (`Alt+Space`) |
+| :---: | :---: |
+| ![Start Menu with pinned apps, All Apps, and folder support](docs/screenshots/start-menu.png) | ![Spotlight search bar](docs/screenshots/spotlight-bar.png)<br><br>![Spotlight search results](docs/screenshots/spotlight-search.png) |
+
+| Rust Explorer (Tabs & WSL) | Settings & Theme Studio |
+| :---: | :---: |
+| ![Rust Explorer with tabs and WSL browsing](docs/screenshots/explorer.png) | ![Win-Lite Settings appearance and theme presets](docs/screenshots/settings-themes.png) |
+
+**Task View & Virtual Desktops**
+
+![Task View overlay with window previews and virtual desktops](docs/screenshots/task-view.png)
 
 ## Shortcuts & Quick Usage
 
