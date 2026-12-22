@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.3/WinLite-v0.4.3-win64-portable.zip",
-      "hash": "439f03fdd498274d3e3dc2a4f5fb5bd75347601d49bacda66f94eb2bce7e1ef9",
+      "hash": "3ab982d768ff625f79fd91dadd0e179db91c15c188b3edbf777271da969ee11c",
       "extract_dir": "win-lite"
     }
   },
