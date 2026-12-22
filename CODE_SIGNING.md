@@ -47,13 +47,13 @@ Until Authenticode code signing is active for a given release (or while SmartScr
 
 ```powershell
 # 1. Verify GitHub Build Provenance Attestation (releases published after attestation CI setup)
-gh attestation verify .\WinLite-Setup-v0.4.2-x64.exe --owner Watchdogitsme
+gh attestation verify .\WinLite-Setup-v0.4.3-x64.exe --owner Watchdogitsme
 
 # 2. Verify SHA-256 checksum against SHA256SUMS.txt
-Get-FileHash .\WinLite-Setup-v0.4.2-x64.exe -Algorithm SHA256
+Get-FileHash .\WinLite-Setup-v0.4.3-x64.exe -Algorithm SHA256
 
 # 3. Verify Authenticode signature (locally signed or future signed releases)
-Get-AuthenticodeSignature .\WinLite-Setup-v0.4.2-x64.exe | Format-List Status, SignerCertificate
+Get-AuthenticodeSignature .\WinLite-Setup-v0.4.3-x64.exe | Format-List Status, SignerCertificate
 ```
 
 ## Optional Local Signing (`osslsigncode`)
@@ -62,7 +62,7 @@ Maintainers using their own code-signing certificate locally can sign builds via
 
 ```bash
 set -a; source .env; set +a
-bash scripts/package_release.sh 0.4.2
+bash scripts/package_release.sh 0.4.3
 ```
 
 When those variables are set, `scripts/package_release.sh` automatically signs all 4 inner executables before bundling them into `WinLite-Setup.exe`, signs the installer, packages the portable ZIP, and writes `SHA256SUMS.txt` last.
