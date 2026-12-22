@@ -1,0 +1,281 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number to build without the leading v (dry-run; skips publishing a Release)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-sign-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+            TAG="v${VERSION}"
+          else
+            VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' win-lite-installer/Cargo.toml | head -n 1)"
+            TAG="v${VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Release target: ${TAG} (version ${VERSION})"
+
+      - name: Check repository hygiene
+        run: bash scripts/check_public_hygiene.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --lib
+
+      - name: Check SignPath configuration
+        id: signpath_check
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          if [[ -n "$SIGNPATH_API_TOKEN" && -n "$SIGNPATH_ORGANIZATION_ID" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "SignPath signing enabled."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::SignPath secrets are not configured; release binaries will be unsigned."
+          fi
+
+      - name: Build inner Windows binaries
+        run: |
+          cargo zigbuild --release --target x86_64-pc-windows-gnu \
+            -p quicksearch -p rust-explorer -p rust-taskbar -p win-lite-settings
+          mkdir -p unsigned-inner
+          for exe in quicksearch.exe rust-explorer.exe rust-taskbar.exe win-lite-settings.exe; do
+            cp -f "target/x86_64-pc-windows-gnu/release/$exe" "unsigned-inner/$exe"
+          done
+          ls -lh unsigned-inner/
+
+      - name: Upload unsigned inner binaries artifact
+        id: upload-inner
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-inner-binaries
+          path: unsigned-inner/
+
+      - name: Sign inner binaries with SignPath
+        if: steps.signpath_check.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'win-lite' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INNER_ARTIFACT_CONFIG_SLUG || 'win-lite-binaries' }}
+          github-artifact-id: ${{ steps.upload-inner.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-inner
+
+      - name: Prepare inner payload directory
+        env:
+          SIGNPATH_ENABLED: ${{ steps.signpath_check.outputs.enabled }}
+        run: |
+          mkdir -p payload-bin
+          if [[ "$SIGNPATH_ENABLED" == "true" ]]; then
+            # Support either unpacked .exe files or a single .zip returned by SignPath.
+            if [[ -n "$(find signed-inner -maxdepth 2 -name '*.exe' -print -quit)" ]]; then
+              find signed-inner -maxdepth 2 -name '*.exe' -exec cp -f {} payload-bin/ \;
+            else
+              zfile="$(find signed-inner -maxdepth 2 -name '*.zip' -print -quit)"
+              if [[ -z "$zfile" ]]; then
+                echo "Error: SignPath output in signed-inner/ contained neither .exe nor .zip files." >&2
+                exit 1
+              fi
+              unzip -o -j "$zfile" '*.exe' -d payload-bin/
+            fi
+          else
+            cp -f unsigned-inner/*.exe payload-bin/
+          fi
+
+          for exe in quicksearch.exe rust-explorer.exe rust-taskbar.exe win-lite-settings.exe; do
+            if [[ ! -s "payload-bin/$exe" ]]; then
+              echo "Error: missing or empty inner binary payload-bin/$exe" >&2
+              exit 1
+            fi
+          done
+          ls -lh payload-bin/
+
+      - name: Build WinLite-Setup.exe bundling inner binaries
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          WINLITE_PAYLOAD_DIR="$PWD/payload-bin" \
+            cargo zigbuild --release --target x86_64-pc-windows-gnu -p win-lite-installer
+          mkdir -p unsigned-installer
+          cp -f target/x86_64-pc-windows-gnu/release/WinLite-Setup.exe \
+            "unsigned-installer/WinLite-Setup-v${VERSION}-x64.exe"
+          ls -lh unsigned-installer/
+
+      - name: Upload unsigned installer artifact
+        id: upload-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: unsigned-installer/
+
+      - name: Sign WinLite-Setup.exe with SignPath
+        if: steps.signpath_check.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'win-lite' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIG_SLUG || 'win-lite-installer' }}
+          github-artifact-id: ${{ steps.upload-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+
+      - name: Assemble release distribution and checksums
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SIGNPATH_ENABLED: ${{ steps.signpath_check.outputs.enabled }}
+        run: |
+          mkdir -p release-dist
+          SETUP_NAME="WinLite-Setup-v${VERSION}-x64.exe"
+          if [[ "$SIGNPATH_ENABLED" == "true" ]]; then
+            if [[ -n "$(find signed-installer -maxdepth 2 -name '*.exe' -print -quit)" ]]; then
+              exe_file="$(find signed-installer -maxdepth 2 -name '*.exe' -print -quit)"
+              cp -f "$exe_file" "release-dist/${SETUP_NAME}"
+            else
+              zfile="$(find signed-installer -maxdepth 2 -name '*.zip' -print -quit)"
+              if [[ -z "$zfile" ]]; then
+                echo "Error: SignPath output in signed-installer/ contained neither .exe nor .zip files." >&2
+                exit 1
+              fi
+              tmp_ex="$(mktemp -d)"
+              unzip -o -j "$zfile" '*.exe' -d "$tmp_ex"
+              exe_file="$(find "$tmp_ex" -maxdepth 1 -name '*.exe' -print -quit)"
+              if [[ -z "$exe_file" ]]; then
+                echo "Error: no .exe found inside SignPath zip $zfile" >&2
+                rm -rf "$tmp_ex"
+                exit 1
+              fi
+              cp -f "$exe_file" "release-dist/${SETUP_NAME}"
+              rm -rf "$tmp_ex"
+            fi
+          else
+            cp -f "unsigned-installer/${SETUP_NAME}" "release-dist/${SETUP_NAME}"
+          fi
+
+          if [[ ! -s "release-dist/${SETUP_NAME}" ]]; then
+            echo "Error: missing or empty release-dist/${SETUP_NAME}" >&2
+            exit 1
+          fi
+
+          STAGE="$(mktemp -d)"
+          mkdir -p "$STAGE/win-lite/bin" "$STAGE/win-lite/scripts" \
+            "$STAGE/win-lite/quicksearch/scripts" \
+            "$STAGE/win-lite/rust-explorer/scripts" \
+            "$STAGE/win-lite/rust-taskbar/scripts"
+          for exe in quicksearch.exe rust-explorer.exe rust-taskbar.exe win-lite-settings.exe; do
+            cp -f "payload-bin/$exe" "$STAGE/win-lite/bin/$exe"
+          done
+          cp -f scripts/install_all.ps1 "$STAGE/win-lite/scripts/"
+          cp -f quicksearch/scripts/integrate_windows.ps1 "$STAGE/win-lite/quicksearch/scripts/"
+          cp -f rust-explorer/scripts/set_default_explorer.ps1 "$STAGE/win-lite/rust-explorer/scripts/"
+          cp -f rust-taskbar/scripts/integrate_taskbar.ps1 "$STAGE/win-lite/rust-taskbar/scripts/"
+          cp -f README.md "$STAGE/win-lite/"
+          if [[ -f CODE_SIGNING.md ]]; then
+            cp -f CODE_SIGNING.md "$STAGE/win-lite/"
+          fi
+
+          PORTABLE_NAME="WinLite-v${VERSION}-win64-portable.zip"
+          (cd "$STAGE" && zip -r -9 "$GITHUB_WORKSPACE/release-dist/${PORTABLE_NAME}" win-lite >/dev/null)
+          rm -rf "$STAGE"
+
+          (cd release-dist && sha256sum "${SETUP_NAME}" "${PORTABLE_NAME}" > SHA256SUMS.txt)
+          ls -lh release-dist/
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Upload final release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-v${{ steps.meta.outputs.version }}
+          path: release-dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          SIGNPATH_ENABLED: ${{ steps.signpath_check.outputs.enabled }}
+        run: |
+          SETUP_NAME="WinLite-Setup-v${VERSION}-x64.exe"
+          PORTABLE_NAME="WinLite-v${VERSION}-win64-portable.zip"
+          if [[ "$SIGNPATH_ENABLED" == "true" ]]; then
+            SIGN_NOTE="All 5 executables (the installer and all 4 bundled apps) are Authenticode-signed by **SignPath Foundation** via [SignPath.io](https://signpath.io/)."
+          else
+            SIGN_NOTE="Unsigned CI build (SignPath secrets not yet configured). See [CODE_SIGNING.md](CODE_SIGNING.md) for verification and SmartScreen info."
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## Code Signing"
+            echo "$SIGN_NOTE"
+            echo ""
+            echo "## SHA-256 Checksums"
+            echo '```'
+            cat release-dist/SHA256SUMS.txt
+            echo '```'
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "release-dist/${SETUP_NAME}" \
+              "release-dist/${PORTABLE_NAME}" \
+              "release-dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "release-dist/${SETUP_NAME}" \
+              "release-dist/${PORTABLE_NAME}" \
+              "release-dist/SHA256SUMS.txt" \
+              --title "Win-Lite ${TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes
+          fi
+          rm -f "$NOTES_FILE"

@@ -40,6 +40,12 @@ Lightweight native Rust replacements for the heaviest Windows 11 shell surfaces 
 - **Non-destructive:** Never modifies Windows system files or `Winlogon\Shell`.
 - **Clean uninstall:** Automatically restores the native Windows taskbar, search box, and folder associations.
 
+## Code Signing & SmartScreen
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING.md](CODE_SIGNING.md) for the full signing policy, provenance details, and verification commands.
+
+> **Note:** Until SignPath Foundation signing is active for a release (or while SmartScreen reputation builds for a new certificate), Windows may show an *"Unknown publisher"* warning. Always verify downloads against `SHA256SUMS.txt` from the Releases page.
+
 <details>
 <summary>Building from source (Developers)</summary>
 

@@ -12,6 +12,17 @@ cd "$SUITE_DIR"
 echo "==> Building Win-Lite suite binaries..."
 bash "$SUITE_DIR/scripts/build_all.sh"
 
+LOCAL_SIGN=0
+if [[ -n "${SIGN_CERT_PFX:-}" || ( -n "${SIGN_CERT_FILE:-}" && -n "${SIGN_KEY_FILE:-}" ) ]]; then
+  LOCAL_SIGN=1
+  echo "==> Signing inner suite binaries locally before bundling..."
+  bash "$SUITE_DIR/scripts/sign_local.sh" \
+    "$BIN_DIR/quicksearch.exe" \
+    "$BIN_DIR/rust-explorer.exe" \
+    "$BIN_DIR/rust-taskbar.exe" \
+    "$BIN_DIR/win-lite-settings.exe"
+fi
+
 echo "==> Building self-contained WinLite-Setup.exe (v${VERSION})..."
 CARGO_TARGET_DIR="$TARGET_DIR" WINLITE_PAYLOAD_DIR="$BIN_DIR" \
   cargo zigbuild --release --target x86_64-pc-windows-gnu -p win-lite-installer
@@ -24,7 +35,13 @@ rm -f "$DIST_DIR/WinLite-Setup-v${VERSION}-x64.exe" \
 SETUP_SRC="$TARGET_DIR/x86_64-pc-windows-gnu/release/WinLite-Setup.exe"
 SETUP_OUT="$DIST_DIR/WinLite-Setup-v${VERSION}-x64.exe"
 cp -f "$SETUP_SRC" "$SETUP_OUT"
-cp -f "$SETUP_SRC" "$BIN_DIR/WinLite-Setup.exe"
+
+if [[ "$LOCAL_SIGN" -eq 1 ]]; then
+  echo "==> Signing WinLite-Setup-v${VERSION}-x64.exe locally..."
+  bash "$SUITE_DIR/scripts/sign_local.sh" "$SETUP_OUT"
+fi
+
+cp -f "$SETUP_OUT" "$BIN_DIR/WinLite-Setup.exe"
 
 echo "==> Packaging portable ZIP..."
 STAGE="$(mktemp -d)"
@@ -42,6 +59,9 @@ cp -f "$SUITE_DIR/quicksearch/scripts/integrate_windows.ps1" "$STAGE/win-lite/qu
 cp -f "$SUITE_DIR/rust-explorer/scripts/set_default_explorer.ps1" "$STAGE/win-lite/rust-explorer/scripts/"
 cp -f "$SUITE_DIR/rust-taskbar/scripts/integrate_taskbar.ps1" "$STAGE/win-lite/rust-taskbar/scripts/"
 cp -f "$SUITE_DIR/README.md" "$STAGE/win-lite/"
+if [[ -f "$SUITE_DIR/CODE_SIGNING.md" ]]; then
+  cp -f "$SUITE_DIR/CODE_SIGNING.md" "$STAGE/win-lite/"
+fi
 
 PORTABLE_OUT="$DIST_DIR/WinLite-v${VERSION}-win64-portable.zip"
 (cd "$STAGE" && zip -r -9 "$PORTABLE_OUT" win-lite >/dev/null)

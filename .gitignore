@@ -2,6 +2,7 @@
 .env
 .env.*
 *.env
+!.env.example
 
 # Rust build outputs
 target/
@@ -25,3 +26,11 @@ desktop.ini
 HANDOFF.md
 *.reg
 *.bak
+
+# Code signing keys & certificates
+*.pfx
+*.p12
+*.pem
+*.key
+*.cer
+*.crt

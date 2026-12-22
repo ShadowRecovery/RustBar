@@ -17,7 +17,7 @@ fail() {
 }
 
 # 1. Forbidden tracked filenames
-FORBIDDEN_FILES="$(git ls-files | grep -E '(^|/)(\.env(\..+)?|[^/]+\.env|HANDOFF\.md)$|\.(pem|key|p12|reg|exe|dll|pdb|res|bak)$' | grep -vE '(^|/)\.env\.example$' || true)"
+FORBIDDEN_FILES="$(git ls-files | grep -E '(^|/)(\.env(\..+)?|[^/]+\.env|HANDOFF\.md)$|\.(pfx|pem|key|p12|reg|exe|dll|pdb|res|bak)$' | grep -vE '(^|/)\.env\.example$' || true)"
 if [[ -n "$FORBIDDEN_FILES" ]]; then
   fail "Forbidden tracked files detected:"
   echo "$FORBIDDEN_FILES" >&2
