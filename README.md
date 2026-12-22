@@ -42,9 +42,9 @@ Lightweight native Rust replacements for the heaviest Windows 11 shell surfaces 
 
 ## Code Signing & SmartScreen
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING.md](CODE_SIGNING.md) for the full signing policy, provenance details, and verification commands.
+Release binaries are currently **unsigned** while the project builds community adoption, so Windows Defender SmartScreen may display an *"Unknown publisher"* warning (click **More info → Run anyway** only after verifying your download).
 
-> **Note:** Until SignPath Foundation signing is active for a release (or while SmartScreen reputation builds for a new certificate), Windows may show an *"Unknown publisher"* warning. Always verify downloads against `SHA256SUMS.txt` from the Releases page.
+All releases are compiled strictly from this public repository on GitHub-hosted runners and include `SHA256SUMS.txt` plus **GitHub Build Provenance Attestations** (SLSA / Sigstore, starting with the next release after workflow setup). See [CODE_SIGNING.md](CODE_SIGNING.md) for verification commands (`gh attestation verify` and `Get-FileHash`), build provenance details, and our code-signing roadmap.
 
 <details>
 <summary>Building from source (Developers)</summary>

@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-sign-release:
@@ -236,6 +238,13 @@ jobs:
           name: release-v${{ steps.meta.outputs.version }}
           path: release-dist/
 
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-dist/WinLite-Setup-v${{ steps.meta.outputs.version }}-x64.exe
+            release-dist/WinLite-v${{ steps.meta.outputs.version }}-win64-portable.zip
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -249,7 +258,7 @@ jobs:
           if [[ "$SIGNPATH_ENABLED" == "true" ]]; then
             SIGN_NOTE="All 5 executables (the installer and all 4 bundled apps) are Authenticode-signed by **SignPath Foundation** via [SignPath.io](https://signpath.io/)."
           else
-            SIGN_NOTE="Unsigned CI build (SignPath secrets not yet configured). See [CODE_SIGNING.md](CODE_SIGNING.md) for verification and SmartScreen info."
+            SIGN_NOTE="Unsigned CI build with GitHub Build Provenance Attestations (SLSA/Sigstore). Verify with \`gh attestation verify ${SETUP_NAME} --owner Watchdogitsme\` or compare against \`SHA256SUMS.txt\`. See [CODE_SIGNING.md](CODE_SIGNING.md) for SmartScreen and verification details."
           fi
 
           NOTES_FILE="$(mktemp)"

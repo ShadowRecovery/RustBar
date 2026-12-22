@@ -1,0 +1,44 @@
+{
+  "version": "0.4.2",
+  "description": "Lightweight native Rust replacements for Windows 11 Start Menu, Search, File Explorer, and Taskbar.",
+  "homepage": "https://github.com/Watchdogitsme/Win-lite",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.2/WinLite-v0.4.2-win64-portable.zip",
+      "hash": "aefe2a794ebd557162699701900514f93babcc60a87c8aae6beb1451351490c0",
+      "extract_dir": "win-lite"
+    }
+  },
+  "bin": [
+    "bin\\quicksearch.exe",
+    "bin\\rust-explorer.exe",
+    "bin\\rust-taskbar.exe",
+    "bin\\win-lite-settings.exe"
+  ],
+  "shortcuts": [
+    [
+      "bin\\win-lite-settings.exe",
+      "Win-Lite Settings"
+    ],
+    [
+      "bin\\rust-explorer.exe",
+      "Rust Explorer"
+    ]
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v$version/WinLite-v$version-win64-portable.zip",
+        "hash": {
+          "url": "$baseurl/SHA256SUMS.txt"
+        }
+      }
+    }
+  },
+  "notes": [
+    "Run scripts\\install_all.ps1 for optional HKCU Windows shell integration (no admin required).",
+    "Run scripts\\install_all.ps1 -Restore to revert to stock Windows defaults."
+  ]
+}
