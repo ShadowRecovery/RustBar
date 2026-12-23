@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
 
 PackageIdentifier: Watchdogitsme.WinLite
-PackageVersion: 0.4.4
+PackageVersion: 0.4.5
 InstallerType: exe
 Scope: user
 UpgradeBehavior: install
@@ -12,17 +12,17 @@ InstallerSwitches:
 AppsAndFeaturesEntries:
   - DisplayName: Win-Lite
     Publisher: Win-Lite
-    DisplayVersion: 0.4.4
+    DisplayVersion: 0.4.5
     InstallerType: exe
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.4/WinLite-Setup-v0.4.4-x64.exe
-    InstallerSha256: 54D546B508BC652530BC78E3E74FF839E598C7533FC7995C91FBD51DC40CBD2C
+    InstallerUrl: https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.5/WinLite-Setup-v0.4.5-x64.exe
+    InstallerSha256: 57919F9A79E5B62DF7407F3194322482CCA8AC1BB38D765B9F1EC35DE9EF169F
   - Architecture: x86
-    InstallerUrl: https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.4/WinLite-Setup-v0.4.4-x86.exe
-    InstallerSha256: F87AB3285671EC204EEB1FE352F5421BA122859ED543419A62CB1C5BC0B21F72
+    InstallerUrl: https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.5/WinLite-Setup-v0.4.5-x86.exe
+    InstallerSha256: C39A2C08C6CA6AB69F34B479CE930BF5A7B3A83CBEF92C059D0290637BFD53E2
   - Architecture: arm64
-    InstallerUrl: https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.4/WinLite-Setup-v0.4.4-arm64.exe
-    InstallerSha256: 2BC9E715BB0B673533574FD32ED94D6DC1A518FEDE2EBFC62788298605D74683
+    InstallerUrl: https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.5/WinLite-Setup-v0.4.5-arm64.exe
+    InstallerSha256: 130BFE0C396BD637FB8E2ED80F26296DBB2A26814F7F9329ABA5706FC0A35543
 ManifestType: installer
 ManifestVersion: 1.9.0
