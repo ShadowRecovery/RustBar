@@ -101,9 +101,7 @@ impl MenuPalette {
         let eff_mode = preset.effective_mode(system_mode);
         let meta = preset.meta();
         let accent_src = match preset {
-            ThemePreset::AdaptiveLiquidGlass
-            | ThemePreset::OriginalFluentMica
-            | ThemePreset::VisionFrostedGlass => base_accent,
+            ThemePreset::Default | ThemePreset::VisionFrostedGlass => base_accent,
             ThemePreset::Custom => cached_custom_theme().resolved_accent(base_accent),
             _ => meta.swatch_accent,
         };
@@ -225,32 +223,32 @@ impl MenuPalette {
                     },
                 }
             }
-            (ThemePreset::AdaptiveLiquidGlass, ThemeMode::Dark) => Self {
-                bg_top: Rgba::hex_alpha(0x101624, 0.48),
-                bg_bot: Rgba::hex_alpha(0x090D16, 0.58),
-                sheen_top: Rgba::rgb_u8(255, 255, 255, 0.14),
-                rim_top: Rgba::rgb_u8(255, 255, 255, 0.46),
-                rim_mid: Rgba::rgb_u8(255, 255, 255, 0.16),
-                rim_bot: Rgba::rgb_u8(255, 255, 255, 0.06),
-                hover: Rgba::rgb_u8(255, 255, 255, 0.14),
-                separator: Rgba::rgb_u8(255, 255, 255, 0.14),
-                text: Rgba::rgb_u8(246, 249, 255, 0.98),
-                muted: Rgba::rgb_u8(192, 202, 222, 0.86),
+            (ThemePreset::Default, ThemeMode::Dark) => Self {
+                bg_top: Rgba::hex_alpha(0x2C2C2C, 0.96),
+                bg_bot: Rgba::hex_alpha(0x252525, 0.98),
+                sheen_top: Rgba::rgb_u8(255, 255, 255, 0.0),
+                rim_top: Rgba::rgb_u8(255, 255, 255, 0.10),
+                rim_mid: Rgba::rgb_u8(255, 255, 255, 0.10),
+                rim_bot: Rgba::rgb_u8(255, 255, 255, 0.10),
+                hover: Rgba::rgb_u8(255, 255, 255, 0.09),
+                separator: Rgba::rgb_u8(255, 255, 255, 0.10),
+                text: Rgba::hex_alpha(0xF5F5F5, 0.98),
+                muted: Rgba::hex_alpha(0xC2C2C2, 0.88),
                 accent,
                 danger: Rgba::hex_alpha(0xFCA5A5, 0.98),
                 danger_hover: Rgba::hex_alpha(0xEF4444, 0.24),
             },
-            (ThemePreset::AdaptiveLiquidGlass, ThemeMode::Light) => Self {
-                bg_top: Rgba::hex_alpha(0xFFFFFF, 0.56),
-                bg_bot: Rgba::hex_alpha(0xEDF2FA, 0.66),
-                sheen_top: Rgba::hex_alpha(0xFFFFFF, 0.48),
-                rim_top: Rgba::hex_alpha(0xFFFFFF, 0.88),
-                rim_mid: Rgba::hex_alpha(0xFFFFFF, 0.46),
-                rim_bot: Rgba::hex_alpha(0x141C2B, 0.14),
-                hover: Rgba::hex_alpha(0x141C2B, 0.10),
-                separator: Rgba::hex_alpha(0x141C2B, 0.14),
-                text: Rgba::hex_alpha(0x141C2B, 0.97),
-                muted: Rgba::hex_alpha(0x475569, 0.88),
+            (ThemePreset::Default, ThemeMode::Light) => Self {
+                bg_top: Rgba::hex_alpha(0xF9F9F9, 0.96),
+                bg_bot: Rgba::hex_alpha(0xF3F3F3, 0.98),
+                sheen_top: Rgba::rgb_u8(255, 255, 255, 0.0),
+                rim_top: Rgba::rgb_u8(0, 0, 0, 0.10),
+                rim_mid: Rgba::rgb_u8(0, 0, 0, 0.10),
+                rim_bot: Rgba::rgb_u8(0, 0, 0, 0.10),
+                hover: Rgba::rgb_u8(0, 0, 0, 0.06),
+                separator: Rgba::rgb_u8(0, 0, 0, 0.10),
+                text: Rgba::hex_alpha(0x1A1A1A, 0.97),
+                muted: Rgba::hex_alpha(0x5C5C5C, 0.88),
                 accent,
                 danger: Rgba::hex_alpha(0xDC2626, 0.98),
                 danger_hover: Rgba::hex_alpha(0xDC2626, 0.12),

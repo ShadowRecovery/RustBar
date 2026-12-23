@@ -465,6 +465,7 @@ struct BarState {
     shellhook_msg: u32,
     winlite_theme_msg: u32,
     winlite_config_msg: u32,
+    winlite_lang_msg: u32,
 }
 
 unsafe impl Send for BarState {}
@@ -576,6 +577,7 @@ fn bar_lock() -> &'static Mutex<BarState> {
             shellhook_msg: 0,
             winlite_theme_msg: 0,
             winlite_config_msg: 0,
+            winlite_lang_msg: 0,
         })
     })
 }
@@ -2293,6 +2295,12 @@ pub fn run_taskbar() {
         unsafe { RegisterWindowMessageW(PCWSTR(to_wide(WINLITE_THEME_BROADCAST_MSG).as_ptr())) };
     let winlite_config_msg =
         unsafe { RegisterWindowMessageW(PCWSTR(to_wide(WINLITE_CONFIG_BROADCAST_MSG).as_ptr())) };
+    let winlite_lang_msg = unsafe {
+        RegisterWindowMessageW(PCWSTR(
+            to_wide(win_lite_core::i18n::WINLITE_LANG_BROADCAST_MSG).as_ptr(),
+        ))
+    };
+    win_lite_core::i18n::init_language();
 
     let (init_time, init_date) = current_clock_strings(cfg.use_24h_clock, cfg.show_clock_seconds);
 
@@ -2315,6 +2323,7 @@ pub fn run_taskbar() {
         g.shellhook_msg = shellhook_msg;
         g.winlite_theme_msg = winlite_theme_msg;
         g.winlite_config_msg = winlite_config_msg;
+        g.winlite_lang_msg = winlite_lang_msg;
     }
 
     apply_acrylic_backdrop(
@@ -2392,6 +2401,9 @@ pub fn run_taskbar() {
         t.shutdown();
     }
     ensure_native_taskbars_restored();
+    bar_lock().lock().renderer = None;
+    crate::flyouts::shutdown_renderers();
+    win_lite_core::d2d::shutdown_shared_factories();
 }
 
 fn draw_app_item(
@@ -3209,13 +3221,13 @@ fn show_winx_menu(hwnd: HWND, pos: TaskbarPosition) {
     let cfg = bar_lock().lock().cfg.clone();
     let items = [
         MenuItem::action(IDM_WINX_BASE + 1, "Terminal").with_glyph("\u{E756}"),
-        MenuItem::action(IDM_WINX_BASE + 2, "Task Manager").with_glyph("\u{E9D9}"),
+        MenuItem::action(IDM_WINX_BASE + 2, &win_lite_core::i18n::tr("tb.task_manager", "Task Manager")).with_glyph("\u{E9D9}"),
         MenuItem::action(IDM_WINX_BASE + 4, "Rust Explorer").with_glyph("\u{E8B7}"),
         MenuItem::action(IDM_WINX_BASE + 8, "Run")
             .with_glyph("\u{E75B}")
             .with_shortcut("Win+R"),
         MenuItem::separator(),
-        MenuItem::action(IDM_WINX_BASE + 14, "Win-Lite Settings").with_glyph("\u{E713}"),
+        MenuItem::action(IDM_WINX_BASE + 14, &win_lite_core::i18n::tr("tb.settings", "Win-Lite Settings")).with_glyph("\u{E713}"),
         MenuItem::action(IDM_WINX_BASE + 3, "Windows Settings").with_glyph("\u{E713}"),
         MenuItem::separator(),
         MenuItem::action(IDM_WINX_BASE + 9, "Lock").with_glyph("\u{E72E}"),
@@ -3272,15 +3284,15 @@ fn show_winx_menu(hwnd: HWND, pos: TaskbarPosition) {
 fn show_bar_context_menu(hwnd: HWND) {
     let cfg = bar_lock().lock().cfg.clone();
     let items = [
-        MenuItem::action(IDM_BAR_BASE + 1, "Task Manager").with_glyph("\u{E9D9}"),
+        MenuItem::action(IDM_BAR_BASE + 1, &win_lite_core::i18n::tr("tb.task_manager", "Task Manager")).with_glyph("\u{E9D9}"),
         MenuItem::action(IDM_BAR_BASE + 9, "Music player")
             .with_glyph("\u{E8D6}")
             .with_checked(cfg.show_media_player),
-        MenuItem::action(IDM_BAR_BASE + 10, "Auto-hide taskbar")
+        MenuItem::action(IDM_BAR_BASE + 10, &win_lite_core::i18n::tr("tb.auto_hide", "Auto-hide taskbar"))
             .with_glyph("\u{E740}")
             .with_checked(cfg.auto_hide),
         MenuItem::separator(),
-        MenuItem::action(IDM_BAR_BASE + 8, "Taskbar settings").with_glyph("\u{E713}"),
+        MenuItem::action(IDM_BAR_BASE + 8, &win_lite_core::i18n::tr("tb.settings", "Taskbar settings")).with_glyph("\u{E713}"),
     ];
     let Some(cmd) = show_tb_menu(hwnd, cfg.position, &items) else {
         return;
@@ -3779,18 +3791,25 @@ unsafe extern "system" fn bar_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let (tb_created, shell_msg, theme_msg, config_msg) = {
+    let (tb_created, shell_msg, theme_msg, config_msg, lang_msg) = {
         let g = bar_lock().lock();
         (
             g.taskbar_created_msg,
             g.shellhook_msg,
             g.winlite_theme_msg,
             g.winlite_config_msg,
+            g.winlite_lang_msg,
         )
     };
 
     if theme_msg != 0 && msg == theme_msg {
         handle_flyout_command(hwnd, CMD_THEME_CHANGED);
+        return LRESULT(0);
+    }
+
+    if lang_msg != 0 && msg == lang_msg {
+        win_lite_core::i18n::reload_language();
+        let _ = unsafe { InvalidateRect(hwnd, None, false) };
         return LRESULT(0);
     }
 

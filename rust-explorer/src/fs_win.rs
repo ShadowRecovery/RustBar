@@ -1,7 +1,8 @@
 use parking_lot::Mutex;
 pub use rust_explorer::model::IconPixels;
 use rust_explorer::model::{
-    format_unix_timestamp, friendly_type_label, DriveInfo, FileEntry,
+    format_ps_set_location_arg, format_unix_timestamp, format_wt_dir_arg, friendly_type_label,
+    DriveInfo, FileEntry,
 };
 use rust_explorer::nav::{
     is_same_parent, is_self_or_descendant, is_wsl_root, maybe_extended_path, same_drive,
@@ -40,8 +41,8 @@ use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData, COPYDATASTRUCT,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData, COPYDATASTRUCT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -89,6 +90,8 @@ pub struct OpDonePayload {
     pub select_path: Option<String>,
     pub enter_rename: bool,
     pub undo_records: Vec<UndoRecord>,
+    pub redo_records: Vec<UndoRecord>,
+    pub undo_keep_redo: Vec<UndoRecord>,
 }
 
 pub fn load_embedded_icon(size: i32) -> HICON {
@@ -405,6 +408,49 @@ pub fn read_dir_entries(path: &str, show_hidden: bool) -> Result<Vec<FileEntry>,
     Ok(out)
 }
 
+/// Returns `true` only for file extensions that carry unique per-file shell thumbnails/icons.
+/// All other files (source code, text, archives, etc.) and folders share a single cached icon per
+/// extension/size to avoid redundant `IShellItemImageFactory` allocations and WIC codec overhead.
+pub fn should_use_per_file_thumbnail(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "bmp"
+            | "gif"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "svg"
+            | "psd"
+            | "raw"
+            | "cr2"
+            | "nef"
+            | "arw"
+            | "dng"
+            | "mp4"
+            | "mkv"
+            | "mov"
+            | "avi"
+            | "wmv"
+            | "webm"
+            | "m4v"
+            | "flv"
+            | "ts"
+            | "pdf"
+            | "exe"
+            | "lnk"
+            | "url"
+            | "appx"
+            | "msix"
+    )
+}
+
 enum IconJob {
     DirFolder,
     Computer,
@@ -430,6 +476,7 @@ struct IconRequest {
 
 struct IconMap {
     icons: BoundedLruCache<String, Option<Arc<IconPixels>>>,
+    thumbs: BoundedLruCache<String, Option<Arc<IconPixels>>>,
     pending: HashSet<String>,
 }
 
@@ -443,7 +490,8 @@ pub struct AsyncIconStore {
 impl AsyncIconStore {
     pub fn new(notify_hwnd: HWND, notify_msg: u32) -> Self {
         let map = Arc::new(Mutex::new(IconMap {
-            icons: BoundedLruCache::new(320),
+            icons: BoundedLruCache::new(128),
+            thumbs: BoundedLruCache::new(64),
             pending: HashSet::new(),
         }));
         let (tx, rx) = mpsc::channel::<IconRequest>();
@@ -465,12 +513,25 @@ impl AsyncIconStore {
 
                 for item in batch {
                     let pixels = match &item.job {
-                        IconJob::DirFolder => extract_shfi_pixels(
-                            "folder",
-                            FILE_ATTRIBUTE_DIRECTORY.0,
-                            true,
-                            item.size >= 28,
-                        ),
+                        IconJob::DirFolder => {
+                            if item.size > 32 {
+                                extract_via_shell_item("C:\\Windows", item.size).or_else(|| {
+                                    extract_shfi_pixels(
+                                        "folder",
+                                        FILE_ATTRIBUTE_DIRECTORY.0,
+                                        true,
+                                        true,
+                                    )
+                                })
+                            } else {
+                                extract_shfi_pixels(
+                                    "folder",
+                                    FILE_ATTRIBUTE_DIRECTORY.0,
+                                    true,
+                                    item.size >= 28,
+                                )
+                            }
+                        }
                         IconJob::Computer => extract_shfi_pixels(
                             "C:\\Windows\\System32\\imageres.dll",
                             FILE_ATTRIBUTE_NORMAL.0,
@@ -479,12 +540,32 @@ impl AsyncIconStore {
                         ),
                         IconJob::Entry { path, ext, is_dir } => {
                             if *is_dir {
-                                extract_shfi_pixels(
-                                    "folder",
-                                    FILE_ATTRIBUTE_DIRECTORY.0,
-                                    true,
-                                    item.size >= 28,
-                                )
+                                if item.size > 32 {
+                                    extract_via_shell_item("C:\\Windows", item.size).or_else(|| {
+                                        extract_shfi_pixels(
+                                            "folder",
+                                            FILE_ATTRIBUTE_DIRECTORY.0,
+                                            true,
+                                            true,
+                                        )
+                                    })
+                                } else {
+                                    extract_shfi_pixels(
+                                        "folder",
+                                        FILE_ATTRIBUTE_DIRECTORY.0,
+                                        true,
+                                        item.size >= 28,
+                                    )
+                                }
+                            } else if !path.is_empty() && item.size > 32 {
+                                extract_via_shell_item(path, item.size).or_else(|| {
+                                    let dummy = if ext.is_empty() {
+                                        "file".to_string()
+                                    } else {
+                                        format!("file.{ext}")
+                                    };
+                                    extract_shfi_pixels(&dummy, FILE_ATTRIBUTE_NORMAL.0, true, true)
+                                })
                             } else if !path.is_empty()
                                 && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url")
                             {
@@ -569,7 +650,11 @@ impl AsyncIconStore {
 
                     let mut g = worker_map.lock();
                     g.pending.remove(&item.key);
-                    g.icons.insert(item.key, pixels);
+                    if item.key.starts_with("thumb:") {
+                        g.thumbs.insert(item.key, pixels);
+                    } else {
+                        g.icons.insert(item.key, pixels);
+                    }
                 }
 
                 if !worker_repaint.swap(true, Ordering::SeqCst) {
@@ -594,7 +679,12 @@ impl AsyncIconStore {
 
     fn get_or_send(&self, key: String, size: i32, job: IconJob) -> Option<(String, Arc<IconPixels>)> {
         let mut g = self.map.lock();
-        if let Some(cached) = g.icons.get(&key) {
+        let cached = if key.starts_with("thumb:") {
+            g.thumbs.get(&key)
+        } else {
+            g.icons.get(&key)
+        };
+        if let Some(cached) = cached {
             return cached.as_ref().map(|px| (key, Arc::clone(px)));
         }
         if g.pending.insert(key.clone()) {
@@ -632,11 +722,26 @@ impl AsyncIconStore {
         if entry.path.starts_with("\\\\") {
             return self.get_or_queue_entry(entry, size.min(48));
         }
+        if entry.is_dir {
+            return self.get_or_queue_folder(size);
+        }
+        if !should_use_per_file_thumbnail(&entry.extension) {
+            if size <= 32 {
+                return self.get_or_queue_entry(entry, size);
+            }
+            let key = format!("ext:{}@{size}", entry.extension);
+            let job = IconJob::Entry {
+                path: entry.path.clone(),
+                ext: entry.extension.clone(),
+                is_dir: false,
+            };
+            return self.get_or_send(key, size, job);
+        }
         let key = format!("thumb:{}@{size}", entry.path.to_ascii_lowercase());
         let job = IconJob::Thumbnail {
             path: entry.path.clone(),
             ext: entry.extension.clone(),
-            is_dir: entry.is_dir,
+            is_dir: false,
         };
         self.get_or_send(key, size, job)
     }
@@ -663,13 +768,14 @@ impl AsyncIconStore {
 
     pub fn evict_thumbnails(&self) {
         let mut g = self.map.lock();
-        g.icons.retain(|k, _| !k.starts_with("thumb:"));
+        g.thumbs.clear();
         g.pending.retain(|k| !k.starts_with("thumb:"));
     }
 
     pub fn clear(&self) {
         let mut g = self.map.lock();
         g.icons.clear();
+        g.thumbs.clear();
         g.pending.clear();
     }
 }
@@ -727,6 +833,33 @@ unsafe fn hicon_to_pbgra(hicon: HICON) -> Option<IconPixels> {
         let _ = DeleteObject(ii.hbmMask);
     }
     res
+}
+
+/// Reads UTF-16 text (`CF_UNICODETEXT`) from the Windows clipboard.
+pub fn read_text_from_clipboard(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_ID) {
+            if !handle.is_invalid() {
+                let hglobal = HGLOBAL(handle.0);
+                let ptr = GlobalLock(hglobal) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < 65_536 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    out = Some(String::from_utf16_lossy(slice));
+                    let _ = GlobalUnlock(hglobal);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
 }
 
 /// Copies UTF-16 text to the clipboard.
@@ -806,6 +939,24 @@ pub fn clipboard_set_files(hwnd: HWND, paths: &[String], is_cut: bool) -> Result
         let _ = CloseClipboard();
     }
     Ok(())
+}
+
+/// Lock-free check for whether the clipboard currently holds file drop data (`CF_HDROP`).
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+}
+
+/// Empties the Windows Recycle Bin using the standard confirmation UI.
+/// Returns `Ok(true)` if emptied, `Ok(false)` if already empty or cancelled.
+pub fn empty_recycle_bin(hwnd: HWND) -> Result<bool, String> {
+    use windows::Win32::Foundation::E_UNEXPECTED;
+    use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
+    let hr = unsafe { SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0) };
+    match hr {
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == E_UNEXPECTED => Ok(false),
+        Err(e) => Err(format!("Empty Recycle Bin failed: {e}")),
+    }
 }
 
 /// Reads `CF_HDROP` + `Preferred DropEffect` from the Windows clipboard.
@@ -1012,10 +1163,10 @@ pub fn open_terminal(hwnd: HWND, dir: &str) {
         .map(|l| PathBuf::from(l).join("Microsoft\\WindowsApps\\wt.exe"))
         .ok();
     if wt_path.as_ref().map(|p| p.exists()).unwrap_or(false) {
-        let args = format!("-d \"{dir}\"");
+        let args = format_wt_dir_arg(dir);
         shell_open(hwnd, "wt.exe", Some(&args));
     } else {
-        let args = format!("-NoExit -Command Set-Location -LiteralPath '{dir}'");
+        let args = format_ps_set_location_arg(dir);
         shell_open(hwnd, "powershell.exe", Some(&args));
     }
 }

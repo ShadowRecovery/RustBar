@@ -545,9 +545,23 @@ pub fn launch_app(target: &str, args: &str, cfg: &Config) {
         return;
     }
     let low = trimmed.to_ascii_lowercase();
-    if low == "explorer.exe" || low.ends_with("\\explorer.exe") {
+    if low == "explorer.exe"
+        || low.ends_with("\\explorer.exe")
+        || low == "rust-explorer.exe"
+        || low.ends_with("\\rust-explorer.exe")
+    {
         if let Some(exp) = cfg.resolved_rust_explorer() {
             shell_open(&exp, args);
+            return;
+        }
+    }
+    if low == "win-lite-settings.exe" || low.ends_with("\\win-lite-settings.exe") {
+        if let Some(sibling) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("win-lite-settings.exe")))
+            .filter(|p| p.is_file())
+        {
+            shell_open(&sibling.to_string_lossy(), args);
             return;
         }
     }

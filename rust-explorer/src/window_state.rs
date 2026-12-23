@@ -216,7 +216,7 @@ mod tests {
         let raw = r#"{"left":100,"top":120,"width":900,"height":600,"maximized":false}"#;
         let decoded = WindowState::from_json(raw).expect("valid json without zoom/theme");
         assert_eq!(decoded.zoom_scale, 1.0);
-        assert_eq!(decoded.theme, ThemePreset::AdaptiveLiquidGlass);
+        assert_eq!(decoded.theme, ThemePreset::Default);
         assert_eq!(decoded.width, 900);
         assert!(!decoded.maximized);
     }

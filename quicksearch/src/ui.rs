@@ -257,6 +257,7 @@ static HOOK_WIN_E: AtomicBool = AtomicBool::new(true);
 static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static WINLITE_THEME_MSG: AtomicU32 = AtomicU32::new(0);
+static WINLITE_LANG_MSG: AtomicU32 = AtomicU32::new(0);
 static WINLITE_CONFIG_MSG: AtomicU32 = AtomicU32::new(0);
 static STOP_BG_WORKERS: AtomicBool = AtomicBool::new(false);
 static PANEL_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -476,6 +477,9 @@ pub fn run_gui(
         TASKBAR_CREATED_MSG.store(RegisterWindowMessageW(PCWSTR(tc_w.as_ptr())), Ordering::Relaxed);
         let tm_w = to_wide(WINLITE_THEME_BROADCAST_MSG);
         WINLITE_THEME_MSG.store(RegisterWindowMessageW(PCWSTR(tm_w.as_ptr())), Ordering::Relaxed);
+        let lm_w = to_wide(win_lite_core::i18n::WINLITE_LANG_BROADCAST_MSG);
+        WINLITE_LANG_MSG.store(RegisterWindowMessageW(PCWSTR(lm_w.as_ptr())), Ordering::Relaxed);
+        win_lite_core::i18n::init_language();
         let cm_w = to_wide(WINLITE_CONFIG_BROADCAST_MSG);
         WINLITE_CONFIG_MSG.store(RegisterWindowMessageW(PCWSTR(cm_w.as_ptr())), Ordering::Relaxed);
         apply_acrylic_glass(
@@ -622,6 +626,7 @@ pub fn run_gui(
     D2D.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    win_lite_core::d2d::shutdown_shared_factories();
     Ok(())
 }
 
@@ -3574,6 +3579,9 @@ unsafe extern "system" fn wnd_proc(
             if tray_raw != 0 {
                 let _ = DestroyIcon(HICON(tray_raw as *mut _));
             }
+            D2D.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -3581,6 +3589,12 @@ unsafe extern "system" fn wnd_proc(
             let tm = WINLITE_THEME_MSG.load(Ordering::Relaxed);
             if tm != 0 && msg == tm {
                 sync_live_theme(hwnd, None);
+                return LRESULT(0);
+            }
+            let lm = WINLITE_LANG_MSG.load(Ordering::Relaxed);
+            if lm != 0 && msg == lm {
+                win_lite_core::i18n::reload_language();
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
             let cm = WINLITE_CONFIG_MSG.load(Ordering::Relaxed);
@@ -3698,7 +3712,7 @@ unsafe fn show_options_menu(hwnd: HWND, from_tray: bool) {
             MenuItem::action(MENU_DOWNLOADS, "Downloads").with_glyph("\u{E896}"),
             MenuItem::action(MENU_DOCUMENTS, "Documents").with_glyph("\u{E8A5}"),
             MenuItem::separator(),
-            MenuItem::action(MENU_SETTINGS, "Win-Lite Settings").with_glyph("\u{E713}"),
+            MenuItem::action(MENU_SETTINGS, &win_lite_core::i18n::tr("tb.settings", "Win-Lite Settings")).with_glyph("\u{E713}"),
         ];
         show_qs_menu(hwnd, pt, MenuAlign::BottomRight, &items, false);
         return;
@@ -3716,7 +3730,7 @@ unsafe fn show_options_menu(hwnd: HWND, from_tray: bool) {
             .with_glyph("\u{E721}")
             .with_shortcut(hotkey),
         MenuItem::separator(),
-        MenuItem::action(MENU_SETTINGS, "Win-Lite Settings").with_glyph("\u{E713}"),
+        MenuItem::action(MENU_SETTINGS, &win_lite_core::i18n::tr("tb.settings", "Win-Lite Settings")).with_glyph("\u{E713}"),
     ];
 
     show_qs_menu(hwnd, pt, MenuAlign::BottomRight, &items, from_tray);
@@ -4385,7 +4399,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                         false,
                     );
                     r.draw_text(
-                        "↵ Open  •  Ctrl+↵ Folder  •  Tab Copy  •  Esc Close",
+                        &win_lite_core::i18n::tr("qs.footer_hint", "↵ Open  •  Ctrl+↵ Folder  •  Tab Copy  •  Esc Close"),
                         RectF::new(width - pxf(384.0, scale), foot_y, pxf(360.0, scale), foot_h),
                         pxf(11.0, scale),
                         FontKind::Regular,
@@ -4594,7 +4608,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                 let pin_hdr_y = origin_y + pxf(6.0, scale);
                 if pin_hdr_y + pin_hdr_h > scroll_top && pin_hdr_y < body_bottom {
                     r.draw_text(
-                        "Pinned",
+                        &win_lite_core::i18n::tr("qs.pinned", "Pinned"),
                         RectF::new(pad + pxf(4.0, scale), pin_hdr_y, pxf(80.0, scale), pxf(24.0, scale)),
                         pxf(14.5, scale),
                         FontKind::SemiBold,

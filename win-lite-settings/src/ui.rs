@@ -1,10 +1,10 @@
 //! Standalone native Win32 + software Direct2D Settings UI for Win-Lite.
 
 use crate::sys::{
-    clear_quicksearch_cache, is_run_entry_enabled, launch_sibling_exe, open_path,
-    pick_backup_open_path, pick_backup_save_path, query_suite_ram, quit_quicksearch,
-    reset_explorer_quick_access, restart_sibling_exe, set_run_entry, shell_open,
-    spawn_update_check, AppRamRow, UpdateCheckResult, WM_APP_UPDATE_CHECK,
+    clear_quicksearch_cache, is_run_entry_enabled, is_rust_explorer_default, launch_sibling_exe,
+    open_path, pick_backup_open_path, pick_backup_save_path, query_suite_ram, quit_quicksearch,
+    reset_explorer_quick_access, restart_sibling_exe, set_run_entry, set_rust_explorer_default,
+    shell_open, spawn_update_check, AppRamRow, UpdateCheckResult, WM_APP_UPDATE_CHECK,
 };
 use parking_lot::Mutex;
 use rust_taskbar::config::{AppAlignment, TaskbarPosition};
@@ -12,6 +12,11 @@ use std::cell::RefCell;
 use std::mem::zeroed;
 use std::sync::atomic::{AtomicU32, Ordering};
 use win_lite_core::d2d::{Align, ColorF, D2dRenderer, FontKind, RectF};
+use win_lite_core::i18n::{
+    available_settings, broadcast_language_changed, init_language, reload_language,
+    set_active_language, setting_display_label, tr, WINLITE_LANG_BROADCAST_MSG,
+};
+use win_lite_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
 use win_lite_core::theme::{
     is_theme_setting_change, parse_colorization_argb, reload_custom_theme, save_custom_theme,
     save_shared_theme_preset, win as theme_win, BackdropKind, CustomThemeConfig, RgbColor,
@@ -28,8 +33,10 @@ use win_lite_settings::state::{
     SuiteSettings, CUSTOM_ACCENT_SWATCHES, CUSTOM_BASE_SWATCHES, RELEASES_PAGE_URL, SUITE_VERSION,
 };
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -56,6 +63,7 @@ const MIN_H: i32 = 520;
 const SIDEBAR_W: f32 = 204.0;
 
 static WINLITE_THEME_MSG: AtomicU32 = AtomicU32::new(0);
+static WINLITE_LANG_MSG: AtomicU32 = AtomicU32::new(0);
 static STATE: Mutex<Option<AppState>> = Mutex::new(None);
 
 thread_local! {
@@ -67,6 +75,8 @@ thread_local! {
 enum Action {
     SelectTab(SettingsTab),
     SelectTheme(ThemePreset),
+    OpenLanguageMenu(RECT),
+    ResetDefaultTheme,
 
     // Custom Theme Creator
     SetCustomBase(u32, bool),
@@ -123,6 +133,7 @@ enum Action {
     RestoreNativeTb,
 
     // Explorer
+    ToggleExplorerDefault,
     StepExplorerZoom(i32), // -10 / +10 -> -0.1 / +0.1
     ResetExplorerQuickAccess,
     ResetExplorerGeometry,
@@ -162,6 +173,7 @@ struct AppState {
     ram_rows: Vec<AppRamRow>,
     startup_qs: bool,
     startup_tb: bool,
+    explorer_default: bool,
     update_checking: bool,
     update_result: Option<(String, String, bool)>,
     status_note: String,
@@ -221,7 +233,7 @@ pub fn run(initial_tab: SettingsTab) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-
+    init_language();
     let settings = SuiteSettings::load();
     let (theme_mode, palette) = read_palette(settings.theme, None);
     theme_win::apply_native_menu_theme(theme_mode);
@@ -229,6 +241,7 @@ pub fn run(initial_tab: SettingsTab) -> Result<(), String> {
     let ram_rows = query_suite_ram();
     let startup_qs = is_run_entry_enabled("QuickSearch");
     let startup_tb = is_run_entry_enabled("RustTaskbar");
+    let explorer_default = is_rust_explorer_default();
 
     *STATE.lock() = Some(AppState {
         tab: initial_tab,
@@ -243,6 +256,7 @@ pub fn run(initial_tab: SettingsTab) -> Result<(), String> {
         ram_rows,
         startup_qs,
         startup_tb,
+        explorer_default,
         update_checking: false,
         update_result: None,
         status_note: String::new(),
@@ -285,6 +299,8 @@ pub fn run(initial_tab: SettingsTab) -> Result<(), String> {
 
         let tm_w = to_wide(WINLITE_THEME_BROADCAST_MSG);
         WINLITE_THEME_MSG.store(RegisterWindowMessageW(PCWSTR(tm_w.as_ptr())), Ordering::Relaxed);
+        let lm_w = to_wide(WINLITE_LANG_BROADCAST_MSG);
+        WINLITE_LANG_MSG.store(RegisterWindowMessageW(PCWSTR(lm_w.as_ptr())), Ordering::Relaxed);
 
         let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_icon.0 as isize));
         let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small_icon.0 as isize));
@@ -314,6 +330,10 @@ pub fn run(initial_tab: SettingsTab) -> Result<(), String> {
             DispatchMessageW(&msg);
         }
     }
+    D2D.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    win_lite_core::d2d::shutdown_shared_factories();
     Ok(())
 }
 
@@ -332,6 +352,7 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
     let mut save_ex = false;
     let mut save_custom_cfg: Option<CustomThemeConfig> = None;
     let mut theme_change: Option<ThemePreset> = None;
+    let mut open_lang_menu: Option<RECT> = None;
 
     {
         let mut guard = STATE.lock();
@@ -353,6 +374,19 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
                 save_ex = true;
                 theme_change = Some(preset);
                 s.status_note = format!("Applied theme: {}", preset.meta().name);
+            }
+            Action::OpenLanguageMenu(pill_rc) => {
+                open_lang_menu = Some(pill_rc);
+            }
+            Action::ResetDefaultTheme => {
+                let def_custom = CustomThemeConfig::default();
+                s.settings.custom_theme = def_custom;
+                save_custom_cfg = Some(def_custom);
+                s.settings.theme = ThemePreset::Default;
+                s.settings.explorer.theme = ThemePreset::Default;
+                save_ex = true;
+                theme_change = Some(ThemePreset::Default);
+                s.status_note = tr("settings.reset_theme_done", "Reset to Default Windows theme");
             }
             Action::SetCustomBase(hex, is_light) => {
                 s.settings.custom_theme.base_hex = hex;
@@ -683,6 +717,36 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
                 let _ = InvalidateRect(hwnd, None, false);
                 return;
             }
+            Action::ToggleExplorerDefault => {
+                let next = !s.explorer_default;
+                drop(guard);
+                let res = set_rust_explorer_default(next);
+                let mut qs_to_save = None;
+                if let Some(st) = STATE.lock().as_mut() {
+                    match res {
+                        Ok(()) => {
+                            st.explorer_default = next;
+                            st.settings.quicksearch.intercept_win_e = next;
+                            qs_to_save = Some(st.settings.clone());
+                            st.status_note = if next {
+                                "Rust Explorer set as default File Explorer".to_string()
+                            } else {
+                                "Disabled Rust Explorer (restored Windows / custom explorer)"
+                                    .to_string()
+                            };
+                        }
+                        Err(e) => {
+                            st.status_note = e;
+                        }
+                    }
+                }
+                if let Some(cfg) = qs_to_save {
+                    cfg.save_quicksearch();
+                    theme_win::broadcast_config_changed();
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
             Action::OpenExplorer | Action::LaunchExplorer => {
                 drop(guard);
                 launch_sibling_exe(hwnd, "rust-explorer.exe", None);
@@ -852,7 +916,52 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
         }
     }
 
-    // Perform disk saves and OS broadcasts OUTSIDE `STATE.lock()`.
+    // Perform disk saves, popup menus, and OS broadcasts OUTSIDE `STATE.lock()`.
+    if let Some(pill_rc) = open_lang_menu {
+        let (current_lang, preset) = {
+            let g = STATE.lock();
+            match g.as_ref() {
+                Some(s) => (s.settings.language.clone(), s.settings.theme),
+                None => return,
+            }
+        };
+        let langs = available_settings();
+        let mut items: Vec<MenuItem> = Vec::with_capacity(langs.len() + 1);
+        for (idx, lang) in langs.iter().enumerate() {
+            if idx == 1 {
+                items.push(MenuItem::separator());
+            }
+            items.push(
+                MenuItem::action(idx, setting_display_label(lang))
+                    .with_checked(*lang == current_lang),
+            );
+        }
+        let mut pt = POINT {
+            x: pill_rc.right,
+            y: pill_rc.bottom + 4,
+        };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let sys_mode = theme_win::read_system_theme_mode();
+        let accent = theme_win::read_dwm_accent_color();
+        if let Some(chosen_idx) =
+            show_popup_menu(hwnd, pt, MenuAlign::TopRight, preset, sys_mode, accent, &items)
+        {
+            if let Some(chosen) = langs.get(chosen_idx) {
+                if let Some(s) = STATE.lock().as_mut() {
+                    s.settings.save_language(chosen.clone());
+                    set_active_language(chosen.clone());
+                    s.status_note = format!(
+                        "{}: {}",
+                        tr("settings.language_title", "Display Language"),
+                        setting_display_label(chosen)
+                    );
+                }
+                broadcast_language_changed();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        return;
+    }
     if let Some(custom_cfg) = save_custom_cfg {
         save_custom_theme(&custom_cfg);
     }
@@ -1079,6 +1188,7 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => {
             let tm = WINLITE_THEME_MSG.load(Ordering::Relaxed);
+            let lm = WINLITE_LANG_MSG.load(Ordering::Relaxed);
             if tm != 0 && msg == tm {
                 if let Some(preset) = win_lite_core::theme::load_shared_theme_preset() {
                     let custom = reload_custom_theme();
@@ -1088,6 +1198,14 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 sync_window_theme(hwnd, None);
+                return LRESULT(0);
+            }
+            if lm != 0 && msg == lm {
+                let lang = reload_language();
+                if let Some(s) = STATE.lock().as_mut() {
+                    s.settings.language = lang;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1105,6 +1223,7 @@ struct Snap {
     ram_rows: Vec<AppRamRow>,
     startup_qs: bool,
     startup_tb: bool,
+    explorer_default: bool,
     update_checking: bool,
     update_result: Option<(String, String, bool)>,
     status_note: String,
@@ -1328,6 +1447,7 @@ unsafe fn paint(hwnd: HWND) {
             ram_rows: s.ram_rows.clone(),
             startup_qs: s.startup_qs,
             startup_tb: s.startup_tb,
+            explorer_default: s.explorer_default,
             update_checking: s.update_checking,
             update_result: s.update_result.clone(),
             status_note: s.status_note.clone(),
@@ -1413,7 +1533,7 @@ unsafe fn paint(hwnd: HWND) {
                 false,
             );
             r.draw_text(
-                tab.label(),
+                &tab.tr_label(),
                 RectF::new(trc.x + pxf(42.0, scale), trc.y, trc.w - pxf(48.0, scale), trc.h),
                 pxf(13.0, scale),
                 if active { FontKind::SemiBold } else { FontKind::Medium },
@@ -1448,7 +1568,7 @@ unsafe fn paint(hwnd: HWND) {
         let cx = sb_w + pxf(28.0, scale);
         let cw = (width - cx - pxf(28.0, scale)).max(240.0);
         r.draw_text(
-            snap.tab.label(),
+            &snap.tab.tr_label(),
             RectF::new(cx, pxf(18.0, scale), cw, pxf(30.0, scale)),
             pxf(22.0, scale),
             FontKind::Bold,
@@ -1457,7 +1577,7 @@ unsafe fn paint(hwnd: HWND) {
             false,
         );
         r.draw_text(
-            snap.tab.subtitle(),
+            &snap.tab.tr_subtitle(),
             RectF::new(cx, pxf(48.0, scale), cw, pxf(18.0, scale)),
             pxf(12.0, scale),
             FontKind::Regular,
@@ -1477,7 +1597,70 @@ unsafe fn paint(hwnd: HWND) {
 
         match snap.tab {
             SettingsTab::Appearance => {
+                // Top utility row: Display Language selector + 1-click Reset to Default Theme
+                let util_h = pxf(56.0, scale);
+                let reset_w = pxf(196.0, scale);
                 let gap = pxf(12.0, scale);
+                let lang_w = (cw - reset_w - gap).max(200.0);
+                let lang_rc = RectF::new(cx, y, lang_w, util_h);
+                let pill = RectF::new(cx + lang_w - pxf(162.0, scale), y + pxf(14.0, scale), pxf(148.0, scale), pxf(28.0, scale));
+                let lang_idx = push_card_hitbox(&mut hitboxes, lang_rc, clip_top, clip_bot, Action::OpenLanguageMenu(pill.to_rect()));
+                if y + util_h >= clip_top && y <= clip_bot {
+                    r.draw_liquid_glass_panel(
+                        lang_rc,
+                        pxf(10.0, scale),
+                        if snap.prev_hover == Some(lang_idx) { pal.hover } else { pal.card_top },
+                        pal.card_bot,
+                        pal.sheen_top,
+                        pal.rim_top,
+                        pal.rim_mid,
+                        pal.rim_bot,
+                    );
+                    r.draw_text(
+                        &tr("settings.language_title", "Display Language"),
+                        RectF::new(cx + pxf(14.0, scale), y + pxf(9.0, scale), lang_w - pxf(184.0, scale), pxf(20.0, scale)),
+                        pxf(13.0, scale),
+                        FontKind::Medium,
+                        Align::Left,
+                        pal.text,
+                        true,
+                    );
+                    r.draw_text(
+                        &tr("settings.language_desc", "Auto-detects Windows language or override live across all apps"),
+                        RectF::new(cx + pxf(14.0, scale), y + pxf(30.0, scale), lang_w - pxf(184.0, scale), pxf(16.0, scale)),
+                        pxf(10.5, scale),
+                        FontKind::Regular,
+                        Align::Left,
+                        pal.muted,
+                        true,
+                    );
+                    r.fill_rounded_rect(pill, pxf(8.0, scale), pal.accent);
+                    r.draw_text(
+                        &format!("{}  ▾", setting_display_label(&snap.settings.language)),
+                        pill,
+                        pxf(11.0, scale),
+                        FontKind::SemiBold,
+                        Align::Center,
+                        pal.accent_text,
+                        true,
+                    );
+                }
+                let reset_rc = RectF::new(cx + lang_w + gap, y + pxf(8.0, scale), reset_w, pxf(40.0, scale));
+                draw_action_button(
+                    r,
+                    &mut hitboxes,
+                    snap.prev_hover,
+                    &pal,
+                    scale,
+                    reset_rc,
+                    &tr("settings.reset_default_theme", "Reset to Default Theme"),
+                    false,
+                    clip_top,
+                    clip_bot,
+                    Action::ResetDefaultTheme,
+                );
+                y += util_h + pxf(12.0, scale);
+
                 let col_w = (cw - gap) * 0.5;
                 let card_h = pxf(96.0, scale);
                 for (i, &preset) in ThemePreset::ALL.iter().enumerate() {
@@ -1489,6 +1672,16 @@ unsafe fn paint(hwnd: HWND) {
                     let idx = push_card_hitbox(&mut hitboxes, rc, clip_top, clip_bot, Action::SelectTheme(preset));
                     if ry + card_h >= clip_top && ry <= clip_bot {
                         let meta = preset.meta();
+                        let display_name = if preset == ThemePreset::Default {
+                            tr("theme.default_name", meta.name)
+                        } else {
+                            meta.name.to_string()
+                        };
+                        let display_sub = if preset == ThemePreset::Default {
+                            tr("theme.default_subtitle", meta.subtitle)
+                        } else {
+                            meta.subtitle.to_string()
+                        };
                         let selected = snap.settings.theme == preset;
                         let hovered = snap.prev_hover == Some(idx);
                         r.draw_liquid_glass_panel(
@@ -1514,7 +1707,7 @@ unsafe fn paint(hwnd: HWND) {
                         r.fill_circle(sw_rc.x + sw - pxf(8.0, scale), sw_rc.y + sh * 0.5, pxf(5.0, scale), ColorF::from_rgb(meta.swatch_accent, 1.0));
 
                         r.draw_text(
-                            meta.name,
+                            &display_name,
                             RectF::new(rx + pxf(60.0, scale), ry + pxf(12.0, scale), col_w - pxf(74.0, scale), pxf(20.0, scale)),
                             pxf(13.0, scale),
                             FontKind::SemiBold,
@@ -1523,7 +1716,7 @@ unsafe fn paint(hwnd: HWND) {
                             true,
                         );
                         r.draw_text(
-                            meta.subtitle,
+                            &display_sub,
                             RectF::new(rx + pxf(14.0, scale), ry + pxf(46.0, scale), col_w - pxf(28.0, scale), pxf(18.0, scale)),
                             pxf(11.0, scale),
                             FontKind::Regular,
@@ -1552,7 +1745,7 @@ unsafe fn paint(hwnd: HWND) {
                 if y + pxf(42.0, scale) >= clip_top && y <= clip_bot {
                     r.draw_line(cx, y, cx + cw, y, pal.hairline, 1.0);
                     r.draw_text(
-                        "Theme Creator",
+                        &tr("settings.theme_creator", "Theme Creator"),
                         RectF::new(cx, y + pxf(12.0, scale), cw, pxf(22.0, scale)),
                         pxf(16.0, scale),
                         FontKind::Bold,
@@ -1561,7 +1754,7 @@ unsafe fn paint(hwnd: HWND) {
                         false,
                     );
                     r.draw_text(
-                        "Customize base, accent, backdrop & opacity — saves live across all Win-Lite apps",
+                        &tr("settings.theme_creator_desc", "Customize base, accent, backdrop & opacity — saves live across all Win-Lite apps"),
                         RectF::new(cx, y + pxf(35.0, scale), cw, pxf(16.0, scale)),
                         pxf(11.0, scale),
                         FontKind::Regular,
@@ -2102,6 +2295,41 @@ unsafe fn paint(hwnd: HWND) {
             }
             SettingsTab::Explorer => {
                 let ex = &snap.settings.explorer;
+                y = draw_toggle_row(
+                    r,
+                    &mut hitboxes,
+                    snap.prev_hover,
+                    &pal,
+                    scale,
+                    cx,
+                    y,
+                    cw,
+                    &tr("settings.explorer_default_title", "Use Rust Explorer as default"),
+                    &tr(
+                        "settings.explorer_default_desc",
+                        "Register as HKCU folder/drive handler & Win+E; turn off to restore Windows or custom explorer",
+                    ),
+                    snap.explorer_default,
+                    clip_top,
+                    clip_bot,
+                    Action::ToggleExplorerDefault,
+                );
+                y = draw_toggle_row(
+                    r,
+                    &mut hitboxes,
+                    snap.prev_hover,
+                    &pal,
+                    scale,
+                    cx,
+                    y,
+                    cw,
+                    "Intercept Win+E",
+                    "Open Rust Explorer when pressing Win+E",
+                    snap.settings.quicksearch.intercept_win_e,
+                    clip_top,
+                    clip_bot,
+                    Action::ToggleQsWinE,
+                );
                 y = draw_stepper_row(
                     r,
                     &mut hitboxes,

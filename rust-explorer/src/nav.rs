@@ -1,6 +1,5 @@
 use crate::model::{
     civil_from_days, DisplayRow, FileEntry, GroupBy, Location, SortField, SortOrder, TabState,
-    ViewMode,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -50,7 +49,9 @@ pub fn is_downloads_location(loc: &Location) -> bool {
 }
 
 pub fn default_view_for_location(loc: &Location) -> (SortField, SortOrder, GroupBy) {
-    if is_downloads_location(loc) {
+    if matches!(loc, Location::RecycleBin) {
+        (SortField::Modified, SortOrder::Desc, GroupBy::None)
+    } else if is_downloads_location(loc) {
         (SortField::Modified, SortOrder::Desc, GroupBy::Modified)
     } else {
         (SortField::Name, SortOrder::Asc, GroupBy::None)
@@ -239,6 +240,9 @@ fn group_info_for_entry(
 /// Builds breadcrumb `(display_label, target_path)` pairs for an address bar path.
 /// Returns `[("This PC", "__THIS_PC__"), ("Local Disk (C:)", "C:\\"), ...]`
 pub fn breadcrumb_parts(loc: &Location) -> Vec<(String, String)> {
+    if *loc == Location::RecycleBin {
+        return vec![("Recycle Bin".to_string(), "__RECYCLE_BIN__".to_string())];
+    }
     let mut parts = vec![("This PC".to_string(), "__THIS_PC__".to_string())];
     let Location::Dir(path) = loc else {
         return parts;
@@ -289,6 +293,9 @@ pub fn breadcrumb_parts(loc: &Location) -> Vec<(String, String)> {
 
 /// Computes parent location for Up navigation (`Alt+Up` / Backspace).
 pub fn parent_location(loc: &Location) -> Option<Location> {
+    if *loc == Location::RecycleBin {
+        return Some(Location::ThisPc);
+    }
     let Location::Dir(path) = loc else {
         return None;
     };
@@ -429,7 +436,7 @@ pub fn rebuild_filtered_indices_at(tab: &mut TabState, now_secs: i64) {
         let mut display_rows = Vec::new();
         for (_, key, label, mut items) in groups {
             items.sort_by(|&ia, &ib| cmp_entries(&entries[ia], &entries[ib], field, order));
-            let collapsed = tab.view_mode != ViewMode::ThumbnailGrid
+            let collapsed = tab.view_mode.uses_display_rows()
                 && tab.collapsed_groups.contains(&key);
             let count = items.len();
             display_rows.push(DisplayRow::GroupHeader {
@@ -758,7 +765,7 @@ pub fn marquee_select_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{format_size, format_unix_timestamp};
+    use crate::model::{format_size, format_unix_timestamp, ViewMode};
 
     fn entry(name: &str, is_dir: bool, size: u64) -> FileEntry {
         FileEntry {
@@ -1031,13 +1038,13 @@ mod tests {
     fn dual_pane_state_toggles_and_tracks_active_pane() {
         use crate::model::{DualPaneState, ViewMode};
         let mut primary = TabState::new(Location::Dir(r"C:\Projects".into()));
-        primary.view_mode = ViewMode::ThumbnailGrid;
+        primary.view_mode = ViewMode::LargeIcons;
         let mut dp = DualPaneState::new(primary);
 
         assert!(!dp.enabled);
         assert_eq!(dp.active_pane, 0);
         assert_eq!(dp.tab().location, Location::Dir(r"C:\Projects".into()));
-        assert_eq!(dp.tab().view_mode, ViewMode::ThumbnailGrid);
+        assert_eq!(dp.tab().view_mode, ViewMode::LargeIcons);
         assert!(dp.inactive_pane_location().is_none());
 
         assert!(dp.toggle());
@@ -1059,7 +1066,7 @@ mod tests {
     fn session_json_roundtrips_with_windows_paths() {
         use crate::model::{DualPaneState, SessionData, ViewMode};
         let mut left = TabState::new(Location::Dir(r#"C:\Projects\win-lite\a "quoted""#.into()));
-        left.view_mode = ViewMode::ThumbnailGrid;
+        left.view_mode = ViewMode::LargeIcons;
         left.sort_field = SortField::Modified;
         left.sort_order = SortOrder::Desc;
         left.group_by = GroupBy::Type;
@@ -1101,9 +1108,24 @@ mod tests {
         assert_eq!(tab.filtered_indices.len(), 1);
         assert_eq!(tab.entries[tab.filtered_indices[0]].name, "zeta.txt");
 
-        tab.view_mode = ViewMode::ThumbnailGrid;
+        tab.view_mode = ViewMode::LargeIcons;
         rebuild_filtered_indices_at(&mut tab, 1_700_050_000);
         assert_eq!(tab.filtered_indices.len(), 2);
+    }
+
+    #[test]
+    fn recycle_bin_location_breadcrumb_parent_and_default_view() {
+        assert_eq!(
+            breadcrumb_parts(&Location::RecycleBin),
+            vec![("Recycle Bin".to_string(), "__RECYCLE_BIN__".to_string())]
+        );
+        assert_eq!(parent_location(&Location::RecycleBin), Some(Location::ThisPc));
+        assert_eq!(
+            default_view_for_location(&Location::RecycleBin),
+            (SortField::Modified, SortOrder::Desc, GroupBy::None)
+        );
+        assert_eq!(Location::RecycleBin.title(), "Recycle Bin");
+        assert_eq!(Location::RecycleBin.address_text(), "Recycle Bin");
     }
 
     #[test]

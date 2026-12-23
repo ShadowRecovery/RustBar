@@ -15,15 +15,16 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+    REG_SZ,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_SHOWNORMAL, WM_CLOSE};
 
 pub const WM_APP_UPDATE_CHECK: u32 = 0x8000 + 42;
@@ -48,6 +49,195 @@ impl Drop for WinHttpHandle {
 }
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const DIR_SHELL_SUBKEY: &str = "Software\\Classes\\Directory\\shell";
+const DIR_OPEN_CMD_SUBKEY: &str = "Software\\Classes\\Directory\\shell\\open\\command";
+const DRIVE_SHELL_SUBKEY: &str = "Software\\Classes\\Drive\\shell";
+const DRIVE_OPEN_CMD_SUBKEY: &str = "Software\\Classes\\Drive\\shell\\open\\command";
+const FOLDER_OPEN_CMD_SUBKEY: &str = "Software\\Classes\\Folder\\shell\\open\\command";
+
+fn reg_read_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let subkey_w = to_wide(subkey);
+    let name_w = value_name.map(to_wide);
+    let name_ptr = name_w
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let ok = RegQueryValueExW(hkey, name_ptr, None, None, None, Some(&mut needed)).is_ok();
+        let out = if ok && needed >= 2 {
+            let mut buf = vec![0u8; needed as usize];
+            if RegQueryValueExW(
+                hkey,
+                name_ptr,
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut needed),
+            )
+            .is_ok()
+            {
+                let u16s: Vec<u16> = buf
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&w| w != 0)
+                    .collect();
+                Some(String::from_utf16_lossy(&u16s))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = RegCloseKey(hkey);
+        out
+    }
+}
+
+fn reg_write_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+    let subkey_w = to_wide(subkey);
+    let name_w = value_name.map(to_wide);
+    let name_ptr = name_w
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    let data_w = to_wide(data);
+    let bytes = unsafe {
+        std::slice::from_raw_parts(data_w.as_ptr() as *const u8, data_w.len() * size_of::<u16>())
+    };
+    unsafe {
+        let mut hkey = zeroed();
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .ok()
+        .map_err(|e| format!("RegCreateKeyExW failed: {e}"))?;
+        let res = RegSetValueExW(hkey, name_ptr, 0, REG_SZ, Some(bytes)).ok();
+        let _ = RegCloseKey(hkey);
+        res.map_err(|e| format!("RegSetValueExW failed: {e}"))
+    }
+}
+
+fn reg_del_value(subkey: &str, value_name: Option<&str>) {
+    let subkey_w = to_wide(subkey);
+    let name_w = value_name.map(to_wide);
+    let name_ptr = name_w
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, name_ptr);
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+fn reg_del_tree(subkey: &str) {
+    let subkey_w = to_wide(subkey);
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()));
+    }
+}
+
+fn is_winlite_explorer_cmd(cmd: &str) -> bool {
+    cmd.to_ascii_lowercase().contains("rust-explorer")
+}
+
+/// Returns `true` if Rust Explorer is currently registered as the per-user folder/drive handler.
+pub fn is_rust_explorer_default() -> bool {
+    reg_read_sz(DIR_OPEN_CMD_SUBKEY, None)
+        .map(|c| is_winlite_explorer_cmd(&c))
+        .unwrap_or(false)
+        || reg_read_sz(DRIVE_OPEN_CMD_SUBKEY, None)
+            .map(|c| is_winlite_explorer_cmd(&c))
+            .unwrap_or(false)
+}
+
+/// Enables or disables Rust Explorer as the HKCU `Directory`/`Drive` handler.
+/// Never writes `Folder` (which controls virtual namespaces like Control Panel) and never
+/// removes third-party file explorer registrations.
+pub fn set_rust_explorer_default(enable: bool) -> Result<(), String> {
+    if enable {
+        let re_exe = sibling_exe_path("rust-explorer.exe")
+            .filter(|p| p.is_file())
+            .ok_or_else(|| "rust-explorer.exe not found next to Settings".to_string())?;
+        let cmd = format!("\"{}\" \"%1\"", re_exe.to_string_lossy());
+        reg_write_sz(DIR_SHELL_SUBKEY, None, "open")?;
+        reg_write_sz(DIR_OPEN_CMD_SUBKEY, None, &cmd)?;
+        reg_del_value(DIR_OPEN_CMD_SUBKEY, Some("DelegateExecute"));
+
+        reg_write_sz(DRIVE_SHELL_SUBKEY, None, "open")?;
+        reg_write_sz(DRIVE_OPEN_CMD_SUBKEY, None, &cmd)?;
+        reg_del_value(DRIVE_OPEN_CMD_SUBKEY, Some("DelegateExecute"));
+
+        // Heal legacy poisoned Folder association if it points at rust-explorer.
+        if reg_read_sz(FOLDER_OPEN_CMD_SUBKEY, None)
+            .is_some_and(|c| is_winlite_explorer_cmd(&c))
+        {
+            reg_del_tree(FOLDER_OPEN_CMD_SUBKEY);
+        }
+    } else {
+        if reg_read_sz(DIR_OPEN_CMD_SUBKEY, None)
+            .is_some_and(|c| is_winlite_explorer_cmd(&c))
+        {
+            reg_del_tree("Software\\Classes\\Directory\\shell\\open");
+            if reg_read_sz(DIR_SHELL_SUBKEY, None)
+                .is_some_and(|v| v.eq_ignore_ascii_case("open"))
+            {
+                reg_del_value(DIR_SHELL_SUBKEY, None);
+            }
+        }
+        if reg_read_sz(DRIVE_OPEN_CMD_SUBKEY, None)
+            .is_some_and(|c| is_winlite_explorer_cmd(&c))
+        {
+            reg_del_tree("Software\\Classes\\Drive\\shell\\open");
+            if reg_read_sz(DRIVE_SHELL_SUBKEY, None)
+                .is_some_and(|v| v.eq_ignore_ascii_case("open"))
+            {
+                reg_del_value(DRIVE_SHELL_SUBKEY, None);
+            }
+        }
+        if reg_read_sz(FOLDER_OPEN_CMD_SUBKEY, None)
+            .is_some_and(|c| is_winlite_explorer_cmd(&c))
+        {
+            reg_del_tree(FOLDER_OPEN_CMD_SUBKEY);
+        }
+    }
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct AppRamRow {

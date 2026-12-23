@@ -5,30 +5,83 @@ pub use win_lite_core::d2d::IconPixels;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
+    ExtraLargeIcons,
+    LargeIcons,
+    MediumIcons,
+    SmallIcons,
+    List,
     #[default]
     Details,
-    ThumbnailGrid,
+    Tiles,
+    Content,
 }
 
 impl ViewMode {
     pub fn toggled(self) -> Self {
         match self {
-            ViewMode::Details => ViewMode::ThumbnailGrid,
-            ViewMode::ThumbnailGrid => ViewMode::Details,
+            ViewMode::Details => ViewMode::LargeIcons,
+            _ => ViewMode::Details,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            ViewMode::ExtraLargeIcons => "extra_large_icons",
+            ViewMode::LargeIcons => "large_icons",
+            ViewMode::MediumIcons => "medium_icons",
+            ViewMode::SmallIcons => "small_icons",
+            ViewMode::List => "list",
             ViewMode::Details => "details",
-            ViewMode::ThumbnailGrid => "grid",
+            ViewMode::Tiles => "tiles",
+            ViewMode::Content => "content",
         }
     }
 
     pub fn parse(s: &str) -> Self {
         match s {
-            "grid" | "thumbnail_grid" => ViewMode::ThumbnailGrid,
+            "extra_large_icons" => ViewMode::ExtraLargeIcons,
+            "large_icons" | "grid" | "thumbnail_grid" => ViewMode::LargeIcons,
+            "medium_icons" => ViewMode::MediumIcons,
+            "small_icons" => ViewMode::SmallIcons,
+            "list" => ViewMode::List,
+            "tiles" => ViewMode::Tiles,
+            "content" => ViewMode::Content,
             _ => ViewMode::Details,
+        }
+    }
+
+    pub fn is_grid(self) -> bool {
+        matches!(
+            self,
+            ViewMode::ExtraLargeIcons
+                | ViewMode::LargeIcons
+                | ViewMode::MediumIcons
+                | ViewMode::SmallIcons
+                | ViewMode::Tiles
+        )
+    }
+
+    pub fn uses_display_rows(self) -> bool {
+        matches!(self, ViewMode::Details | ViewMode::List | ViewMode::Content)
+    }
+
+    /// `(tile_w, tile_h, gap, thumb_px)` at 1.0 zoom and DPI for grid-laid-out view modes.
+    pub fn grid_metrics(self) -> Option<(f32, f32, f32, i32)> {
+        match self {
+            ViewMode::ExtraLargeIcons => Some((176.0, 192.0, 12.0, 144)),
+            ViewMode::LargeIcons => Some((132.0, 142.0, 10.0, 96)),
+            ViewMode::MediumIcons => Some((96.0, 106.0, 8.0, 64)),
+            ViewMode::SmallIcons => Some((176.0, 32.0, 6.0, 20)),
+            ViewMode::Tiles => Some((232.0, 56.0, 8.0, 36)),
+            ViewMode::List | ViewMode::Details | ViewMode::Content => None,
+        }
+    }
+
+    pub fn row_height_base(self) -> f32 {
+        match self {
+            ViewMode::List => 26.0,
+            ViewMode::Content => 52.0,
+            _ => 30.0,
         }
     }
 }
@@ -36,6 +89,7 @@ impl ViewMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
     ThisPc,
+    RecycleBin,
     Dir(String),
 }
 
@@ -43,6 +97,7 @@ impl Location {
     pub fn title(&self) -> String {
         match self {
             Location::ThisPc => "This PC".to_string(),
+            Location::RecycleBin => "Recycle Bin".to_string(),
             Location::Dir(p) => folder_display_name(p),
         }
     }
@@ -50,6 +105,7 @@ impl Location {
     pub fn address_text(&self) -> String {
         match self {
             Location::ThisPc => "This PC".to_string(),
+            Location::RecycleBin => "Recycle Bin".to_string(),
             Location::Dir(p) => p.clone(),
         }
     }
@@ -1089,6 +1145,178 @@ pub fn save_quick_access(items: &[(String, String)]) {
     }
 }
 
+pub fn locked_views_file_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("RustExplorer").join("locked_views.json"))
+}
+
+pub fn locked_views_to_json(map: &std::collections::HashMap<String, ViewMode>) -> String {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    let mut out = String::from("[\n");
+    for (i, k) in keys.iter().enumerate() {
+        let vm = map[*k];
+        let comma = if i + 1 < keys.len() { "," } else { "" };
+        out.push_str(&format!(
+            "  {{\"key\": \"{}\", \"view_mode\": \"{}\"}}{comma}\n",
+            json_escape(k),
+            vm.as_str()
+        ));
+    }
+    out.push_str("]\n");
+    out
+}
+
+pub fn locked_views_from_json(raw: &str) -> Option<std::collections::HashMap<String, ViewMode>> {
+    let mut parser = JsonParser::new(raw);
+    let val = parser.parse_value()?;
+    let arr = val.as_array()?;
+    let mut map = std::collections::HashMap::with_capacity(arr.len());
+    for el in arr {
+        let obj = el.as_object()?;
+        let key = obj
+            .iter()
+            .find(|(k, _)| k == "key")
+            .and_then(|(_, v)| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let vm_str = obj
+            .iter()
+            .find(|(k, _)| k == "view_mode")
+            .and_then(|(_, v)| v.as_str())?;
+        map.insert(key.to_string(), ViewMode::parse(vm_str));
+    }
+    Some(map)
+}
+
+pub fn save_locked_views_to_path(
+    path: &std::path::Path,
+    map: &std::collections::HashMap<String, ViewMode>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating locked views dir: {e}"))?;
+    }
+    let json = locked_views_to_json(map);
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json).is_ok() {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(path, &json).map_err(|e| format!("Failed saving locked views: {e}"))
+}
+
+pub fn load_locked_views_from_path(
+    path: &std::path::Path,
+) -> Option<std::collections::HashMap<String, ViewMode>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    locked_views_from_json(&raw)
+}
+
+pub fn load_locked_views() -> Option<std::collections::HashMap<String, ViewMode>> {
+    locked_views_file_path().and_then(|p| load_locked_views_from_path(&p))
+}
+
+pub fn save_locked_views(map: &std::collections::HashMap<String, ViewMode>) {
+    if let Some(path) = locked_views_file_path() {
+        let _ = save_locked_views_to_path(&path, map);
+    }
+}
+
+/// Formats `-d "<dir>"` for Windows Terminal, doubling a trailing backslash so drive roots
+/// like `E:\` are not parsed as an escaped closing quote (`E:"`).
+pub fn format_wt_dir_arg(dir: &str) -> String {
+    let safe = if dir.ends_with('\\') {
+        format!("{dir}\\")
+    } else {
+        dir.to_string()
+    };
+    format!("-d \"{safe}\"")
+}
+
+/// Formats PowerShell `-LiteralPath` startup arguments, escaping embedded single quotes.
+pub fn format_ps_set_location_arg(dir: &str) -> String {
+    let safe = dir.replace('\'', "''");
+    format!("-NoExit -Command Set-Location -LiteralPath '{safe}'")
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Normalizes pasted address bar text (strips surrounding quotes/newlines and converts `file://`
+/// URLs to Windows paths).
+pub fn normalize_address_input(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+    let mut s = cleaned.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = s[1..s.len() - 1].trim();
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("file:///") {
+        let _ = rest;
+        let decoded = percent_decode_utf8(&s[8..]);
+        return decoded.replace('/', "\\");
+    }
+    if lower.starts_with("file://") {
+        let decoded = percent_decode_utf8(&s[7..]);
+        return format!("\\\\{}", decoded.replace('/', "\\"));
+    }
+    s.to_string()
+}
+
+/// Splits a filename into `(stem, Some(".ext"))` when renaming with extension lock enabled.
+/// Directories, dotfiles (`.gitignore`), and extensionless names keep `None`.
+pub fn split_rename_stem_ext(name: &str, is_dir: bool) -> (&str, Option<&str>) {
+    if is_dir {
+        return (name, None);
+    }
+    if let Some(pos) = name.rfind('.') {
+        if pos > 0 && pos + 1 < name.len() {
+            return (&name[..pos], Some(&name[pos..]));
+        }
+    }
+    (name, None)
+}
+
+/// Re-attaches `locked_ext` when finalizing a locked rename unless already present.
+pub fn finalize_rename_name(input: &str, locked_ext: Option<&str>) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(ext) = locked_ext.filter(|e| !e.is_empty()) {
+        if trimmed.len() > ext.len()
+            && trimmed[trimmed.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            Some(trimmed.to_string())
+        } else {
+            Some(format!("{trimmed}{ext}"))
+        }
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1183,5 +1411,86 @@ mod tests {
         assert!(!is_virtual_shell_path(r"C:\Users\alice\Downloads"));
         assert!(!is_virtual_shell_path(r"\\wsl.localhost\Ubuntu\home\alice"));
         assert!(!is_virtual_shell_path("This PC"));
+    }
+
+    #[test]
+    fn view_mode_roundtrips_and_partitions_grid_vs_rows() {
+        let all = [
+            ViewMode::ExtraLargeIcons,
+            ViewMode::LargeIcons,
+            ViewMode::MediumIcons,
+            ViewMode::SmallIcons,
+            ViewMode::List,
+            ViewMode::Details,
+            ViewMode::Tiles,
+            ViewMode::Content,
+        ];
+        for vm in all {
+            assert_eq!(ViewMode::parse(vm.as_str()), vm);
+            assert_ne!(vm.is_grid(), vm.uses_display_rows());
+            assert_eq!(vm.grid_metrics().is_some(), vm.is_grid());
+        }
+        assert_eq!(ViewMode::parse("grid"), ViewMode::LargeIcons);
+        assert_eq!(ViewMode::parse("thumbnail_grid"), ViewMode::LargeIcons);
+        assert_eq!(ViewMode::parse("unknown"), ViewMode::Details);
+        assert_eq!(ViewMode::Details.toggled(), ViewMode::LargeIcons);
+        assert_eq!(ViewMode::Tiles.toggled(), ViewMode::Details);
+    }
+
+    #[test]
+    fn locked_views_json_roundtrips_and_handles_empty() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("c:\\users\\demo\\pictures".to_string(), ViewMode::ExtraLargeIcons);
+        map.insert("c:\\users\\demo\\downloads".to_string(), ViewMode::Details);
+        map.insert("recycle bin".to_string(), ViewMode::Content);
+        let json = locked_views_to_json(&map);
+        let parsed = locked_views_from_json(&json).expect("valid locked views json");
+        assert_eq!(parsed, map);
+
+        let empty = std::collections::HashMap::new();
+        let ejson = locked_views_to_json(&empty);
+        assert_eq!(locked_views_from_json(&ejson), Some(empty));
+        assert!(locked_views_from_json("{bad").is_none());
+    }
+
+    #[test]
+    fn wt_and_ps_terminal_args_escape_drive_roots_and_quotes() {
+        assert_eq!(format_wt_dir_arg(r"E:\"), r#"-d "E:\\""#);
+        assert_eq!(format_wt_dir_arg(r"C:\Projects\app"), r#"-d "C:\Projects\app""#);
+        assert_eq!(
+            format_ps_set_location_arg(r"C:\Users\O'Brien\Docs"),
+            r"-NoExit -Command Set-Location -LiteralPath 'C:\Users\O''Brien\Docs'"
+        );
+    }
+
+    #[test]
+    fn normalize_address_input_handles_quotes_newlines_and_file_urls() {
+        assert_eq!(
+            normalize_address_input("  \"C:\\Users\\alice\\Downloads\"\r\n"),
+            r"C:\Users\alice\Downloads"
+        );
+        assert_eq!(
+            normalize_address_input("file:///C:/My%20Docs/notes"),
+            r"C:\My Docs\notes"
+        );
+        assert_eq!(
+            normalize_address_input("file://wsl.localhost/Ubuntu/home"),
+            r"\\wsl.localhost\Ubuntu\home"
+        );
+    }
+
+    #[test]
+    fn rename_extension_lock_preserves_dots_and_reattaches_ext() {
+        assert_eq!(split_rename_stem_ext("report.final.pdf", false), ("report.final", Some(".pdf")));
+        assert_eq!(split_rename_stem_ext("folder.v1", true), ("folder.v1", None));
+        assert_eq!(split_rename_stem_ext(".gitignore", false), (".gitignore", None));
+        assert_eq!(split_rename_stem_ext("Makefile", false), ("Makefile", None));
+        assert_eq!(split_rename_stem_ext("trailing.", false), ("trailing.", None));
+
+        assert_eq!(finalize_rename_name("budget", Some(".xlsx")), Some("budget.xlsx".into()));
+        assert_eq!(finalize_rename_name("budget.XLSX", Some(".xlsx")), Some("budget.XLSX".into()));
+        assert_eq!(finalize_rename_name("budget.csv", Some(".xlsx")), Some("budget.csv.xlsx".into()));
+        assert_eq!(finalize_rename_name("script.py", None), Some("script.py".into()));
+        assert_eq!(finalize_rename_name("   ", Some(".txt")), None);
     }
 }

@@ -430,7 +430,7 @@ fn flyout_lock() -> &'static Mutex<FlyoutState> {
             tray_menu_started: None,
             kind: FlyoutKind::QuickSettings,
             qs_page: QuickSettingsPage::Main,
-            active_preset: ThemePreset::AdaptiveLiquidGlass,
+            active_preset: ThemePreset::Default,
             palette: TaskbarPalette::for_mode(
                 ThemeMode::Dark,
                 rust_taskbar::theme::DEFAULT_ACCENT_RGB,
@@ -1094,6 +1094,17 @@ pub fn alt_tab_commit() {
 pub fn alt_tab_cancel() {
     if is_flyout_visible_kind(&FlyoutKind::AltTab) {
         hide_flyout();
+    }
+}
+
+/// Drops cached Direct2D renderers for flyout and OSD windows before tearing down shared factories.
+pub fn shutdown_renderers() {
+    clear_alt_tab_thumbnails();
+    if let Some(m) = FLYOUT_STATE.get() {
+        m.lock().renderer = None;
+    }
+    if let Some(m) = OSD_STATE.get() {
+        m.lock().renderer = None;
     }
 }
 
@@ -2303,7 +2314,7 @@ fn paint_flyout(hwnd: HWND) {
                             },
                             TileSpec {
                                 glyph: "\u{E708}",
-                                label: "Night light".to_string(),
+                                label: win_lite_core::i18n::tr("tb.night_light", "Night light"),
                                 active: snapshot.night_light_on,
                                 primary: FlyoutAction::ToggleNightLight,
                                 chevron: None,
@@ -6340,12 +6351,10 @@ fn execute_flyout_action(action: FlyoutAction) {
             let new_mode = toggle_windows_theme_mode();
             if !matches!(
                 cur_preset,
-                ThemePreset::AdaptiveLiquidGlass
-                    | ThemePreset::OriginalFluentMica
-                    | ThemePreset::VisionFrostedGlass
+                ThemePreset::Default | ThemePreset::VisionFrostedGlass
             ) {
                 let next_preset = match new_mode {
-                    ThemeMode::Dark => ThemePreset::AdaptiveLiquidGlass,
+                    ThemeMode::Dark => ThemePreset::Default,
                     ThemeMode::Light => ThemePreset::CatppuccinLatte,
                 };
                 let _ = save_shared_theme_preset(next_preset);

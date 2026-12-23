@@ -20,8 +20,8 @@ Lightweight native Rust replacements for the heaviest **Windows 10 (1809+) and W
 <summary>Silent CLI install & uninstall flags</summary>
 
 ```powershell
-.\WinLite-Setup-v0.4.4-x64.exe --silent [--dir <path>] [--no-taskbar] [--no-explorer] [--no-quicksearch] [--no-autostart] [--desktop-shortcut] [--no-launch]
-.\WinLite-Setup-v0.4.4-x64.exe --uninstall --silent [--remove-data]
+.\WinLite-Setup-v0.4.5-x64.exe --silent [--dir <path>] [--no-taskbar] [--no-explorer] [--no-quicksearch] [--no-autostart] [--desktop-shortcut] [--no-launch]
+.\WinLite-Setup-v0.4.5-x64.exe --uninstall --silent [--remove-data]
 ```
 
 </details>
@@ -29,9 +29,23 @@ Lightweight native Rust replacements for the heaviest **Windows 10 (1809+) and W
 ## What's Included
 
 - **QuickSearch & Start Menu** — Instant Spotlight launcher (`Alt+Space`), Start Menu (`Win`), built-in calculator, unit conversions, settings palette, and folder-scoped search.
-- **Rust Explorer** — Tabbed native File Explorer (`Win+E`) with dual-pane mode, native shell context menus, archive extract/compress, WSL browsing, and OLE drag-and-drop.
+- **Rust Explorer** — Tabbed native File Explorer (`Win+E`) with dual-pane mode, Windows 11–style 8 View modes, Undo/Redo, built-in Recycle Bin, native shell context menus, archive extract/compress, WSL browsing, and OLE drag-and-drop.
 - **Rust Taskbar** — Minimal taskbar with smooth Quick Settings, Notification Center, collapsible Calendar & Focus bar, system tray overflow with native app context menus, and multi-monitor support.
-- **Win-Lite Settings** — Central settings and theme studio (OLED Obsidian, Adaptive Liquid Glass, Mica, Linear Dark, Catppuccin, Tokyo Night, and Custom themes) synced across all apps.
+- **Win-Lite Settings** — Central settings and theme studio (Default Windows Light/Dark, OLED Obsidian, Linear Dark, Vision Glass, Catppuccin, Tokyo Night, and Custom themes) synced across all apps.
+
+## Memory Footprint
+
+Measured live on Windows 11 (x64 release build):
+
+| App | Working Set | Private Commit | Notes |
+| --- | ---: | ---: | --- |
+| **QuickSearch** (`quicksearch.exe`) | ~5 MB | ~5 MB | Always running; releases render target on hide |
+| **Rust Taskbar** (`rust-taskbar.exe`) | ~46 MB | ~21 MB | Always visible taskbar, clock & tray |
+| **Rust Explorer** (`rust-explorer.exe`) | ~35–65 MB active / **~2 MB idle** | ~45 MB | On-demand; trims working set when idle, 0 MB closed |
+| **Win-Lite Settings** (`win-lite-settings.exe`) | ~42 MB | ~27 MB | On-demand; 0 MB closed |
+| **Background total** (QuickSearch + Taskbar) | **~51 MB** | **~26 MB** | Steady-state footprint with no Explorer open |
+
+> *Working Set* is physical RAM actively mapped; *Private Commit* includes virtual memory backed by Windows Shell/COM libraries and software Direct2D (`WARP`) buffers. Numbers vary slightly by DPI scaling, open tabs, and thumbnails.
 
 ## Screenshots
 
@@ -89,8 +103,8 @@ bash scripts/build_all.sh all    # x64, x86 (32-bit), and arm64
 
 Package installer, portable ZIP, and SHA-256 checksums:
 ```bash
-bash scripts/package_release.sh 0.4.4       # all architectures
-bash scripts/package_release.sh 0.4.4 x64   # single architecture (x64, x86, or arm64)
+bash scripts/package_release.sh 0.4.5       # all architectures
+bash scripts/package_release.sh 0.4.5 x64   # single architecture (x64, x86, or arm64)
 ```
 
 Or integrate/restore local builds directly with the reversible PowerShell script (`HKCU`-only):

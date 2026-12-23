@@ -6,16 +6,21 @@ use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::mem::zeroed;
 use win_lite_core::d2d::{Align, ColorF, D2dRenderer, FontKind, RectF};
+use win_lite_core::i18n::{
+    available_settings, set_active_language, setting_display_label, tr,
+};
+use win_lite_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
 use win_lite_core::theme::{
     derive_accent_colors, dwm_window_config, is_theme_setting_change, win as theme_win,
     BackdropKind, ThemeMode, ThemePreset,
 };
 use win_lite_core::win_util::{apply_acrylic_glass, px, pxf, to_wide};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetStockObject, InvalidateRect, BLACK_BRUSH, HBRUSH, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, GetStockObject, InvalidateRect, BLACK_BRUSH, HBRUSH,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -25,7 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
     GetMessageW, GetSystemMetrics, LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON,
+    RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, HICON,
     ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
     SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WNDCLASSW, WS_CAPTION,
@@ -64,6 +70,7 @@ enum Action {
     ToggleDesktopShortcut,
     ToggleLaunchAfter,
     ToggleRemoveData,
+    OpenLanguageMenu(RECT),
     StartWork,
     OpenSettings,
     CloseWindow,
@@ -202,8 +209,10 @@ fn spawn_worker(hwnd: HWND, opts: InstallOptions) {
                         s.phase = Phase::Done;
                         s.progress = 1.0;
                         s.needs_self_delete = needs_self_delete;
-                        s.status = "Win-Lite has been uninstalled and Windows defaults restored."
-                            .to_string();
+                        s.status = tr(
+                            "setup.done_uninstall",
+                            "Win-Lite has been uninstalled and Windows defaults restored.",
+                        );
                     }
                 }
                 Err(e) => {
@@ -254,6 +263,7 @@ unsafe fn handle_action(hwnd: HWND, action: Action) {
     let mut open_settings_exe = None;
     let mut close_now = false;
     let mut self_delete_dir = None;
+    let mut open_lang_menu: Option<RECT> = None;
 
     {
         let mut guard = STATE.lock();
@@ -282,9 +292,12 @@ unsafe fn handle_action(hwnd: HWND, action: Action) {
             Action::ToggleRemoveData if s.phase == Phase::Ready => {
                 s.opts.remove_user_data = !s.opts.remove_user_data;
             }
+            Action::OpenLanguageMenu(pill_rc) if s.phase == Phase::Ready => {
+                open_lang_menu = Some(pill_rc);
+            }
             Action::StartWork if s.phase == Phase::Ready => {
                 if s.opts.mode == InstallMode::Install && !s.opts.any_component_selected() {
-                    s.status = "Select at least one component to install.".to_string();
+                    s.status = tr("setup.select_one", "Select at least one component to install.");
                 } else {
                     s.phase = Phase::Running;
                     s.progress = 0.02;
@@ -308,6 +321,56 @@ unsafe fn handle_action(hwnd: HWND, action: Action) {
         }
     }
 
+    if let Some(pill_rc) = open_lang_menu {
+        let (current_lang, is_uninstall) = {
+            let g = STATE.lock();
+            match g.as_ref() {
+                Some(s) => (s.opts.language.clone(), s.opts.mode == InstallMode::Uninstall),
+                None => return,
+            }
+        };
+        let langs = available_settings();
+        let mut items: Vec<MenuItem> = Vec::with_capacity(langs.len() + 1);
+        for (idx, lang) in langs.iter().enumerate() {
+            if idx == 1 {
+                items.push(MenuItem::separator());
+            }
+            items.push(
+                MenuItem::action(idx, setting_display_label(lang))
+                    .with_checked(*lang == current_lang),
+            );
+        }
+        let mut pt = POINT {
+            x: pill_rc.right,
+            y: pill_rc.bottom + 4,
+        };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        if let Some(chosen_idx) = show_popup_menu(
+            hwnd,
+            pt,
+            MenuAlign::TopRight,
+            ThemePreset::OledObsidian,
+            ThemeMode::Dark,
+            ThemePreset::OledObsidian.meta().swatch_accent,
+            &items,
+        ) {
+            if let Some(chosen) = langs.get(chosen_idx) {
+                if let Some(s) = STATE.lock().as_mut() {
+                    s.opts.language = chosen.clone();
+                }
+                set_active_language(chosen.clone());
+                let title = if is_uninstall {
+                    tr("setup.uninstall_title", "Uninstall Win-Lite")
+                } else {
+                    tr("setup.title", "Win-Lite Setup")
+                };
+                let title_w = to_wide(&title);
+                let _ = SetWindowTextW(hwnd, PCWSTR(title_w.as_ptr()));
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        return;
+    }
     if let Some(opts) = start_opts {
         let _ = InvalidateRect(hwnd, None, false);
         spawn_worker(hwnd, opts);
@@ -521,14 +584,20 @@ unsafe fn paint(hwnd: HWND) {
 
         let is_uninstall = opts.mode == InstallMode::Uninstall;
         let title = if is_uninstall {
-            "Uninstall Win-Lite"
+            tr("setup.uninstall_title", "Uninstall Win-Lite")
         } else {
-            "Win-Lite Setup"
+            tr("setup.title", "Win-Lite Setup")
         };
         let subtitle = if is_uninstall {
-            "Restores native Windows Taskbar, File Explorer & Search defaults"
+            tr(
+                "setup.uninstall_subtitle",
+                "Restores native Windows Taskbar, File Explorer & Search defaults",
+            )
         } else {
-            "Native Rust shell suite · Per-user install (no admin required)"
+            tr(
+                "setup.subtitle",
+                "Native Rust shell suite · Per-user install (no admin required)",
+            )
         };
 
         let ver_label = format!(
@@ -537,14 +606,62 @@ unsafe fn paint(hwnd: HWND) {
             win_lite_core::win_util::target_arch_label()
         );
         let ver_w = pxf(104.0, scale);
+        let lang_label = format!("{} ▾", setting_display_label(&opts.language));
+        let lang_w = pxf(138.0, scale);
+        let pill_gap = pxf(8.0, scale);
         r.draw_text(
-            title,
-            RectF::new(pad, y, cw - ver_w - pxf(10.0, scale), pxf(30.0, scale)),
+            &title,
+            RectF::new(
+                pad,
+                y,
+                cw - ver_w - lang_w - pill_gap - pxf(10.0, scale),
+                pxf(30.0, scale),
+            ),
             pxf(22.0, scale),
             FontKind::Bold,
             Align::Left,
             pal.text,
-            false,
+            true,
+        );
+        let lang_rc = RectF::new(
+            pad + cw - ver_w - pill_gap - lang_w,
+            y + pxf(4.0, scale),
+            lang_w,
+            pxf(22.0, scale),
+        );
+        let lang_rect = RECT {
+            left: lang_rc.x as i32,
+            top: lang_rc.y as i32,
+            right: (lang_rc.x + lang_rc.w) as i32,
+            bottom: (lang_rc.y + lang_rc.h) as i32,
+        };
+        let lang_idx = hitboxes.len();
+        if phase == Phase::Ready {
+            hitboxes.push(HitRect {
+                rect: lang_rect,
+                action: Action::OpenLanguageMenu(lang_rect),
+            });
+        }
+        let lang_hovered = phase == Phase::Ready && hover_idx == Some(lang_idx);
+        r.fill_rounded_rect(
+            lang_rc,
+            pxf(11.0, scale),
+            if lang_hovered { pal.hover } else { pal.card_top },
+        );
+        r.stroke_rounded_rect(
+            lang_rc,
+            pxf(11.0, scale),
+            if lang_hovered { pal.accent } else { pal.hairline },
+            1.0,
+        );
+        r.draw_text(
+            &lang_label,
+            lang_rc,
+            pxf(10.0, scale),
+            FontKind::Medium,
+            Align::Center,
+            pal.text,
+            true,
         );
         let ver_rc = RectF::new(pad + cw - ver_w, y + pxf(4.0, scale), ver_w, pxf(22.0, scale));
         r.fill_rounded_rect(ver_rc, pxf(11.0, scale), pal.accent.with_alpha(0.14));
@@ -560,7 +677,7 @@ unsafe fn paint(hwnd: HWND) {
         );
         y += pxf(30.0, scale);
         r.draw_text(
-            subtitle,
+            &subtitle,
             RectF::new(pad, y, cw, pxf(18.0, scale)),
             pxf(11.5, scale),
             FontKind::Regular,
@@ -584,9 +701,17 @@ unsafe fn paint(hwnd: HWND) {
             pal.rim_bot,
         );
         let dest_lbl = if is_uninstall {
-            format!("Install folder: {}", opts.install_dir.display())
+            format!(
+                "{} {}",
+                tr("setup.install_folder", "Install folder:"),
+                opts.install_dir.display()
+            )
         } else {
-            format!("Install to: {}\\bin", opts.install_dir.display())
+            format!(
+                "{} {}\\bin",
+                tr("setup.install_to", "Install to:"),
+                opts.install_dir.display()
+            )
         };
         r.draw_text(
             &dest_lbl,
@@ -614,15 +739,15 @@ unsafe fn paint(hwnd: HWND) {
                 pal.rim_bot,
             );
             let lines = [
-                "• Stops QuickSearch, Rust Explorer, Rust Taskbar & Settings",
-                "• Restores native Windows taskbar and search box defaults",
-                "• Restores HKCU folder associations from automatic backups",
-                "• Removes Start Menu, Startup, Desktop & Installed Apps entries",
+                tr("setup.uninstall_line_1", "• Stops QuickSearch, Rust Explorer, Rust Taskbar & Settings"),
+                tr("setup.uninstall_line_2", "• Restores native Windows taskbar and search box defaults"),
+                tr("setup.uninstall_line_3", "• Restores HKCU folder & drive associations safely"),
+                tr("setup.uninstall_line_4", "• Removes Start Menu, Startup, Desktop & Installed Apps entries"),
             ];
             let mut ly = y + pxf(16.0, scale);
             for line in lines {
                 r.draw_text(
-                    line,
+                    &line,
                     RectF::new(pad + pxf(16.0, scale), ly, cw - pxf(32.0, scale), pxf(20.0, scale)),
                     pxf(11.5, scale),
                     FontKind::Regular,
@@ -643,8 +768,8 @@ unsafe fn paint(hwnd: HWND) {
                 pad,
                 y,
                 cw,
-                "Also remove saved themes & configuration",
-                "Deletes theme.json, custom_theme.json & app config files",
+                &tr("setup.remove_data_title", "Also remove saved themes & configuration"),
+                &tr("setup.remove_data_desc", "Deletes theme.json, custom_theme.json & app config files"),
                 opts.remove_user_data,
                 interactive,
                 Action::ToggleRemoveData,
@@ -659,8 +784,8 @@ unsafe fn paint(hwnd: HWND) {
                 pad,
                 y,
                 cw,
-                "QuickSearch & Start Menu",
-                "Spotlight search, Start Menu & folder context search",
+                &tr("setup.qs_title", "QuickSearch & Start Menu"),
+                &tr("setup.qs_desc", "Spotlight search, Start Menu & folder context search"),
                 opts.install_quicksearch,
                 interactive,
                 Action::ToggleQuickSearch,
@@ -674,8 +799,8 @@ unsafe fn paint(hwnd: HWND) {
                 pad,
                 y,
                 cw,
-                "Rust Explorer",
-                "Lightweight file explorer + default HKCU folder handler",
+                &tr("setup.explorer_title", "Rust Explorer"),
+                &tr("setup.explorer_desc", "Lightweight file explorer + default HKCU folder & drive handler"),
                 opts.install_explorer,
                 interactive,
                 Action::ToggleExplorer,
@@ -689,8 +814,8 @@ unsafe fn paint(hwnd: HWND) {
                 pad,
                 y,
                 cw,
-                "Rust Taskbar",
-                "Glass taskbar, flyouts & hidden tray overflow",
+                &tr("setup.taskbar_title", "Rust Taskbar"),
+                &tr("setup.taskbar_desc", "Native-style taskbar, flyouts & hidden tray overflow"),
                 opts.install_taskbar,
                 interactive,
                 Action::ToggleTaskbar,
@@ -704,8 +829,8 @@ unsafe fn paint(hwnd: HWND) {
                 pad,
                 y,
                 cw,
-                "Start with Windows",
-                "Launch QuickSearch & Rust Taskbar automatically at sign-in",
+                &tr("setup.autostart_title", "Start with Windows"),
+                &tr("setup.autostart_desc", "Launch QuickSearch & Rust Taskbar automatically at sign-in"),
                 opts.start_with_windows,
                 interactive,
                 Action::ToggleAutoStart,
@@ -719,8 +844,8 @@ unsafe fn paint(hwnd: HWND) {
                 pad,
                 y,
                 cw,
-                "Create Desktop shortcuts",
-                "Add Rust Explorer & Win-Lite Settings to your Desktop",
+                &tr("setup.desktop_title", "Create Desktop shortcuts"),
+                &tr("setup.desktop_desc", "Add Rust Explorer & Win-Lite Settings to your Desktop"),
                 opts.create_desktop_shortcut,
                 interactive,
                 Action::ToggleDesktopShortcut,
@@ -734,8 +859,8 @@ unsafe fn paint(hwnd: HWND) {
                 pad,
                 y,
                 cw,
-                "Launch Win-Lite after install",
-                "Start the suite & open Settings immediately when done",
+                &tr("setup.launch_title", "Launch Win-Lite after install"),
+                &tr("setup.launch_desc", "Start the suite & open Settings immediately when done"),
                 opts.launch_after_install,
                 interactive,
                 Action::ToggleLaunchAfter,
@@ -796,7 +921,7 @@ unsafe fn paint(hwnd: HWND) {
                     &pal,
                     scale,
                     RectF::new(left_x, btn_y, left_w, btn_h),
-                    "Cancel",
+                    &tr("common.cancel", "Cancel"),
                     false,
                     false,
                     true,
@@ -809,10 +934,10 @@ unsafe fn paint(hwnd: HWND) {
                     &pal,
                     scale,
                     RectF::new(right_x, btn_y, right_w, btn_h),
-                    if is_uninstall {
-                        "Uninstall & Restore"
+                    &if is_uninstall {
+                        tr("setup.btn_uninstall", "Uninstall & Restore")
                     } else {
-                        "Install Win-Lite"
+                        tr("setup.btn_install", "Install Win-Lite")
                     },
                     !is_uninstall,
                     is_uninstall,
@@ -828,10 +953,10 @@ unsafe fn paint(hwnd: HWND) {
                     &pal,
                     scale,
                     RectF::new(right_x, btn_y, right_w, btn_h),
-                    if is_uninstall {
-                        "Restoring..."
+                    &if is_uninstall {
+                        tr("setup.btn_restoring", "Restoring...")
                     } else {
-                        "Installing..."
+                        tr("setup.btn_installing", "Installing...")
                     },
                     !is_uninstall,
                     is_uninstall,
@@ -848,7 +973,7 @@ unsafe fn paint(hwnd: HWND) {
                         &pal,
                         scale,
                         RectF::new(left_x, btn_y, left_w, btn_h),
-                        "Open Settings",
+                        &tr("setup.btn_open_settings", "Open Settings"),
                         false,
                         false,
                         true,
@@ -862,7 +987,7 @@ unsafe fn paint(hwnd: HWND) {
                     &pal,
                     scale,
                     RectF::new(right_x, btn_y, right_w, btn_h),
-                    "Close",
+                    &tr("common.close", "Close"),
                     true,
                     false,
                     true,
@@ -877,7 +1002,7 @@ unsafe fn paint(hwnd: HWND) {
                     &pal,
                     scale,
                     RectF::new(right_x, btn_y, right_w, btn_h),
-                    "Close",
+                    &tr("common.close", "Close"),
                     false,
                     false,
                     true,
@@ -1011,6 +1136,9 @@ unsafe extern "system" fn wnd_proc(
             if let Some(dir) = self_del {
                 schedule_self_delete(&dir);
             }
+            D2D.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1019,6 +1147,7 @@ unsafe extern "system" fn wnd_proc(
 }
 
 pub fn run(opts: InstallOptions) -> i32 {
+    set_active_language(opts.language.clone());
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = theme_win::init_native_menu_theme();
@@ -1067,11 +1196,11 @@ pub fn run(opts: InstallOptions) -> i32 {
         let y = ((sy - win_h) / 2).max(0);
 
         let title = if opts.mode == InstallMode::Uninstall {
-            "Uninstall Win-Lite"
+            tr("setup.uninstall_title", "Uninstall Win-Lite")
         } else {
-            "Win-Lite Setup"
+            tr("setup.title", "Win-Lite Setup")
         };
-        let title_w = to_wide(title);
+        let title_w = to_wide(&title);
         let Ok(hwnd) = CreateWindowExW(
             Default::default(),
             PCWSTR(class_w.as_ptr()),
@@ -1101,6 +1230,10 @@ pub fn run(opts: InstallOptions) -> i32 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        D2D.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        win_lite_core::d2d::shutdown_shared_factories();
         0
     }
 }

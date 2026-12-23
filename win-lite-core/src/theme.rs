@@ -367,8 +367,7 @@ impl BackdropKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
     #[default]
-    AdaptiveLiquidGlass,
-    OriginalFluentMica,
+    Default,
     OledObsidian,
     LinearDark,
     VisionFrostedGlass,
@@ -396,8 +395,7 @@ pub struct ThemeMeta {
 
 impl ThemePreset {
     pub const ALL: &'static [ThemePreset] = &[
-        ThemePreset::AdaptiveLiquidGlass,
-        ThemePreset::OriginalFluentMica,
+        ThemePreset::Default,
         ThemePreset::OledObsidian,
         ThemePreset::LinearDark,
         ThemePreset::VisionFrostedGlass,
@@ -409,8 +407,7 @@ impl ThemePreset {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            ThemePreset::AdaptiveLiquidGlass => "liquid_glass",
-            ThemePreset::OriginalFluentMica => "original_mica",
+            ThemePreset::Default => "default",
             ThemePreset::OledObsidian => "oled_obsidian",
             ThemePreset::LinearDark => "linear_dark",
             ThemePreset::VisionFrostedGlass => "vision_frosted",
@@ -423,8 +420,7 @@ impl ThemePreset {
 
     pub fn parse(s: &str) -> Self {
         match s.trim() {
-            "liquid_glass" => ThemePreset::AdaptiveLiquidGlass,
-            "original_mica" => ThemePreset::OriginalFluentMica,
+            "default" | "liquid_glass" | "original_mica" => ThemePreset::Default,
             "oled_obsidian" => ThemePreset::OledObsidian,
             "linear_dark" => ThemePreset::LinearDark,
             "vision_frosted" => ThemePreset::VisionFrostedGlass,
@@ -432,14 +428,13 @@ impl ThemePreset {
             "catppuccin_latte" => ThemePreset::CatppuccinLatte,
             "tokyo_night" => ThemePreset::TokyoNight,
             "custom" => ThemePreset::Custom,
-            _ => ThemePreset::AdaptiveLiquidGlass,
+            _ => ThemePreset::Default,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            ThemePreset::AdaptiveLiquidGlass => "Liquid Glass",
-            ThemePreset::OriginalFluentMica => "Original Mica",
+            ThemePreset::Default => "Default",
             ThemePreset::OledObsidian => "OLED Obsidian",
             ThemePreset::LinearDark => "Linear Dark",
             ThemePreset::VisionFrostedGlass => "Vision Glass",
@@ -466,32 +461,18 @@ impl ThemePreset {
 
     pub fn meta(self) -> ThemeMeta {
         match self {
-            ThemePreset::AdaptiveLiquidGlass => ThemeMeta {
-                id: "liquid_glass",
-                name: "Adaptive Liquid Glass",
-                subtitle: "Pure transparent glass (zero blur), squircles & system accent",
-                material_label: "Clear Glass",
-                ram_tier: "Lowest",
-                ram_estimate: "~44 MB · 0 MB DWM",
-                backdrop: BackdropKind::ClearGlass,
-                use_squircles: true,
-                forced_mode: None,
-                swatch_bg: RgbColor::from_hex(0x0E1118),
-                swatch_panel: RgbColor::from_hex(0x22293A),
-                swatch_accent: RgbColor::from_hex(0x3B9EFF),
-            },
-            ThemePreset::OriginalFluentMica => ThemeMeta {
-                id: "original_mica",
-                name: "Original (Win11 Mica)",
-                subtitle: "Classic Fluent Mica surface with native Windows accent",
-                material_label: "Win11 Mica",
+            ThemePreset::Default => ThemeMeta {
+                id: "default",
+                name: "Default",
+                subtitle: "Native Windows Fluent look matching Light/Dark mode & accent",
+                material_label: "Windows Mica",
                 ram_tier: "Low",
                 ram_estimate: "~46 MB · ~3 MB DWM",
                 backdrop: BackdropKind::Mica,
                 use_squircles: false,
                 forced_mode: None,
-                swatch_bg: RgbColor::from_hex(0x181615),
-                swatch_panel: RgbColor::from_hex(0x2A2726),
+                swatch_bg: RgbColor::from_hex(0x202020),
+                swatch_panel: RgbColor::from_hex(0x2C2C2C),
                 swatch_accent: RgbColor::from_hex(0x0078D4),
             },
             ThemePreset::OledObsidian => ThemeMeta {
@@ -785,9 +766,7 @@ pub fn dwm_window_config(preset: ThemePreset, system_mode: ThemeMode) -> DwmWind
                 colors.border_colorref = colorref_from_hex(c.panel_hex);
             }
         }
-        ThemePreset::AdaptiveLiquidGlass
-        | ThemePreset::OriginalFluentMica
-        | ThemePreset::VisionFrostedGlass => {}
+        ThemePreset::Default | ThemePreset::VisionFrostedGlass => {}
     }
     let acrylic_fallback_abgr = match eff_mode {
         ThemeMode::Dark => 0x381E_1814,
@@ -1082,10 +1061,11 @@ mod tests {
             assert_eq!(preset.backdrop(), meta.backdrop);
             assert_eq!(preset.use_squircles(), meta.use_squircles);
         }
-        assert_eq!(
-            ThemePreset::parse("unknown_preset"),
-            ThemePreset::AdaptiveLiquidGlass
-        );
+        assert_eq!(ThemePreset::ALL.len(), 8);
+        assert_eq!(ThemePreset::parse("default"), ThemePreset::Default);
+        assert_eq!(ThemePreset::parse("liquid_glass"), ThemePreset::Default);
+        assert_eq!(ThemePreset::parse("original_mica"), ThemePreset::Default);
+        assert_eq!(ThemePreset::parse("unknown_preset"), ThemePreset::Default);
     }
 
     #[test]
@@ -1111,7 +1091,7 @@ mod tests {
         let latte = dwm_window_config(ThemePreset::CatppuccinLatte, ThemeMode::Dark);
         assert_eq!(latte.colors.immersive_dark, 0);
         assert_eq!(latte.backdrop, BackdropKind::Mica);
-        assert_eq!(ThemePreset::AdaptiveLiquidGlass.backdrop(), BackdropKind::ClearGlass);
+        assert_eq!(ThemePreset::Default.backdrop(), BackdropKind::Mica);
         assert_eq!(ThemePreset::VisionFrostedGlass.backdrop(), BackdropKind::Acrylic);
         assert_eq!(ThemePreset::parse("custom"), ThemePreset::Custom);
     }

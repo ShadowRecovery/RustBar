@@ -1,6 +1,7 @@
 //! CLI argument parsing and installation options for `WinLite-Setup.exe`.
 
 use std::path::{Path, PathBuf};
+use win_lite_core::i18n::LanguageSetting;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMode {
@@ -21,6 +22,7 @@ pub struct InstallOptions {
     pub launch_after_install: bool,
     pub remove_user_data: bool,
     pub silent: bool,
+    pub language: LanguageSetting,
 }
 
 impl InstallOptions {
@@ -36,6 +38,7 @@ impl InstallOptions {
             launch_after_install: true,
             remove_user_data: false,
             silent: false,
+            language: LanguageSetting::Auto,
         }
     }
 
@@ -88,6 +91,10 @@ pub fn parse_cli_args(args: &[String], default_dir: PathBuf) -> InstallOptions {
             if !dir_val.trim().is_empty() {
                 opts.install_dir = PathBuf::from(dir_val.trim());
             }
+        } else if let Some(lang_val) = arg.strip_prefix("--lang=") {
+            if !lang_val.trim().is_empty() {
+                opts.language = LanguageSetting::parse(lang_val);
+            }
         } else {
             match arg {
                 "--uninstall" | "/uninstall" => opts.mode = InstallMode::Uninstall,
@@ -97,6 +104,14 @@ pub fn parse_cli_args(args: &[String], default_dir: PathBuf) -> InstallOptions {
                     if let Some(next) = args.get(i + 1) {
                         if !next.trim().is_empty() {
                             opts.install_dir = PathBuf::from(next.trim());
+                        }
+                        i += 1;
+                    }
+                }
+                "--lang" => {
+                    if let Some(next) = args.get(i + 1) {
+                        if !next.trim().is_empty() {
+                            opts.language = LanguageSetting::parse(next);
                         }
                         i += 1;
                     }
@@ -197,6 +212,11 @@ mod tests {
         let vb = parse_cli_args(&s(&["--verify-bundle", "--dir", r"C:\Custom"]), def);
         assert_eq!(vb.mode, InstallMode::VerifyBundle);
         assert_eq!(vb.install_dir, PathBuf::from(r"C:\Custom"));
+
+        let lang_eq = parse_cli_args(&s(&["--lang=it"]), PathBuf::from("d"));
+        assert_eq!(lang_eq.language, LanguageSetting::parse("it"));
+        let lang_sp = parse_cli_args(&s(&["--lang", "fr"]), PathBuf::from("d"));
+        assert_eq!(lang_sp.language, LanguageSetting::parse("fr"));
     }
 
     #[test]

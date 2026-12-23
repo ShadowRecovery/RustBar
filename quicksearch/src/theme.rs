@@ -56,15 +56,14 @@ pub struct QuickSearchPalette {
 
 impl QuickSearchPalette {
     pub fn from_system(mode: ThemeMode, base_accent: RgbColor) -> Self {
-        Self::from_preset(ThemePreset::AdaptiveLiquidGlass, mode, base_accent)
+        Self::from_preset(ThemePreset::Default, mode, base_accent)
     }
 
     pub fn from_preset(preset: ThemePreset, system_mode: ThemeMode, base_accent: RgbColor) -> Self {
         let mode = preset.effective_mode(system_mode);
         let (accent_rgb, deep_rgb) = derive_accent_colors(base_accent, mode);
         match preset {
-            ThemePreset::AdaptiveLiquidGlass => Self::adaptive_liquid_glass(mode, accent_rgb, deep_rgb),
-            ThemePreset::OriginalFluentMica => Self::original_fluent_mica(mode, accent_rgb, deep_rgb),
+            ThemePreset::Default => Self::windows_default(mode, accent_rgb, deep_rgb),
             ThemePreset::OledObsidian => Self::oled_obsidian(),
             ThemePreset::LinearDark => Self::linear_dark(),
             ThemePreset::VisionFrostedGlass => Self::vision_frosted_glass(mode),
@@ -175,120 +174,35 @@ impl QuickSearchPalette {
         }
     }
 
-    fn adaptive_liquid_glass(mode: ThemeMode, accent_rgb: RgbColor, deep_rgb: RgbColor) -> Self {
-        match mode {
-            ThemeMode::Dark => Self {
-                glass_tint: Rgba::hex_alpha(0x121826, 0.36),
-                glass_rim: Rgba::rgb_u8(255, 255, 255, 0.30),
-                pill_bg: Rgba::hex_alpha(0x0B0F18, 0.32),
-                pill_hover: Rgba::rgb_u8(255, 255, 255, 0.14),
-                card: Rgba::rgb_u8(255, 255, 255, 0.08),
-                hover: Rgba::rgb_u8(255, 255, 255, 0.15),
-                selected: Rgba::from_rgb(accent_rgb, 0.26),
-                hairline: Rgba::rgb_u8(255, 255, 255, 0.14),
-                text: Rgba::hex_alpha(0xF7F9FC, 0.98),
-                muted: Rgba::hex_alpha(0xCBD5E8, 0.88),
-                accent: Rgba::from_rgb(accent_rgb, 1.0),
-                accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
-                accent_border: Rgba::from_rgb(accent_rgb, 0.72),
-                accent_soft_border: Rgba::from_rgb(accent_rgb, 0.48),
-                scope_bg: Rgba::from_rgb(deep_rgb, 0.30),
-                footer: Rgba::hex_alpha(0x090D16, 0.36),
-                danger: Rgba::hex_alpha(0xFF453A, 0.92),
-                badge_bg: Rgba::rgb_u8(34, 38, 48, 0.82),
-                tile_edit_bg: Rgba::rgb_u8(255, 255, 255, 0.05),
-                scrollbar: Rgba::rgb_u8(255, 255, 255, 0.26),
-                scrollbar_hover: Rgba::rgb_u8(255, 255, 255, 0.46),
-                drag_ghost_bg: Rgba::hex_alpha(0x161B26, 0.84),
-                avatar_text: Rgba::hex_alpha(0xF7F9FC, 0.98),
-                glass_top: Rgba::hex_alpha(0x121826, 0.36),
-                glass_bot: Rgba::hex_alpha(0x0A0E17, 0.44),
-                spotlight_top: Rgba::hex_alpha(0x141B2B, 0.38),
-                spotlight_bot: Rgba::hex_alpha(0x0B0F1A, 0.46),
-                sheen_top: Rgba::rgb_u8(255, 255, 255, 0.14),
-                rim_top: Rgba::rgb_u8(255, 255, 255, 0.46),
-                rim_mid: Rgba::rgb_u8(255, 255, 255, 0.16),
-                rim_bot: Rgba::rgb_u8(255, 255, 255, 0.06),
-                card_top: Rgba::rgb_u8(255, 255, 255, 0.10),
-                card_bot: Rgba::rgb_u8(255, 255, 255, 0.04),
-                pill_top: Rgba::hex_alpha(0x161D2B, 0.34),
-                pill_bot: Rgba::hex_alpha(0x0B0E16, 0.42),
-                selected_top: Rgba::from_rgb(accent_rgb, 0.32),
-                selected_bot: Rgba::from_rgb(deep_rgb, 0.20),
-                input_bg: Rgba::hex_alpha(0x080B10, 0.32),
-            },
-            ThemeMode::Light => Self {
-                glass_tint: Rgba::hex_alpha(0xF6F9FF, 0.48),
-                glass_rim: Rgba::hex_alpha(0xFFFFFF, 0.80),
-                pill_bg: Rgba::hex_alpha(0xFFFFFF, 0.44),
-                pill_hover: Rgba::hex_alpha(0xFFFFFF, 0.68),
-                card: Rgba::hex_alpha(0xFFFFFF, 0.38),
-                hover: Rgba::hex_alpha(0xFFFFFF, 0.68),
-                selected: Rgba::from_rgb(accent_rgb, 0.22),
-                hairline: Rgba::hex_alpha(0x141C2B, 0.13),
-                text: Rgba::hex_alpha(0x11151E, 0.97),
-                muted: Rgba::hex_alpha(0x3B4457, 0.88),
-                accent: Rgba::from_rgb(accent_rgb, 1.0),
-                accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
-                accent_border: Rgba::from_rgb(accent_rgb, 0.68),
-                accent_soft_border: Rgba::from_rgb(accent_rgb, 0.46),
-                scope_bg: Rgba::from_rgb(accent_rgb, 0.18),
-                footer: Rgba::hex_alpha(0xE8EEF7, 0.44),
-                danger: Rgba::hex_alpha(0xD8302A, 0.94),
-                badge_bg: Rgba::hex_alpha(0xEDF2FA, 0.84),
-                tile_edit_bg: Rgba::hex_alpha(0xFFFFFF, 0.30),
-                scrollbar: Rgba::hex_alpha(0x141C2B, 0.26),
-                scrollbar_hover: Rgba::hex_alpha(0x141C2B, 0.46),
-                drag_ghost_bg: Rgba::hex_alpha(0xF8FAFE, 0.88),
-                avatar_text: Rgba::rgb_u8(255, 255, 255, 0.98),
-                glass_top: Rgba::hex_alpha(0xF6F9FF, 0.46),
-                glass_bot: Rgba::hex_alpha(0xE8EFFA, 0.56),
-                spotlight_top: Rgba::hex_alpha(0xFFFFFF, 0.48),
-                spotlight_bot: Rgba::hex_alpha(0xEEF3FB, 0.56),
-                sheen_top: Rgba::hex_alpha(0xFFFFFF, 0.48),
-                rim_top: Rgba::hex_alpha(0xFFFFFF, 0.88),
-                rim_mid: Rgba::hex_alpha(0xFFFFFF, 0.46),
-                rim_bot: Rgba::hex_alpha(0x141C2B, 0.14),
-                card_top: Rgba::hex_alpha(0xFFFFFF, 0.44),
-                card_bot: Rgba::hex_alpha(0xF4F7FC, 0.28),
-                pill_top: Rgba::hex_alpha(0xFFFFFF, 0.48),
-                pill_bot: Rgba::hex_alpha(0xEFF3FA, 0.36),
-                selected_top: Rgba::from_rgb(accent_rgb, 0.26),
-                selected_bot: Rgba::from_rgb(deep_rgb, 0.16),
-                input_bg: Rgba::hex_alpha(0xFFFFFF, 0.44),
-            },
-        }
-    }
-
-    fn original_fluent_mica(mode: ThemeMode, accent_rgb: RgbColor, deep_rgb: RgbColor) -> Self {
+    fn windows_default(mode: ThemeMode, accent_rgb: RgbColor, deep_rgb: RgbColor) -> Self {
         match mode {
             ThemeMode::Dark => {
-                let rim = Rgba::rgb_u8(255, 255, 255, 0.12);
-                let base = Rgba::hex_alpha(0x1C1818, 0.84);
-                let card = Rgba::hex_alpha(0x2A2726, 0.88);
+                let rim = Rgba::rgb_u8(255, 255, 255, 0.10);
+                let base = Rgba::hex_alpha(0x202020, 0.93);
+                let card = Rgba::hex_alpha(0x2B2B2B, 0.95);
                 Self {
                     glass_tint: base,
                     glass_rim: rim,
-                    pill_bg: Rgba::hex_alpha(0x282423, 0.88),
-                    pill_hover: Rgba::rgb_u8(255, 255, 255, 0.10),
+                    pill_bg: Rgba::hex_alpha(0x2B2B2B, 0.95),
+                    pill_hover: Rgba::rgb_u8(255, 255, 255, 0.09),
                     card,
-                    hover: Rgba::rgb_u8(255, 255, 255, 0.10),
-                    selected: Rgba::from_rgb(accent_rgb, 0.25),
+                    hover: Rgba::rgb_u8(255, 255, 255, 0.09),
+                    selected: Rgba::from_rgb(accent_rgb, 0.24),
                     hairline: rim,
-                    text: Rgba::hex_alpha(0xF5F5F5, 0.97),
-                    muted: Rgba::hex_alpha(0xB8B5B2, 0.88),
+                    text: Rgba::hex_alpha(0xF5F5F5, 0.98),
+                    muted: Rgba::hex_alpha(0xBDBDBD, 0.88),
                     accent: Rgba::from_rgb(accent_rgb, 1.0),
                     accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
                     accent_border: Rgba::from_rgb(accent_rgb, 0.68),
                     accent_soft_border: Rgba::from_rgb(accent_rgb, 0.46),
                     scope_bg: Rgba::from_rgb(deep_rgb, 0.30),
-                    footer: Rgba::hex_alpha(0x171413, 0.86),
+                    footer: Rgba::hex_alpha(0x1B1B1B, 0.95),
                     danger: Rgba::hex_alpha(0xF87171, 0.94),
-                    badge_bg: Rgba::hex_alpha(0x2C2827, 0.92),
+                    badge_bg: Rgba::hex_alpha(0x2F2F2F, 0.95),
                     tile_edit_bg: Rgba::rgb_u8(255, 255, 255, 0.05),
                     scrollbar: Rgba::rgb_u8(255, 255, 255, 0.24),
                     scrollbar_hover: Rgba::rgb_u8(255, 255, 255, 0.44),
-                    drag_ghost_bg: Rgba::hex_alpha(0x221F1E, 0.94),
+                    drag_ghost_bg: Rgba::hex_alpha(0x262626, 0.96),
                     avatar_text: Rgba::hex_alpha(0xF7F9FC, 0.98),
                     glass_top: base,
                     glass_bot: base,
@@ -302,38 +216,38 @@ impl QuickSearchPalette {
                     card_bot: card,
                     pill_top: card,
                     pill_bot: card,
-                    selected_top: Rgba::from_rgb(accent_rgb, 0.26),
-                    selected_bot: Rgba::from_rgb(accent_rgb, 0.26),
-                    input_bg: Rgba::hex_alpha(0x141211, 0.90),
+                    selected_top: Rgba::from_rgb(accent_rgb, 0.24),
+                    selected_bot: Rgba::from_rgb(accent_rgb, 0.24),
+                    input_bg: Rgba::hex_alpha(0x191919, 0.96),
                 }
             }
             ThemeMode::Light => {
                 let rim = Rgba::rgb_u8(0, 0, 0, 0.09);
-                let base = Rgba::hex_alpha(0xF3F3F3, 0.88);
-                let card = Rgba::hex_alpha(0xFFFFFF, 0.92);
+                let base = Rgba::hex_alpha(0xF3F3F3, 0.95);
+                let card = Rgba::hex_alpha(0xFFFFFF, 0.97);
                 Self {
                     glass_tint: base,
                     glass_rim: rim,
-                    pill_bg: Rgba::hex_alpha(0xECECEC, 0.90),
+                    pill_bg: Rgba::hex_alpha(0xECECEC, 0.95),
                     pill_hover: Rgba::rgb_u8(0, 0, 0, 0.06),
                     card,
-                    hover: Rgba::rgb_u8(0, 0, 0, 0.06),
+                    hover: Rgba::rgb_u8(0, 0, 0, 0.055),
                     selected: Rgba::from_rgb(accent_rgb, 0.18),
                     hairline: rim,
-                    text: Rgba::hex_alpha(0x1A1A1A, 0.96),
+                    text: Rgba::hex_alpha(0x1A1A1A, 0.97),
                     muted: Rgba::hex_alpha(0x5C5C5C, 0.88),
                     accent: Rgba::from_rgb(accent_rgb, 1.0),
                     accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
                     accent_border: Rgba::from_rgb(accent_rgb, 0.68),
                     accent_soft_border: Rgba::from_rgb(accent_rgb, 0.46),
-                    scope_bg: Rgba::from_rgb(accent_rgb, 0.18),
-                    footer: Rgba::hex_alpha(0xEAEAEA, 0.90),
+                    scope_bg: Rgba::from_rgb(accent_rgb, 0.16),
+                    footer: Rgba::hex_alpha(0xEBEBEB, 0.96),
                     danger: Rgba::hex_alpha(0xC42B1C, 0.94),
-                    badge_bg: Rgba::hex_alpha(0xEBEBEB, 0.92),
+                    badge_bg: Rgba::hex_alpha(0xECECEC, 0.95),
                     tile_edit_bg: Rgba::rgb_u8(0, 0, 0, 0.04),
                     scrollbar: Rgba::rgb_u8(0, 0, 0, 0.24),
                     scrollbar_hover: Rgba::rgb_u8(0, 0, 0, 0.42),
-                    drag_ghost_bg: Rgba::hex_alpha(0xF8F8F8, 0.95),
+                    drag_ghost_bg: Rgba::hex_alpha(0xF8F8F8, 0.97),
                     avatar_text: Rgba::rgb_u8(255, 255, 255, 0.98),
                     glass_top: base,
                     glass_bot: base,
@@ -349,7 +263,7 @@ impl QuickSearchPalette {
                     pill_bot: card,
                     selected_top: Rgba::from_rgb(accent_rgb, 0.18),
                     selected_bot: Rgba::from_rgb(accent_rgb, 0.18),
-                    input_bg: Rgba::hex_alpha(0xFFFFFF, 0.94),
+                    input_bg: Rgba::hex_alpha(0xFFFFFF, 0.98),
                 }
             }
         }
@@ -752,8 +666,8 @@ mod tests {
         assert!(dark.glass_tint.r < 0.2 && dark.text.r > 0.8);
         assert!(light.glass_tint.r > 0.8 && light.text.r < 0.2);
         assert!(dark.spotlight_top.r < 0.2 && light.spotlight_top.r > 0.85);
-        assert!(dark.rim_top.a > dark.rim_bot.a);
-        assert!(light.rim_top.a > light.rim_bot.a);
+        assert!(dark.rim_top.a >= dark.rim_bot.a && dark.sheen_top.a == 0.0);
+        assert!(light.rim_top.a >= light.rim_bot.a && light.sheen_top.a == 0.0);
         // Avatar initials always remain bright white on top of the accent badge.
         assert!(light.avatar_text.r > 0.9 && dark.avatar_text.r > 0.9);
     }
@@ -784,7 +698,7 @@ mod tests {
 
     #[test]
     fn all_presets_roundtrip_and_maintain_contrast() {
-        assert_eq!(ThemePreset::ALL.len(), 9);
+        assert_eq!(ThemePreset::ALL.len(), 8);
         let accent = RgbColor::from_hex(0x0078D4);
         for &preset in ThemePreset::ALL {
             assert_eq!(ThemePreset::parse(preset.as_str()), preset);

@@ -56,15 +56,14 @@ pub struct ExplorerPalette {
 
 impl ExplorerPalette {
     pub fn from_system(mode: ThemeMode, base_accent: RgbColor) -> Self {
-        Self::from_preset(ThemePreset::AdaptiveLiquidGlass, mode, base_accent)
+        Self::from_preset(ThemePreset::Default, mode, base_accent)
     }
 
     pub fn from_preset(preset: ThemePreset, system_mode: ThemeMode, base_accent: RgbColor) -> Self {
         let mode = preset.effective_mode(system_mode);
         let (accent_rgb, deep_rgb) = derive_accent_colors(base_accent, mode);
         match preset {
-            ThemePreset::AdaptiveLiquidGlass => Self::adaptive_liquid_glass(mode, accent_rgb, deep_rgb),
-            ThemePreset::OriginalFluentMica => Self::original_fluent_mica(mode, accent_rgb, deep_rgb),
+            ThemePreset::Default => Self::windows_default(mode, accent_rgb, deep_rgb),
             ThemePreset::OledObsidian => Self::oled_obsidian(),
             ThemePreset::LinearDark => Self::linear_dark(),
             ThemePreset::VisionFrostedGlass => Self::vision_frosted_glass(mode),
@@ -193,119 +192,32 @@ impl ExplorerPalette {
         }
     }
 
-    fn adaptive_liquid_glass(mode: ThemeMode, accent_rgb: RgbColor, deep_rgb: RgbColor) -> Self {
-        match mode {
-            ThemeMode::Dark => Self {
-                mica_base: Rgba::hex_alpha(0x0E131E, 0.22),
-                nav_bg: Rgba::hex_alpha(0x141A28, 0.20),
-                cmd_bg: Rgba::hex_alpha(0x141A28, 0.22),
-                sidebar_bg: Rgba::hex_alpha(0x1A2233, 0.16),
-                content_bg: Rgba::hex_alpha(0x0B0F18, 0.22),
-                tab_active: Rgba::rgb_u8(255, 255, 255, 0.14),
-                pill_bg: Rgba::rgb_u8(255, 255, 255, 0.08),
-                card_bg: Rgba::rgb_u8(255, 255, 255, 0.08),
-                hover: Rgba::rgb_u8(255, 255, 255, 0.14),
-                selected: Rgba::from_rgb(accent_rgb, 0.26),
-                drop_fill: Rgba::from_rgb(accent_rgb, 0.30),
-                hairline: Rgba::rgb_u8(255, 255, 255, 0.14),
-                text: Rgba::hex_alpha(0xF7F9FC, 0.98),
-                muted: Rgba::hex_alpha(0xCBD5E8, 0.88),
-                disabled: Rgba::rgb_u8(142, 150, 168, 0.50),
-                accent: Rgba::from_rgb(accent_rgb, 1.0),
-                accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
-                warn: Rgba::hex_alpha(0xFF5F57, 1.0),
-                bar_track: Rgba::rgb_u8(255, 255, 255, 0.14),
-                scrollbar: Rgba::rgb_u8(255, 255, 255, 0.28),
-                modal_backdrop: Rgba::rgb_u8(8, 10, 15, 0.38),
-                modal_bg: Rgba::hex_alpha(0x121826, 0.62),
-                glass_top: Rgba::hex_alpha(0x0E131E, 0.22),
-                glass_bot: Rgba::hex_alpha(0x080B12, 0.28),
-                sidebar_top: Rgba::hex_alpha(0x1A2233, 0.16),
-                sidebar_bot: Rgba::hex_alpha(0x101522, 0.22),
-                content_top: Rgba::hex_alpha(0x0B0F18, 0.22),
-                content_bot: Rgba::hex_alpha(0x070A11, 0.28),
-                card_top: Rgba::rgb_u8(255, 255, 255, 0.10),
-                card_bot: Rgba::rgb_u8(255, 255, 255, 0.04),
-                input_bg: Rgba::hex_alpha(0x080B10, 0.28),
-                selected_top: Rgba::from_rgb(accent_rgb, 0.34),
-                selected_bot: Rgba::from_rgb(deep_rgb, 0.20),
-                sheen_top: Rgba::rgb_u8(255, 255, 255, 0.14),
-                rim_top: Rgba::rgb_u8(255, 255, 255, 0.46),
-                rim_mid: Rgba::rgb_u8(255, 255, 255, 0.16),
-                rim_bot: Rgba::rgb_u8(255, 255, 255, 0.06),
-                modal_top: Rgba::hex_alpha(0x121826, 0.58),
-                modal_bot: Rgba::hex_alpha(0x0B0F18, 0.68),
-            },
-            ThemeMode::Light => Self {
-                mica_base: Rgba::hex_alpha(0xF2F7FF, 0.30),
-                nav_bg: Rgba::hex_alpha(0xF8FAFE, 0.26),
-                cmd_bg: Rgba::hex_alpha(0xF8FAFE, 0.28),
-                sidebar_bg: Rgba::hex_alpha(0xFFFFFF, 0.24),
-                content_bg: Rgba::hex_alpha(0xFFFFFF, 0.32),
-                tab_active: Rgba::hex_alpha(0xFFFFFF, 0.66),
-                pill_bg: Rgba::rgb_u8(255, 255, 255, 0.40),
-                card_bg: Rgba::hex_alpha(0xFFFFFF, 0.40),
-                hover: Rgba::hex_alpha(0xFFFFFF, 0.66),
-                selected: Rgba::from_rgb(accent_rgb, 0.22),
-                drop_fill: Rgba::from_rgb(accent_rgb, 0.28),
-                hairline: Rgba::hex_alpha(0x141C2B, 0.13),
-                text: Rgba::hex_alpha(0x11151E, 0.97),
-                muted: Rgba::hex_alpha(0x3B4457, 0.88),
-                disabled: Rgba::rgb_u8(120, 130, 148, 0.60),
-                accent: Rgba::from_rgb(accent_rgb, 1.0),
-                accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
-                warn: Rgba::hex_alpha(0xD93832, 1.0),
-                bar_track: Rgba::hex_alpha(0x141C2B, 0.12),
-                scrollbar: Rgba::hex_alpha(0x141C2B, 0.28),
-                modal_backdrop: Rgba::rgb_u8(20, 26, 38, 0.26),
-                modal_bg: Rgba::hex_alpha(0xF8FAFE, 0.70),
-                glass_top: Rgba::hex_alpha(0xF2F7FF, 0.30),
-                glass_bot: Rgba::hex_alpha(0xE4ECF8, 0.38),
-                sidebar_top: Rgba::hex_alpha(0xFFFFFF, 0.24),
-                sidebar_bot: Rgba::hex_alpha(0xEDF2FA, 0.30),
-                content_top: Rgba::hex_alpha(0xFFFFFF, 0.32),
-                content_bot: Rgba::hex_alpha(0xF4F8FF, 0.40),
-                card_top: Rgba::hex_alpha(0xFFFFFF, 0.44),
-                card_bot: Rgba::hex_alpha(0xF4F7FC, 0.28),
-                input_bg: Rgba::hex_alpha(0xFFFFFF, 0.40),
-                selected_top: Rgba::from_rgb(accent_rgb, 0.26),
-                selected_bot: Rgba::from_rgb(deep_rgb, 0.16),
-                sheen_top: Rgba::hex_alpha(0xFFFFFF, 0.46),
-                rim_top: Rgba::hex_alpha(0xFFFFFF, 0.88),
-                rim_mid: Rgba::hex_alpha(0xFFFFFF, 0.46),
-                rim_bot: Rgba::hex_alpha(0x141C2B, 0.14),
-                modal_top: Rgba::hex_alpha(0xF8FAFE, 0.66),
-                modal_bot: Rgba::hex_alpha(0xEBF0F8, 0.74),
-            },
-        }
-    }
-
-    fn original_fluent_mica(mode: ThemeMode, accent_rgb: RgbColor, deep_rgb: RgbColor) -> Self {
+    fn windows_default(mode: ThemeMode, accent_rgb: RgbColor, deep_rgb: RgbColor) -> Self {
         match mode {
             ThemeMode::Dark => {
-                let rim = Rgba::rgb_u8(255, 255, 255, 0.10);
-                let base = Rgba::hex_alpha(0x1C1818, 0.72);
-                let nav = Rgba::hex_alpha(0x1E1B1A, 0.80);
-                let side = Rgba::hex_alpha(0x221F1E, 0.72);
-                let content = Rgba::hex_alpha(0x181615, 0.88);
-                let card = Rgba::hex_alpha(0x2A2726, 0.86);
-                let modal = Rgba::hex_alpha(0x201D1C, 0.96);
+                let rim = Rgba::rgb_u8(255, 255, 255, 0.09);
+                let base = Rgba::hex_alpha(0x202020, 0.93);
+                let nav = Rgba::hex_alpha(0x202020, 0.96);
+                let side = Rgba::hex_alpha(0x1E1E1E, 0.94);
+                let content = Rgba::hex_alpha(0x191919, 0.97);
+                let card = Rgba::hex_alpha(0x2B2B2B, 0.95);
+                let modal = Rgba::hex_alpha(0x242424, 0.98);
                 Self {
                     mica_base: base,
                     nav_bg: nav,
                     cmd_bg: nav,
                     sidebar_bg: side,
                     content_bg: content,
-                    tab_active: Rgba::hex_alpha(0x2D2928, 0.94),
-                    pill_bg: Rgba::hex_alpha(0x2C2827, 0.82),
+                    tab_active: Rgba::hex_alpha(0x2D2D2D, 0.98),
+                    pill_bg: Rgba::hex_alpha(0x2B2B2B, 0.94),
                     card_bg: card,
-                    hover: Rgba::rgb_u8(255, 255, 255, 0.09),
-                    selected: Rgba::from_rgb(accent_rgb, 0.25),
+                    hover: Rgba::rgb_u8(255, 255, 255, 0.08),
+                    selected: Rgba::from_rgb(accent_rgb, 0.24),
                     drop_fill: Rgba::from_rgb(accent_rgb, 0.28),
                     hairline: rim,
-                    text: Rgba::hex_alpha(0xF5F5F5, 0.97),
-                    muted: Rgba::hex_alpha(0xB8B5B2, 0.88),
-                    disabled: Rgba::rgb_u8(140, 136, 134, 0.50),
+                    text: Rgba::hex_alpha(0xF5F5F5, 0.98),
+                    muted: Rgba::hex_alpha(0xBDBDBD, 0.88),
+                    disabled: Rgba::rgb_u8(140, 140, 140, 0.55),
                     accent: Rgba::from_rgb(accent_rgb, 1.0),
                     accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
                     warn: Rgba::hex_alpha(0xF87171, 1.0),
@@ -321,9 +233,9 @@ impl ExplorerPalette {
                     content_bot: content,
                     card_top: card,
                     card_bot: card,
-                    input_bg: Rgba::hex_alpha(0x141211, 0.90),
-                    selected_top: Rgba::from_rgb(accent_rgb, 0.26),
-                    selected_bot: Rgba::from_rgb(accent_rgb, 0.26),
+                    input_bg: Rgba::hex_alpha(0x161616, 0.96),
+                    selected_top: Rgba::from_rgb(accent_rgb, 0.24),
+                    selected_bot: Rgba::from_rgb(accent_rgb, 0.24),
                     sheen_top: Rgba::rgb_u8(255, 255, 255, 0.0),
                     rim_top: rim,
                     rim_mid: rim,
@@ -334,26 +246,26 @@ impl ExplorerPalette {
             }
             ThemeMode::Light => {
                 let rim = Rgba::rgb_u8(0, 0, 0, 0.09);
-                let base = Rgba::hex_alpha(0xF3F3F3, 0.78);
-                let nav = Rgba::hex_alpha(0xF8F8F8, 0.86);
-                let side = Rgba::hex_alpha(0xF5F5F5, 0.78);
-                let content = Rgba::hex_alpha(0xFFFFFF, 0.92);
-                let card = Rgba::hex_alpha(0xFFFFFF, 0.90);
-                let modal = Rgba::hex_alpha(0xF9F9F9, 0.97);
+                let base = Rgba::hex_alpha(0xF3F3F3, 0.95);
+                let nav = Rgba::hex_alpha(0xF3F3F3, 0.97);
+                let side = Rgba::hex_alpha(0xF3F3F3, 0.95);
+                let content = Rgba::hex_alpha(0xFFFFFF, 0.98);
+                let card = Rgba::hex_alpha(0xFFFFFF, 0.97);
+                let modal = Rgba::hex_alpha(0xF9F9F9, 0.98);
                 Self {
                     mica_base: base,
                     nav_bg: nav,
                     cmd_bg: nav,
                     sidebar_bg: side,
                     content_bg: content,
-                    tab_active: Rgba::hex_alpha(0xFFFFFF, 0.96),
-                    pill_bg: Rgba::hex_alpha(0xECECEC, 0.85),
+                    tab_active: Rgba::hex_alpha(0xFFFFFF, 0.99),
+                    pill_bg: Rgba::hex_alpha(0xECECEC, 0.95),
                     card_bg: card,
-                    hover: Rgba::rgb_u8(0, 0, 0, 0.055),
+                    hover: Rgba::rgb_u8(0, 0, 0, 0.05),
                     selected: Rgba::from_rgb(accent_rgb, 0.16),
                     drop_fill: Rgba::from_rgb(accent_rgb, 0.22),
                     hairline: rim,
-                    text: Rgba::hex_alpha(0x1A1A1A, 0.96),
+                    text: Rgba::hex_alpha(0x1A1A1A, 0.97),
                     muted: Rgba::hex_alpha(0x5C5C5C, 0.88),
                     disabled: Rgba::rgb_u8(130, 130, 130, 0.55),
                     accent: Rgba::from_rgb(accent_rgb, 1.0),
@@ -371,7 +283,7 @@ impl ExplorerPalette {
                     content_bot: content,
                     card_top: card,
                     card_bot: card,
-                    input_bg: Rgba::hex_alpha(0xFFFFFF, 0.94),
+                    input_bg: Rgba::hex_alpha(0xFFFFFF, 0.98),
                     selected_top: Rgba::from_rgb(accent_rgb, 0.18),
                     selected_bot: Rgba::from_rgb(accent_rgb, 0.18),
                     sheen_top: Rgba::rgb_u8(255, 255, 255, 0.0),
@@ -812,9 +724,9 @@ mod tests {
         assert!(light.content_bg.r > 0.9 && light.text.r < 0.2);
         assert!(dark.modal_bg.r < 0.2 && light.modal_bg.r > 0.9);
         assert!(dark.glass_top.r < 0.2 && light.glass_top.r > 0.9);
-        assert!(dark.rim_top.a > dark.rim_bot.a);
-        assert!(light.rim_top.a > light.rim_bot.a);
-        assert!(dark.selected_top.a > dark.selected_bot.a);
+        assert!(dark.rim_top.a >= dark.rim_bot.a && dark.sheen_top.a == 0.0);
+        assert!(light.rim_top.a >= light.rim_bot.a && light.sheen_top.a == 0.0);
+        assert!(dark.selected_top.a >= dark.selected_bot.a);
     }
 
     #[test]
@@ -832,7 +744,7 @@ mod tests {
 
     #[test]
     fn theme_presets_have_unique_ids_and_roundtrip() {
-        assert_eq!(ThemePreset::ALL.len(), 9);
+        assert_eq!(ThemePreset::ALL.len(), 8);
         let mut seen = std::collections::HashSet::new();
         for &preset in ThemePreset::ALL {
             let id = preset.as_str();
@@ -840,7 +752,7 @@ mod tests {
             assert_eq!(ThemePreset::parse(id), preset);
             assert_eq!(preset.meta().id, id);
         }
-        assert_eq!(ThemePreset::parse("unknown_theme"), ThemePreset::AdaptiveLiquidGlass);
+        assert_eq!(ThemePreset::parse("unknown_theme"), ThemePreset::Default);
     }
 
     #[test]
@@ -877,7 +789,7 @@ mod tests {
             BackdropKind::None
         );
         assert_eq!(
-            dwm_window_config(ThemePreset::OriginalFluentMica, ThemeMode::Dark)
+            dwm_window_config(ThemePreset::Default, ThemeMode::Dark)
                 .backdrop
                 .dwm_system_backdrop_value(),
             2

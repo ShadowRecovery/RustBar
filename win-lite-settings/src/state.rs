@@ -7,6 +7,7 @@ use rust_taskbar::config::{AppAlignment, Config as TaskbarConfig, TaskbarPositio
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use win_lite_core::i18n::{load_language_setting, save_language_setting, tr, LanguageSetting};
 use win_lite_core::theme::{
     load_shared_theme_preset, reload_custom_theme, save_custom_theme, save_shared_theme_preset,
     CustomThemeConfig, ThemePreset,
@@ -19,6 +20,7 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/Watchdogitsme/Win-lite/r
 pub const BACKUP_ALLOWLIST: &[&str] = &[
     "win-lite/theme.json",
     "win-lite/custom_theme.json",
+    "win-lite/language.json",
     "quicksearch/config.toml",
     "quicksearch/pinned.json",
     "quicksearch/app_folders.json",
@@ -90,6 +92,16 @@ impl SettingsTab {
         }
     }
 
+    pub fn tr_label(self) -> String {
+        match self {
+            SettingsTab::Appearance => tr("settings.tab_appearance", "Appearance"),
+            SettingsTab::QuickSearch => tr("settings.tab_quicksearch", "QuickSearch"),
+            SettingsTab::Taskbar => tr("settings.tab_taskbar", "Taskbar"),
+            SettingsTab::Explorer => tr("settings.tab_explorer", "Explorer"),
+            SettingsTab::System => tr("settings.tab_system", "System & RAM"),
+        }
+    }
+
     pub const fn subtitle(self) -> &'static str {
         match self {
             SettingsTab::Appearance => "Shared theme presets, glass material & live suite sync",
@@ -97,6 +109,31 @@ impl SettingsTab {
             SettingsTab::Taskbar => "Layout, clock, tray indicators & widgets guardian",
             SettingsTab::Explorer => "Default zoom, window geometry & quick launch",
             SettingsTab::System => "Live suite RAM usage, startup entries & launchers",
+        }
+    }
+
+    pub fn tr_subtitle(self) -> String {
+        match self {
+            SettingsTab::Appearance => tr(
+                "settings.sub_appearance",
+                "Shared theme presets, language & live suite sync",
+            ),
+            SettingsTab::QuickSearch => tr(
+                "settings.sub_quicksearch",
+                "Hotkey, Windows key hooks, indexing & guardian",
+            ),
+            SettingsTab::Taskbar => tr(
+                "settings.sub_taskbar",
+                "Layout, clock, tray indicators & widgets guardian",
+            ),
+            SettingsTab::Explorer => tr(
+                "settings.sub_explorer",
+                "Default zoom, window geometry & quick launch",
+            ),
+            SettingsTab::System => tr(
+                "settings.sub_system",
+                "Live suite RAM usage, startup entries & launchers",
+            ),
         }
     }
 
@@ -126,6 +163,7 @@ impl SettingsTab {
 pub struct SuiteSettings {
     pub theme: ThemePreset,
     pub custom_theme: CustomThemeConfig,
+    pub language: LanguageSetting,
     pub quicksearch: QuickSearchConfig,
     pub taskbar: TaskbarConfig,
     pub explorer: WindowState,
@@ -136,6 +174,7 @@ impl Default for SuiteSettings {
         Self {
             theme: ThemePreset::default(),
             custom_theme: CustomThemeConfig::default(),
+            language: LanguageSetting::Auto,
             quicksearch: QuickSearchConfig::default(),
             taskbar: TaskbarConfig::default(),
             explorer: WindowState::default(),
@@ -147,6 +186,7 @@ impl SuiteSettings {
     pub fn load() -> Self {
         let theme = load_shared_theme_preset().unwrap_or_default();
         let custom_theme = reload_custom_theme();
+        let language = load_language_setting();
         let quicksearch = QuickSearchConfig::load_or_create();
         let taskbar = TaskbarConfig::load_or_create();
         let mut explorer = load_window_state().unwrap_or_default();
@@ -154,10 +194,16 @@ impl SuiteSettings {
         Self {
             theme,
             custom_theme,
+            language,
             quicksearch,
             taskbar,
             explorer,
         }
+    }
+
+    pub fn save_language(&mut self, setting: LanguageSetting) {
+        self.language = setting.clone();
+        save_language_setting(&setting);
     }
 
     pub fn save_theme(&mut self, preset: ThemePreset) {

@@ -77,11 +77,12 @@ fn file_name_part(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// Bounded LIFO stack of reversible file operations for in-app `Ctrl+Z` undo.
+/// Bounded LIFO stack of reversible file operations for in-app `Ctrl+Z` undo / `Ctrl+Y` redo.
 #[derive(Debug, Clone)]
 pub struct UndoStack {
     capacity: usize,
     entries: VecDeque<UndoRecord>,
+    redo_entries: VecDeque<UndoRecord>,
 }
 
 impl Default for UndoStack {
@@ -92,13 +93,23 @@ impl Default for UndoStack {
 
 impl UndoStack {
     pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
         Self {
-            capacity: capacity.max(1),
-            entries: VecDeque::with_capacity(capacity.min(64)),
+            capacity: cap,
+            entries: VecDeque::with_capacity(cap.min(64)),
+            redo_entries: VecDeque::with_capacity(cap.min(64)),
         }
     }
 
     pub fn push(&mut self, record: UndoRecord) {
+        if record.is_empty_noop() {
+            return;
+        }
+        self.redo_entries.clear();
+        self.push_undo_keep_redo(record);
+    }
+
+    pub fn push_undo_keep_redo(&mut self, record: UndoRecord) {
         if record.is_empty_noop() {
             return;
         }
@@ -108,16 +119,46 @@ impl UndoStack {
         self.entries.push_back(record);
     }
 
+    pub fn push_redo(&mut self, record: UndoRecord) {
+        if record.is_empty_noop() {
+            return;
+        }
+        if self.redo_entries.len() >= self.capacity {
+            self.redo_entries.pop_front();
+        }
+        self.redo_entries.push_back(record);
+    }
+
     pub fn pop(&mut self) -> Option<UndoRecord> {
         self.entries.pop_back()
+    }
+
+    pub fn pop_redo(&mut self) -> Option<UndoRecord> {
+        self.redo_entries.pop_back()
     }
 
     pub fn peek_label(&self) -> Option<&str> {
         self.entries.back().map(|r| r.label.as_str())
     }
 
+    pub fn peek_redo_label(&self) -> Option<&str> {
+        self.redo_entries.back().map(|r| r.label.as_str())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_entries.is_empty()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo_entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -126,13 +167,15 @@ impl UndoStack {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.redo_entries.clear();
     }
 }
 
 #[cfg(windows)]
 pub mod win {
     use super::*;
-    use crate::nav::{maybe_extended_path, strip_extended_length_prefix};
+    use crate::model::{format_unix_timestamp, FileEntry};
+    use crate::nav::{local_utc_offset_secs, maybe_extended_path, strip_extended_length_prefix};
     use std::ffi::OsStr;
     use std::fs;
     use std::mem::size_of;
@@ -146,18 +189,28 @@ pub mod win {
         COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+    use windows::Win32::System::SystemServices::SFGAO_FOLDER;
     use windows::Win32::UI::Shell::{
         BHID_EnumItems, BHID_SFUIObject, FOLDERID_RecycleBinFolder, FileOperation, IContextMenu,
         IEnumShellItems, IFileOperation, IShellItem, IShellItem2, SHCreateItemFromParsingName,
         SHGetKnownFolderItem, CMF_NORMAL, CMINVOKECOMMANDINFO, FILEOPERATION_FLAGS,
         FOFX_ADDUNDORECORD, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
-        KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEEDITING,
+        KF_FLAG_DEFAULT, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+        SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEEDITING,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 
     const PKEY_RECYCLE_DELETED_FROM: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871),
         pid: 2,
+    };
+    const PKEY_RECYCLE_DATE_DELETED: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871),
+        pid: 3,
+    };
+    const PKEY_SIZE: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+        pid: 12,
     };
 
     struct ComScope(bool);
@@ -596,7 +649,230 @@ pub mod win {
         }
     }
 
-    unsafe fn invoke_undelete_verb(hwnd: HWND, item: &IShellItem) -> Result<(), String> {
+    fn norm_key(p: &str) -> String {
+        strip_extended_length_prefix(p)
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+
+    fn filetime_to_unix_secs(ft: windows::Win32::Foundation::FILETIME) -> i64 {
+        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        if ticks == 0 {
+            return 0;
+        }
+        (ticks / 10_000_000) as i64 - 11_644_473_600
+    }
+
+    /// Enumerates items currently inside the Windows Recycle Bin as `FileEntry` records.
+    /// `type_label` holds the original folder location and `modified_secs` holds date deleted.
+    pub fn enumerate_recycle_bin_entries() -> Result<Vec<FileEntry>, String> {
+        let _com = ComScope::enter();
+        let bin_item: IShellItem = unsafe {
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+                .map_err(|e| format!("Cannot open Recycle Bin: {e}"))?
+        };
+        let enum_items: IEnumShellItems = unsafe {
+            bin_item
+                .BindToHandler(None, &BHID_EnumItems)
+                .map_err(|e| format!("Cannot enumerate Recycle Bin: {e}"))?
+        };
+
+        let tz_off = local_utc_offset_secs();
+        let mut out = Vec::new();
+        loop {
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            let hr = unsafe { enum_items.Next(&mut batch, Some(&mut fetched)) };
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = batch[0].take() else {
+                continue;
+            };
+            let name = unsafe {
+                match item
+                    .GetDisplayName(SIGDN_PARENTRELATIVEEDITING)
+                    .or_else(|_| item.GetDisplayName(SIGDN_NORMALDISPLAY))
+                {
+                    Ok(pw) => take_pwstr(pw),
+                    Err(_) => continue,
+                }
+            };
+            let path = unsafe {
+                match item
+                    .GetDisplayName(SIGDN_FILESYSPATH)
+                    .or_else(|_| item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING))
+                {
+                    Ok(pw) => take_pwstr(pw),
+                    Err(_) => continue,
+                }
+            };
+            let is_dir = unsafe {
+                item.GetAttributes(SFGAO_FOLDER)
+                    .map(|a| (a.0 & SFGAO_FOLDER.0) != 0)
+                    .unwrap_or(false)
+            };
+            let (orig_dir, deleted_secs, size) =
+                if let Ok(item2) = windows::core::Interface::cast::<IShellItem2>(&item) {
+                    let orig = unsafe {
+                        item2
+                            .GetString(&PKEY_RECYCLE_DELETED_FROM)
+                            .map(|pw| take_pwstr(pw))
+                            .unwrap_or_default()
+                    };
+                    let dt = unsafe {
+                        item2
+                            .GetFileTime(&PKEY_RECYCLE_DATE_DELETED)
+                            .map(filetime_to_unix_secs)
+                            .unwrap_or(0)
+                    };
+                    let sz = unsafe { item2.GetUInt64(&PKEY_SIZE).unwrap_or(0) };
+                    (orig, dt, sz)
+                } else {
+                    (String::new(), 0, 0)
+                };
+
+            let modified_str = if deleted_secs > 0 {
+                format_unix_timestamp(deleted_secs + tz_off)
+            } else {
+                String::new()
+            };
+            let extension = if is_dir {
+                String::new()
+            } else {
+                Path::new(&name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default()
+            };
+            out.push(FileEntry {
+                name_lower: name.to_lowercase(),
+                name,
+                path,
+                is_dir,
+                size,
+                modified_secs: deleted_secs,
+                modified_str,
+                type_label: orig_dir,
+                extension,
+                is_hidden: false,
+            });
+        }
+        Ok(out)
+    }
+
+    fn item_fs_key(item: &IShellItem) -> Option<String> {
+        let p = unsafe {
+            item.GetDisplayName(SIGDN_FILESYSPATH)
+                .or_else(|_| item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING))
+                .ok()?
+        };
+        Some(norm_key(&unsafe { take_pwstr(p) }))
+    }
+
+    /// Applies a shell context-menu verb (`"undelete"` or `"delete"`) to Recycle Bin items matching `fs_paths`.
+    fn apply_recycle_bin_verb_by_fs_paths(
+        hwnd: HWND,
+        fs_paths: &[String],
+        verb: &[u8],
+    ) -> Result<usize, String> {
+        if fs_paths.is_empty() {
+            return Ok(0);
+        }
+        let _com = ComScope::enter();
+        let mut remaining: Vec<String> = fs_paths.iter().map(|p| norm_key(p)).collect();
+        let bin_item: IShellItem = unsafe {
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+                .map_err(|e| format!("Cannot open Recycle Bin: {e}"))?
+        };
+        let enum_items: IEnumShellItems = unsafe {
+            bin_item
+                .BindToHandler(None, &BHID_EnumItems)
+                .map_err(|e| format!("Cannot enumerate Recycle Bin: {e}"))?
+        };
+        let mut done = 0usize;
+        loop {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            let hr = unsafe { enum_items.Next(&mut batch, Some(&mut fetched)) };
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = batch[0].take() else {
+                continue;
+            };
+            let Some(key) = item_fs_key(&item) else {
+                continue;
+            };
+            if let Some(pos) = remaining.iter().position(|w| *w == key) {
+                if unsafe { invoke_shell_verb(hwnd, &item, verb) }.is_ok() {
+                    done += 1;
+                    remaining.remove(pos);
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    pub fn restore_recycle_bin_by_fs_paths(
+        hwnd: HWND,
+        fs_paths: &[String],
+    ) -> Result<usize, String> {
+        let count = apply_recycle_bin_verb_by_fs_paths(hwnd, fs_paths, b"undelete\0")?;
+        if count == 0 {
+            Err("Could not restore selected item(s) from Recycle Bin".to_string())
+        } else {
+            Ok(count)
+        }
+    }
+
+    pub fn delete_recycle_bin_by_fs_paths(
+        hwnd: HWND,
+        fs_paths: &[String],
+    ) -> Result<usize, String> {
+        let count = apply_recycle_bin_verb_by_fs_paths(hwnd, fs_paths, b"delete\0")?;
+        if count == 0 {
+            Err("Could not permanently delete selected item(s)".to_string())
+        } else {
+            Ok(count)
+        }
+    }
+
+    pub fn restore_all_recycle_bin(hwnd: HWND) -> Result<usize, String> {
+        let _com = ComScope::enter();
+        let bin_item: IShellItem = unsafe {
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+                .map_err(|e| format!("Cannot open Recycle Bin: {e}"))?
+        };
+        let enum_items: IEnumShellItems = unsafe {
+            bin_item
+                .BindToHandler(None, &BHID_EnumItems)
+                .map_err(|e| format!("Cannot enumerate Recycle Bin: {e}"))?
+        };
+        let mut restored = 0usize;
+        loop {
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            let hr = unsafe { enum_items.Next(&mut batch, Some(&mut fetched)) };
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = batch[0].take() else {
+                continue;
+            };
+            if unsafe { invoke_shell_verb(hwnd, &item, b"undelete\0") }.is_ok() {
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
+
+    unsafe fn invoke_shell_verb(hwnd: HWND, item: &IShellItem, verb: &[u8]) -> Result<(), String> {
         let ctx: IContextMenu = item
             .BindToHandler(None, &BHID_SFUIObject)
             .map_err(|e| format!("BindToHandler(IContextMenu) failed: {e}"))?;
@@ -604,7 +880,6 @@ pub mod win {
         let res = (|| {
             ctx.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL)
                 .map_err(|e| format!("QueryContextMenu failed: {e}"))?;
-            let verb = b"undelete\0";
             let ici = CMINVOKECOMMANDINFO {
                 cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
                 fMask: CMIC_MASK_FLAG_NO_UI,
@@ -617,10 +892,14 @@ pub mod win {
                 hIcon: Default::default(),
             };
             ctx.InvokeCommand(&ici)
-                .map_err(|e| format!("Restore InvokeCommand failed: {e}"))
+                .map_err(|e| format!("Shell verb InvokeCommand failed: {e}"))
         })();
         let _ = DestroyMenu(menu);
         res
+    }
+
+    unsafe fn invoke_undelete_verb(hwnd: HWND, item: &IShellItem) -> Result<(), String> {
+        invoke_shell_verb(hwnd, item, b"undelete\0")
     }
 
     /// Executes an `UndoRecord`, returning `(status_note, optional_select_path)`.
@@ -664,6 +943,48 @@ pub mod win {
                 let count = restore_from_recycle_bin(hwnd, original_paths)?;
                 let first = original_paths.first().cloned();
                 Ok((format!("Restored {count} item(s) from Recycle Bin"), first))
+            }
+        }
+    }
+
+    /// Re-applies an `UndoRecord` that was previously undone, returning `(status_note, optional_select_path)`.
+    pub fn execute_redo(hwnd: HWND, record: &UndoRecord) -> Result<(String, Option<String>), String> {
+        match &record.action {
+            UndoAction::Rename { old_path, new_path } => {
+                let new_name = Path::new(new_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| "Invalid target name".to_string())?;
+                let renamed = com_rename_item(hwnd, old_path, new_name)?;
+                Ok((format!("Redid rename -> {new_name}"), Some(renamed)))
+            }
+            UndoAction::NewFolder { path } => {
+                fs::create_dir_all(maybe_extended_path(path))
+                    .map_err(|e| format!("Redo new folder failed: {e}"))?;
+                Ok(("Redid new folder".to_string(), Some(path.clone())))
+            }
+            UndoAction::Copy { created_paths } => {
+                let count = restore_from_recycle_bin(hwnd, created_paths)?;
+                let first = created_paths.first().cloned();
+                Ok((format!("Redid copy ({count} item(s) restored)"), first))
+            }
+            UndoAction::Move { items } => {
+                let done = com_copy_or_move_pairs(hwnd, items, true)?;
+                let first = done.first().map(|(_, dst)| dst.clone());
+                Ok((format!("Redid move ({} item(s))", done.len()), first))
+            }
+            UndoAction::RecycleDelete { original_paths } => {
+                let existing: Vec<String> = original_paths
+                    .iter()
+                    .filter(|p| Path::new(&maybe_extended_path(p)).exists())
+                    .cloned()
+                    .collect();
+                if existing.is_empty() {
+                    return Err("Item(s) to re-delete no longer exist".to_string());
+                }
+                let count = existing.len();
+                com_delete_paths(hwnd, &existing, false)?;
+                Ok((format!("Redid delete ({count} item(s) recycled)"), None))
             }
         }
     }
@@ -723,5 +1044,50 @@ mod tests {
         assert_eq!(stack.len(), 1);
         stack.clear();
         assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn undo_stack_tracks_redo_and_clears_on_new_push() {
+        let mut stack = UndoStack::new(2);
+        assert!(!stack.can_undo());
+        assert!(!stack.can_redo());
+
+        let r1 = UndoRecord::new_folder(r"C:\a".into());
+        let r2 = UndoRecord::new_folder(r"C:\b".into());
+        let r3 = UndoRecord::new_folder(r"C:\c".into());
+
+        stack.push(r1.clone());
+        stack.push(r2.clone());
+        assert!(stack.can_undo());
+        assert!(!stack.can_redo());
+
+        let popped = stack.pop().unwrap();
+        stack.push_redo(popped);
+        assert!(stack.can_redo());
+        assert_eq!(stack.redo_len(), 1);
+        assert_eq!(stack.peek_redo_label(), Some(r2.label.as_str()));
+
+        // Redoing keeps existing redo stack entries intact.
+        let redone = stack.pop_redo().unwrap();
+        stack.push_undo_keep_redo(redone);
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack.redo_len(), 0);
+
+        // Push redo entries past capacity to verify bounded eviction.
+        stack.push_redo(r1);
+        stack.push_redo(r2);
+        stack.push_redo(r3.clone());
+        assert_eq!(stack.redo_len(), 2);
+        assert_eq!(stack.peek_redo_label(), Some(r3.label.as_str()));
+
+        // A new user operation clears redo history.
+        stack.push(UndoRecord::rename(r"C:\x.txt".into(), r"C:\y.txt".into()));
+        assert!(!stack.can_redo());
+        assert_eq!(stack.redo_len(), 0);
+
+        stack.push_redo(r3);
+        stack.clear();
+        assert!(!stack.can_undo());
+        assert!(!stack.can_redo());
     }
 }

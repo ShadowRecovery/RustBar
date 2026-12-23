@@ -51,7 +51,7 @@ pub struct TaskbarPalette {
 
 impl TaskbarPalette {
     pub fn for_mode(mode: ThemeMode, raw_accent: RgbColor) -> Self {
-        Self::from_preset(ThemePreset::AdaptiveLiquidGlass, mode, raw_accent)
+        Self::from_preset(ThemePreset::Default, mode, raw_accent)
     }
 
     pub fn from_preset(preset: ThemePreset, system_mode: ThemeMode, raw_accent: RgbColor) -> Self {
@@ -79,9 +79,7 @@ impl TaskbarPalette {
         };
 
         let (accent_rgb, deep_rgb) = match preset {
-            ThemePreset::AdaptiveLiquidGlass | ThemePreset::OriginalFluentMica => {
-                (sys_accent_rgb, sys_deep_rgb)
-            }
+            ThemePreset::Default => (sys_accent_rgb, sys_deep_rgb),
             ThemePreset::OledObsidian => (
                 RgbColor::from_hex(0x38BDF8),
                 RgbColor::from_hex(0x0284C7),
@@ -128,107 +126,31 @@ impl TaskbarPalette {
         let use_squircles = preset.use_squircles();
 
         match preset {
-            ThemePreset::AdaptiveLiquidGlass => match mode {
-                ThemeMode::Dark => Self {
-                    mode,
-                    backdrop,
-                    use_squircles,
-                    bar_tint: Rgba::hex_alpha(0x101520, 0.32),
-                    bar_hairline: Rgba::rgb_u8(255, 255, 255, 0.22),
-                    hover_tile: Rgba::rgb_u8(255, 255, 255, 0.13),
-                    active_tile: Rgba::rgb_u8(255, 255, 255, 0.18),
-                    active_tile_border: Rgba::rgb_u8(255, 255, 255, 0.28),
-                    pill_active: Rgba::from_rgb(accent_rgb, 1.0),
-                    pill_inactive: Rgba::rgb_u8(255, 255, 255, 0.50),
-                    pill_flash: Rgba::hex_alpha(0xF59E0B, 1.0),
-                    text: Rgba::hex_alpha(0xF7F9FC, 0.98),
-                    muted: Rgba::hex_alpha(0xCBD5E8, 0.88),
-                    accent: Rgba::from_rgb(accent_rgb, 1.0),
-                    accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
-                    accent_text,
-                    flyout_bg: Rgba::hex_alpha(0x121826, 0.40),
-                    flyout_card: Rgba::rgb_u8(255, 255, 255, 0.09),
-                    flyout_card_hover: Rgba::rgb_u8(255, 255, 255, 0.15),
-                    flyout_border: Rgba::rgb_u8(255, 255, 255, 0.20),
-                    slider_track: Rgba::rgb_u8(255, 255, 255, 0.26),
-                    danger: Rgba::hex_alpha(0xFF453A, 0.95),
-                    dwm_border_colorref: 0xFFFF_FFFE,
-                    bar_top: Rgba::hex_alpha(0x161D2C, 0.30),
-                    bar_bot: Rgba::hex_alpha(0x0B0F18, 0.38),
-                    flyout_top: Rgba::hex_alpha(0x141B29, 0.38),
-                    flyout_bot: Rgba::hex_alpha(0x0A0E17, 0.46),
-                    card_top: Rgba::rgb_u8(255, 255, 255, 0.10),
-                    card_bot: Rgba::rgb_u8(255, 255, 255, 0.04),
-                    selected_top: Rgba::from_rgb(accent_rgb, 0.34),
-                    selected_bot: Rgba::from_rgb(deep_rgb, 0.20),
-                    sheen_top: Rgba::rgb_u8(255, 255, 255, 0.14),
-                    rim_top: Rgba::rgb_u8(255, 255, 255, 0.46),
-                    rim_mid: Rgba::rgb_u8(255, 255, 255, 0.16),
-                    rim_bot: Rgba::rgb_u8(255, 255, 255, 0.06),
-                },
-                ThemeMode::Light => Self {
-                    mode,
-                    backdrop,
-                    use_squircles,
-                    bar_tint: Rgba::hex_alpha(0xF6F8FC, 0.46),
-                    bar_hairline: Rgba::hex_alpha(0xFFFFFF, 0.80),
-                    hover_tile: Rgba::hex_alpha(0xFFFFFF, 0.56),
-                    active_tile: Rgba::hex_alpha(0xFFFFFF, 0.72),
-                    active_tile_border: Rgba::hex_alpha(0xFFFFFF, 0.86),
-                    pill_active: Rgba::from_rgb(accent_rgb, 1.0),
-                    pill_inactive: Rgba::rgb_u8(0, 0, 0, 0.38),
-                    pill_flash: Rgba::hex_alpha(0xD97706, 1.0),
-                    text: Rgba::hex_alpha(0x11151E, 0.97),
-                    muted: Rgba::hex_alpha(0x3B4457, 0.88),
-                    accent: Rgba::from_rgb(accent_rgb, 1.0),
-                    accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
-                    accent_text,
-                    flyout_bg: Rgba::hex_alpha(0xF8FAFE, 0.52),
-                    flyout_card: Rgba::hex_alpha(0xFFFFFF, 0.42),
-                    flyout_card_hover: Rgba::hex_alpha(0xFFFFFF, 0.68),
-                    flyout_border: Rgba::hex_alpha(0xFFFFFF, 0.78),
-                    slider_track: Rgba::hex_alpha(0x141C2B, 0.18),
-                    danger: Rgba::hex_alpha(0xD8302A, 0.95),
-                    dwm_border_colorref: 0xFFFF_FFFE,
-                    bar_top: Rgba::hex_alpha(0xFAFBFD, 0.44),
-                    bar_bot: Rgba::hex_alpha(0xEDF2F8, 0.54),
-                    flyout_top: Rgba::hex_alpha(0xF8FAFE, 0.50),
-                    flyout_bot: Rgba::hex_alpha(0xEBF0F8, 0.60),
-                    card_top: Rgba::hex_alpha(0xFFFFFF, 0.46),
-                    card_bot: Rgba::hex_alpha(0xF4F7FC, 0.30),
-                    selected_top: Rgba::from_rgb(accent_rgb, 0.26),
-                    selected_bot: Rgba::from_rgb(deep_rgb, 0.16),
-                    sheen_top: Rgba::hex_alpha(0xFFFFFF, 0.48),
-                    rim_top: Rgba::hex_alpha(0xFFFFFF, 0.88),
-                    rim_mid: Rgba::hex_alpha(0xFFFFFF, 0.46),
-                    rim_bot: Rgba::hex_alpha(0x141C2B, 0.14),
-                },
-            },
-            ThemePreset::OriginalFluentMica => match mode {
+            ThemePreset::Default => match mode {
                 ThemeMode::Dark => {
-                    let rim = Rgba::rgb_u8(255, 255, 255, 0.12);
-                    let base = Rgba::hex_alpha(0x1C1818, 0.84);
-                    let card = Rgba::hex_alpha(0x2A2726, 0.88);
+                    let rim = Rgba::rgb_u8(255, 255, 255, 0.10);
+                    let base = Rgba::hex_alpha(0x202020, 0.93);
+                    let card = Rgba::hex_alpha(0x2B2B2B, 0.95);
                     Self {
                         mode,
                         backdrop,
                         use_squircles,
                         bar_tint: base,
                         bar_hairline: rim,
-                        hover_tile: Rgba::rgb_u8(255, 255, 255, 0.10),
-                        active_tile: Rgba::rgb_u8(255, 255, 255, 0.14),
+                        hover_tile: Rgba::rgb_u8(255, 255, 255, 0.09),
+                        active_tile: Rgba::rgb_u8(255, 255, 255, 0.13),
                         active_tile_border: Rgba::rgb_u8(255, 255, 255, 0.18),
                         pill_active: Rgba::from_rgb(accent_rgb, 1.0),
                         pill_inactive: Rgba::rgb_u8(255, 255, 255, 0.42),
                         pill_flash: Rgba::hex_alpha(0xF59E0B, 1.0),
-                        text: Rgba::hex_alpha(0xF5F5F5, 0.97),
-                        muted: Rgba::hex_alpha(0xB8B5B2, 0.88),
+                        text: Rgba::hex_alpha(0xF5F5F5, 0.98),
+                        muted: Rgba::hex_alpha(0xBDBDBD, 0.88),
                         accent: Rgba::from_rgb(accent_rgb, 1.0),
                         accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
                         accent_text,
                         flyout_bg: base,
                         flyout_card: card,
-                        flyout_card_hover: Rgba::hex_alpha(0x363231, 0.92),
+                        flyout_card_hover: Rgba::hex_alpha(0x363636, 0.96),
                         flyout_border: rim,
                         slider_track: Rgba::rgb_u8(255, 255, 255, 0.22),
                         danger: Rgba::hex_alpha(0xF87171, 0.95),
@@ -239,8 +161,8 @@ impl TaskbarPalette {
                         flyout_bot: base,
                         card_top: card,
                         card_bot: card,
-                        selected_top: Rgba::from_rgb(accent_rgb, 0.26),
-                        selected_bot: Rgba::from_rgb(accent_rgb, 0.26),
+                        selected_top: Rgba::from_rgb(accent_rgb, 0.24),
+                        selected_bot: Rgba::from_rgb(accent_rgb, 0.24),
                         sheen_top: Rgba::rgb_u8(255, 255, 255, 0.0),
                         rim_top: rim,
                         rim_mid: rim,
@@ -249,28 +171,28 @@ impl TaskbarPalette {
                 }
                 ThemeMode::Light => {
                     let rim = Rgba::rgb_u8(0, 0, 0, 0.09);
-                    let base = Rgba::hex_alpha(0xF3F3F3, 0.88);
-                    let card = Rgba::hex_alpha(0xFFFFFF, 0.92);
+                    let base = Rgba::hex_alpha(0xF3F3F3, 0.95);
+                    let card = Rgba::hex_alpha(0xFFFFFF, 0.97);
                     Self {
                         mode,
                         backdrop,
                         use_squircles,
                         bar_tint: base,
                         bar_hairline: rim,
-                        hover_tile: Rgba::rgb_u8(0, 0, 0, 0.06),
-                        active_tile: Rgba::rgb_u8(0, 0, 0, 0.09),
+                        hover_tile: Rgba::rgb_u8(0, 0, 0, 0.055),
+                        active_tile: Rgba::rgb_u8(0, 0, 0, 0.085),
                         active_tile_border: Rgba::rgb_u8(0, 0, 0, 0.14),
                         pill_active: Rgba::from_rgb(accent_rgb, 1.0),
                         pill_inactive: Rgba::rgb_u8(0, 0, 0, 0.34),
                         pill_flash: Rgba::hex_alpha(0xD97706, 1.0),
-                        text: Rgba::hex_alpha(0x1A1A1A, 0.96),
+                        text: Rgba::hex_alpha(0x1A1A1A, 0.97),
                         muted: Rgba::hex_alpha(0x5C5C5C, 0.88),
                         accent: Rgba::from_rgb(accent_rgb, 1.0),
                         accent_deep: Rgba::from_rgb(deep_rgb, 1.0),
                         accent_text,
                         flyout_bg: base,
                         flyout_card: card,
-                        flyout_card_hover: Rgba::hex_alpha(0xFFFFFF, 0.98),
+                        flyout_card_hover: Rgba::hex_alpha(0xFFFFFF, 0.99),
                         flyout_border: rim,
                         slider_track: Rgba::rgb_u8(0, 0, 0, 0.16),
                         danger: Rgba::hex_alpha(0xC42B1C, 0.95),
@@ -706,8 +628,8 @@ mod tests {
         let light_pal = TaskbarPalette::for_mode(ThemeMode::Light, RgbColor::new(255, 255, 255));
         assert!(dark_pal.accent.b > 0.35);
         assert!(light_pal.accent.b < 0.90);
-        assert!(dark_pal.rim_top.a > dark_pal.rim_bot.a);
-        assert!(light_pal.rim_top.a > light_pal.rim_bot.a);
+        assert!(dark_pal.rim_top.a >= dark_pal.rim_bot.a && dark_pal.sheen_top.a == 0.0);
+        assert!(light_pal.rim_top.a >= light_pal.rim_bot.a && light_pal.sheen_top.a == 0.0);
     }
 
     #[test]
@@ -725,7 +647,7 @@ mod tests {
 
     #[test]
     fn all_presets_roundtrip_and_maintain_contrast() {
-        assert_eq!(ThemePreset::ALL.len(), 9);
+        assert_eq!(ThemePreset::ALL.len(), 8);
         for &preset in ThemePreset::ALL {
             assert_eq!(ThemePreset::parse(preset.as_str()), preset);
             for sys_mode in [ThemeMode::Dark, ThemeMode::Light] {

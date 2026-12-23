@@ -52,6 +52,7 @@ const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Unins
 const USER_CONFIG_FILES: &[&str] = &[
     "theme.json",
     "custom_theme.json",
+    "language.json",
     "window_state.json",
     "quick_access.json",
     "quicksearch.toml",
@@ -854,6 +855,9 @@ pub fn run_install(
     let _ = reg_set_dword(UNINSTALL_SUBKEY, "NoModify", 1);
     let _ = reg_set_dword(UNINSTALL_SUBKEY, "NoRepair", 1);
     let _ = reg_set_dword(UNINSTALL_SUBKEY, "EstimatedSize", est_kb);
+
+    win_lite_core::i18n::save_language_setting(&opts.language);
+    win_lite_core::i18n::broadcast_language_changed();
 
     if opts.launch_after_install {
         on_progress(0.97, "Launching Win-Lite suite...");

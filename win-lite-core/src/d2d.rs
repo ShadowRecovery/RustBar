@@ -213,6 +213,11 @@ mod imp {
             evicted
         }
 
+        fn retain<F: FnMut(&K) -> bool>(&mut self, mut keep: F) {
+            self.map.retain(|k, _| keep(k));
+            self.order.retain(|k| self.map.contains_key(k));
+        }
+
         fn clear(&mut self) {
             self.map.clear();
             self.order.clear();
@@ -283,15 +288,26 @@ mod imp {
     }
 
     struct SharedFactories {
-        d2d_factory: ID2D1Factory,
-        dwrite_factory: IDWriteFactory,
+        formats: HashMap<FormatKey, (IDWriteTextFormat, Option<IDWriteInlineObject>)>,
         round_stroke: ID2D1StrokeStyle,
         fonts: FontFamilies,
-        formats: HashMap<FormatKey, (IDWriteTextFormat, Option<IDWriteInlineObject>)>,
+        dwrite_factory: IDWriteFactory,
+        d2d_factory: ID2D1Factory,
     }
 
     thread_local! {
         static SHARED_FACTORIES: RefCell<Option<SharedFactories>> = const { RefCell::new(None) };
+    }
+
+    /// Releases the UI thread's cached Direct2D / DirectWrite factories before process exit.
+    /// Must be called after dropping all `D2dRenderer` instances on the thread and before
+    /// `OleUninitialize()` or returning from `main()`.
+    pub fn shutdown_shared_factories() {
+        let _ = SHARED_FACTORIES.try_with(|cell| {
+            if let Ok(mut opt) = cell.try_borrow_mut() {
+                *opt = None;
+            }
+        });
     }
 
     fn with_shared_factories<R>(f: impl FnOnce(&mut SharedFactories) -> Result<R>) -> Result<R> {
@@ -383,12 +399,18 @@ mod imp {
 
     pub struct D2dRenderer {
         hwnd: HWND,
-        hwnd_target: Option<ID2D1HwndRenderTarget>,
-        target: Option<ID2D1RenderTarget>,
-        brush: Option<ID2D1SolidColorBrush>,
-        highlight_brush: Option<ID2D1SolidColorBrush>,
         bitmaps: BoundedLruCache<String, ID2D1Bitmap>,
+        highlight_brush: Option<ID2D1SolidColorBrush>,
+        brush: Option<ID2D1SolidColorBrush>,
+        target: Option<ID2D1RenderTarget>,
+        hwnd_target: Option<ID2D1HwndRenderTarget>,
         use_squircles: bool,
+    }
+
+    impl Drop for D2dRenderer {
+        fn drop(&mut self) {
+            self.release_target();
+        }
     }
 
     impl D2dRenderer {
@@ -400,7 +422,7 @@ mod imp {
                 target: None,
                 brush: None,
                 highlight_brush: None,
-                bitmaps: BoundedLruCache::new(256),
+                bitmaps: BoundedLruCache::new(128),
                 use_squircles: true,
             })
         }
@@ -411,6 +433,10 @@ mod imp {
 
         pub fn evict_bitmaps(&mut self) {
             self.bitmaps.clear();
+        }
+
+        pub fn evict_bitmaps_with_prefix(&mut self, prefix: &str) {
+            self.bitmaps.retain(|k| !k.starts_with(prefix));
         }
 
         pub fn release_target(&mut self) {
@@ -1386,7 +1412,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::D2dRenderer;
+pub use imp::{shutdown_shared_factories, D2dRenderer};
 
 #[cfg(test)]
 mod tests {

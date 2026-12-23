@@ -1,14 +1,15 @@
 use crate::d2d::{Align, ColorF, D2dRenderer, FontKind, RectF};
 use crate::vectors;
 use crate::fs_win::{
-    clipboard_get_files, clipboard_set_files, copy_text_to_clipboard, create_new_folder,
-    delete_paths, drop_files, enumerate_drives, enumerate_wsl_distros, get_memory_usage_mb,
-    init_ole, load_embedded_icon, local_utc_offset_secs, open_properties_async,
-    open_quicksearch_scoped_async, open_terminal_async, paste_files, quick_access_dirs,
-    read_dir_entries, register_drop_target, rename_entry, shell_open_async, start_drag_drop,
-    to_wide, trim_working_set, uninit_ole, unregister_drop_target, AsyncIconStore, DropPayload,
-    OpDonePayload, WM_EXPLORER_DRAG_LEAVE, WM_EXPLORER_DRAG_OVER, WM_EXPLORER_DROP,
-    WM_EXPLORER_ICON_READY, WM_EXPLORER_OP_DONE,
+    clipboard_get_files, clipboard_has_files, clipboard_set_files, copy_text_to_clipboard,
+    create_new_folder, delete_paths, drop_files, empty_recycle_bin, enumerate_drives,
+    enumerate_wsl_distros, get_memory_usage_mb, init_ole, load_embedded_icon,
+    local_utc_offset_secs, open_properties_async, open_quicksearch_scoped_async,
+    open_terminal_async, paste_files, quick_access_dirs, read_dir_entries,
+    read_text_from_clipboard, register_drop_target, rename_entry, shell_open_async,
+    start_drag_drop, to_wide, trim_working_set, uninit_ole, unregister_drop_target,
+    AsyncIconStore, DropPayload, OpDonePayload, WM_EXPLORER_DRAG_LEAVE, WM_EXPLORER_DRAG_OVER,
+    WM_EXPLORER_DROP, WM_EXPLORER_ICON_READY, WM_EXPLORER_OP_DONE,
 };
 use crate::shell_menu;
 use parking_lot::Mutex;
@@ -18,11 +19,13 @@ use rust_explorer::gesture::{
     step_zoom, GestureAction, GestureTracker, NavAction, WheelAction,
 };
 use rust_explorer::model::{
-    folder_display_name, format_drive_gb, format_size, is_quick_access_pinned, load_quick_access,
-    load_session_from_path, move_quick_access, pin_quick_access, rename_quick_access,
-    reorder_quick_access, save_quick_access, save_session_to_path, session_file_path,
-    unpin_quick_access, DisplayRow, DriveInfo, DualPaneState, FileEntry, GroupBy, IconPixels,
-    Location, PaneState, SessionData, SortField, SortOrder, TabState, ViewMode,
+    finalize_rename_name, folder_display_name, format_drive_gb, format_size,
+    is_quick_access_pinned, load_locked_views, load_quick_access, load_session_from_path,
+    move_quick_access, normalize_address_input, pin_quick_access, rename_quick_access,
+    reorder_quick_access, save_locked_views, save_quick_access, save_session_to_path,
+    session_file_path, split_rename_stem_ext, unpin_quick_access, DisplayRow, DriveInfo,
+    DualPaneState, FileEntry, GroupBy, IconPixels, Location, PaneState, SessionData, SortField,
+    SortOrder, TabState, ViewMode,
 };
 use rust_explorer::nav::{
     breadcrumb_parts, default_order_for_field, default_view_for_location, go_back, go_forward,
@@ -37,7 +40,10 @@ use rust_explorer::theme::{
     parse_colorization_argb, save_shared_theme_preset, BackdropKind, ExplorerPalette, Rgba,
     ThemeMode, ThemePreset, WINLITE_CONFIG_BROADCAST_MSG, WINLITE_THEME_BROADCAST_MSG,
 };
-use rust_explorer::undo::win::execute_undo;
+use rust_explorer::undo::win::{
+    delete_recycle_bin_by_fs_paths, enumerate_recycle_bin_entries, execute_redo, execute_undo,
+    restore_all_recycle_bin, restore_recycle_bin_by_fs_paths,
+};
 use rust_explorer::undo::{UndoRecord, UndoStack};
 use rust_explorer::watcher::{DirChangeEvent, DirWatcherManager, WM_EXPLORER_DIR_CHANGED};
 use rust_explorer::window_state::{
@@ -77,20 +83,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use win_lite_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, HWND_BROADCAST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_SIZEWE, MSG,
-    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
-    WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_INITMENUPOPUP,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
+    GetMessageW, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HWND_BROADCAST, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_SIZEWE, MSG, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY,
+    WM_DPICHANGED, WM_DRAWITEM, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
     WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WPF_RESTORETOMAXIMIZED,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WPF_RESTORETOMAXIMIZED,
     WS_OVERLAPPEDWINDOW,
 };
 
+const WM_ACTIVATE: u32 = 0x0006;
+const TIMER_MEM_TRIM: usize = 9001;
+const MEM_TRIM_DELAY_MS: u32 = 3500;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_THEMECHANGED: u32 = 0x031A;
@@ -224,10 +233,31 @@ const CMD_SB_RENAME: usize = 2044;
 const CMD_SB_UNPIN: usize = 2045;
 const CMD_SB_PIN_CURRENT: usize = 2046;
 const CMD_SB_RESET_DEFAULTS: usize = 2048;
+const CMD_VIEW_EXTRA_LARGE: usize = 2050;
+const CMD_VIEW_LARGE: usize = 2051;
+const CMD_VIEW_MEDIUM: usize = 2052;
+const CMD_VIEW_SMALL: usize = 2053;
+const CMD_VIEW_LIST: usize = 2054;
+const CMD_VIEW_DETAILS: usize = 2055;
+const CMD_VIEW_TILES: usize = 2056;
+const CMD_VIEW_CONTENT: usize = 2057;
+const CMD_VIEW_PREVIEW: usize = 2058;
+const CMD_VIEW_SPLIT: usize = 2059;
+const CMD_VIEW_HIDDEN: usize = 2060;
+const CMD_MORE_SESSION: usize = 2061;
+const CMD_MORE_TERMINAL: usize = 2062;
+const CMD_MORE_QUICKSEARCH: usize = 2063;
+const CMD_MORE_THEMES: usize = 2064;
+const CMD_MORE_SETTINGS: usize = 2065;
+const CMD_RECYCLE_OPEN: usize = 2066;
+const CMD_RECYCLE_EMPTY: usize = 2067;
+const CMD_RECYCLE_OPEN_NEW_TAB: usize = 2068;
+const CMD_RECYCLE_RESTORE: usize = 2069;
+const CMD_RECYCLE_RESTORE_ALL: usize = 2070;
+const CMD_RECYCLE_DELETE_PERM: usize = 2071;
+const CMD_VIEW_LOCK_FOLDER: usize = 2072;
+const CMD_CHANGE_EXTENSION: usize = 2073;
 const PANE_HDR_H: f32 = 28.0;
-const THUMB_TILE_W: f32 = 132.0;
-const THUMB_TILE_H: f32 = 142.0;
-const THUMB_GAP: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextFocus {
@@ -260,14 +290,14 @@ enum HitAction {
     CmdRename,
     CmdDelete,
     CmdUndo,
+    CmdRedo,
     CmdSortMenu,
-    CmdViewMode,
-    CmdPreview,
-    CmdDualPane,
-    CmdToggleHidden,
-    CmdSessionToggle,
-    CmdTerminal,
-    CmdQuickSearch,
+    CmdViewMenu,
+    CmdMoreMenu,
+    OpenRecycleBin,
+    CmdEmptyRecycleBin,
+    CmdRestoreSelected,
+    CmdRestoreAll,
     SidebarItem(String),
     SidebarQuickItem(usize, String),
     SidebarPinCurrent,
@@ -364,6 +394,8 @@ struct ExplorerState {
     quick_dirs: Vec<(String, String)>,
     wsl_distros: Vec<String>,
     folder_views: HashMap<String, (SortField, SortOrder, GroupBy)>,
+    locked_folder_views: HashMap<String, ViewMode>,
+    default_view_mode: ViewMode,
     show_hidden: bool,
     restore_session: bool,
     ephemeral_session: bool,
@@ -374,7 +406,9 @@ struct ExplorerState {
     focus: TextFocus,
     edit_buf: String,
     edit_cursor: usize,
+    edit_select_all: bool,
     rename_target_path: Option<String>,
+    rename_locked_ext: Option<String>,
     sidebar_rename_idx: Option<usize>,
     sidebar_ctx_target: Option<(Option<usize>, Option<String>)>,
     sidebar_rect: RECT,
@@ -494,6 +528,7 @@ impl ExplorerState {
 
 static STATE: Mutex<Option<ExplorerState>> = Mutex::new(None);
 static WINLITE_THEME_MSG: AtomicU32 = AtomicU32::new(0);
+static WINLITE_LANG_MSG: AtomicU32 = AtomicU32::new(0);
 static WINLITE_CONFIG_MSG: AtomicU32 = AtomicU32::new(0);
 
 pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) -> Result<(), String> {
@@ -504,7 +539,10 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
         WINLITE_THEME_MSG.store(RegisterWindowMessageW(PCWSTR(msg_w.as_ptr())), Ordering::Relaxed);
         let cfg_msg_w = to_wide(WINLITE_CONFIG_BROADCAST_MSG);
         WINLITE_CONFIG_MSG.store(RegisterWindowMessageW(PCWSTR(cfg_msg_w.as_ptr())), Ordering::Relaxed);
+        let lang_msg_w = to_wide(win_lite_core::i18n::WINLITE_LANG_BROADCAST_MSG);
+        WINLITE_LANG_MSG.store(RegisterWindowMessageW(PCWSTR(lang_msg_w.as_ptr())), Ordering::Relaxed);
     }
+    win_lite_core::i18n::init_language();
     let saved_raw_ws = load_window_state();
     let initial_preset = load_shared_theme_preset()
         .or_else(|| saved_raw_ws.as_ref().map(|ws| ws.theme))
@@ -631,8 +669,13 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
             _ => build_default_panes(&initial_dir, &select_file, show_hidden),
         };
 
+        let locked_folder_views = load_locked_views().unwrap_or_default();
         for p in &mut panes.panes {
             for t in &mut p.tabs {
+                let key = folder_sort_key(&t.location);
+                if let Some(&vm) = locked_folder_views.get(&key) {
+                    t.view_mode = vm;
+                }
                 load_tab_contents(t, show_hidden);
             }
         }
@@ -651,6 +694,8 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 quick_dirs: load_quick_access().unwrap_or_else(quick_access_dirs),
                 wsl_distros: enumerate_wsl_distros(),
                 folder_views: HashMap::new(),
+                locked_folder_views,
+                default_view_mode: ViewMode::Details,
                 show_hidden,
                 restore_session,
                 ephemeral_session,
@@ -661,7 +706,9 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 focus: TextFocus::None,
                 edit_buf: String::new(),
                 edit_cursor: 0,
+                edit_select_all: false,
                 rename_target_path: None,
+                rename_locked_ext: None,
                 sidebar_rename_idx: None,
                 sidebar_ctx_target: None,
                 sidebar_rect: RECT::default(),
@@ -716,6 +763,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
         }
 
         sync_watcher();
+        schedule_mem_trim(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
 
         let mut msg: MSG = zeroed();
@@ -731,6 +779,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
     D2D.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    crate::d2d::shutdown_shared_factories();
     {
         let mut guard = STATE.lock();
         *guard = None;
@@ -769,6 +818,10 @@ fn build_panes_from_session(sess: &SessionData, _show_hidden: bool) -> DualPaneS
             .map(|st| {
                 let loc = if st.location.eq_ignore_ascii_case("This PC") || st.location.is_empty() {
                     Location::ThisPc
+                } else if st.location.eq_ignore_ascii_case("Recycle Bin")
+                    || st.location == "__RECYCLE_BIN__"
+                {
+                    Location::RecycleBin
                 } else {
                     Location::Dir(st.location.clone())
                 };
@@ -893,6 +946,18 @@ fn load_tab_contents(tab: &mut TabState, show_hidden: bool) {
             tab.filtered_indices.clear();
             tab.display_rows.clear();
         }
+        Location::RecycleBin => match enumerate_recycle_bin_entries() {
+            Ok(entries) => {
+                tab.entries = entries;
+                rebuild_filtered_indices(tab);
+            }
+            Err(err) => {
+                tab.entries.clear();
+                tab.filtered_indices.clear();
+                tab.display_rows.clear();
+                tab.error_banner = Some(err);
+            }
+        },
         Location::Dir(path) => match read_dir_entries(path, show_hidden) {
             Ok(entries) => {
                 tab.entries = entries;
@@ -1006,6 +1071,8 @@ fn folder_sort_key(loc: &Location) -> String {
 fn apply_folder_view(
     tab: &mut TabState,
     folder_views: &HashMap<String, (SortField, SortOrder, GroupBy)>,
+    locked_views: &HashMap<String, ViewMode>,
+    default_view_mode: ViewMode,
 ) {
     let key = folder_sort_key(&tab.location);
     let (field, order, group_by) = folder_views
@@ -1015,10 +1082,29 @@ fn apply_folder_view(
     tab.sort_field = field;
     tab.sort_order = order;
     tab.group_by = group_by;
+    tab.view_mode = locked_views.get(&key).copied().unwrap_or(default_view_mode);
     tab.collapsed_groups.clear();
 }
 
+fn schedule_mem_trim(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_MEM_TRIM, MEM_TRIM_DELAY_MS, None);
+        }
+    }
+}
+
+fn evict_explorer_thumbnails(state: &ExplorerState) {
+    state.icons.evict_thumbnails();
+    D2D.with(|cell| {
+        if let Some(r) = cell.borrow_mut().as_mut() {
+            r.evict_bitmaps_with_prefix("thumb:");
+        }
+    });
+}
+
 fn navigate_active_tab(state: &mut ExplorerState, loc: Location) {
+    evict_explorer_thumbnails(state);
     let show_hidden = state.show_hidden;
     if loc == Location::ThisPc {
         state.drives = enumerate_drives();
@@ -1028,28 +1114,35 @@ fn navigate_active_tab(state: &mut ExplorerState, loc: Location) {
     }
     let pane_idx = state.active_pane_idx();
     let folder_views = &state.folder_views;
+    let locked_views = &state.locked_folder_views;
+    let default_vm = state.default_view_mode;
     let tab = state.panes.panes[pane_idx].tab_mut();
     navigate_history(tab, loc);
-    apply_folder_view(tab, folder_views);
+    apply_folder_view(tab, folder_views, locked_views, default_vm);
     load_tab_contents(tab, show_hidden);
     state.focus = TextFocus::None;
     state.status_note = None;
+    schedule_mem_trim(state.hwnd());
 }
 
 fn nav_back_active(state: &mut ExplorerState) -> bool {
     let pane_idx = state.active_pane_idx();
     let moved = {
         let folder_views = &state.folder_views;
+        let locked_views = &state.locked_folder_views;
+        let default_vm = state.default_view_mode;
         let tab = state.panes.panes[pane_idx].tab_mut();
         if go_back(tab) {
-            apply_folder_view(tab, folder_views);
+            apply_folder_view(tab, folder_views, locked_views, default_vm);
             true
         } else {
             false
         }
     };
     if moved {
+        evict_explorer_thumbnails(state);
         refresh_active_tab(state);
+        schedule_mem_trim(state.hwnd());
     }
     moved
 }
@@ -1058,16 +1151,20 @@ fn nav_forward_active(state: &mut ExplorerState) -> bool {
     let pane_idx = state.active_pane_idx();
     let moved = {
         let folder_views = &state.folder_views;
+        let locked_views = &state.locked_folder_views;
+        let default_vm = state.default_view_mode;
         let tab = state.panes.panes[pane_idx].tab_mut();
         if go_forward(tab) {
-            apply_folder_view(tab, folder_views);
+            apply_folder_view(tab, folder_views, locked_views, default_vm);
             true
         } else {
             false
         }
     };
     if moved {
+        evict_explorer_thumbnails(state);
         refresh_active_tab(state);
+        schedule_mem_trim(state.hwnd());
     }
     moved
 }
@@ -1088,11 +1185,14 @@ fn refresh_all_dir_tabs_outside_lock() {
             return;
         };
         let show_hidden = state.show_hidden;
-        let mut jobs = Vec::new();
+        let mut jobs: Vec<(usize, usize, Location, bool)> = Vec::new();
         for (pi, pane) in state.panes.panes.iter().enumerate() {
             for (ti, tab) in pane.tabs.iter().enumerate() {
-                if let Location::Dir(d) = &tab.location {
-                    jobs.push((pi, ti, d.clone(), show_hidden));
+                match &tab.location {
+                    Location::Dir(_) | Location::RecycleBin => {
+                        jobs.push((pi, ti, tab.location.clone(), show_hidden));
+                    }
+                    Location::ThisPc => {}
                 }
             }
         }
@@ -1107,9 +1207,13 @@ fn refresh_all_dir_tabs_outside_lock() {
     };
 
     let mut results = Vec::with_capacity(jobs.len());
-    for (pi, ti, dir, show_hidden) in jobs {
-        let res = read_dir_entries(&dir, show_hidden);
-        results.push((pi, ti, dir, res));
+    for (pi, ti, loc, show_hidden) in jobs {
+        let res = match &loc {
+            Location::Dir(dir) => read_dir_entries(dir, show_hidden),
+            Location::RecycleBin => enumerate_recycle_bin_entries(),
+            Location::ThisPc => continue,
+        };
+        results.push((pi, ti, loc, res));
     }
 
     let mut guard = STATE.lock();
@@ -1119,9 +1223,9 @@ fn refresh_all_dir_tabs_outside_lock() {
     if let Some(d) = drives {
         state.drives = d;
     }
-    for (pi, ti, dir, res) in results {
+    for (pi, ti, loc, res) in results {
         if let Some(tab) = state.panes.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
-            if tab.location == Location::Dir(dir) {
+            if tab.location == loc {
                 let prev_selected: HashSet<String> = selected_entries(tab)
                     .into_iter()
                     .map(|e| e.path.to_ascii_lowercase())
@@ -1297,7 +1401,12 @@ fn open_new_tab(state: &mut ExplorerState, loc: Location, select_path: Option<&s
         state.wsl_distros = enumerate_wsl_distros();
     }
     let mut tab = TabState::new(loc);
-    apply_folder_view(&mut tab, &state.folder_views);
+    apply_folder_view(
+        &mut tab,
+        &state.folder_views,
+        &state.locked_folder_views,
+        state.default_view_mode,
+    );
     load_tab_contents(&mut tab, show_hidden);
     if let Some(sel) = select_path {
         select_matching_path(&mut tab, sel);
@@ -1340,6 +1449,10 @@ fn close_tab(state: &mut ExplorerState, idx: usize) -> bool {
 
 /// Navigates into folder OR returns a file path to launch asynchronously after releasing `STATE`.
 fn activate_selected_row(state: &mut ExplorerState, row: usize) -> Option<String> {
+    if state.tab().location == Location::RecycleBin {
+        state.status_note = Some("Click Restore to recover this item".to_string());
+        return None;
+    }
     let entry_opt = state
         .tab()
         .filtered_indices
@@ -1355,16 +1468,59 @@ fn activate_selected_row(state: &mut ExplorerState, row: usize) -> Option<String
     }
 }
 
-fn start_inline_rename(state: &mut ExplorerState) {
+fn start_inline_rename(state: &mut ExplorerState, lock_extension: bool) {
     let target = {
         let sel = selected_entries(state.tab());
-        sel.first().map(|e| (e.path.clone(), e.name.clone()))
+        sel.first().map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
     };
-    if let Some((path, name)) = target {
+    if let Some((path, name, is_dir)) = target {
         state.focus = TextFocus::InlineRename;
         state.rename_target_path = Some(path);
-        state.edit_buf = name.clone();
-        state.edit_cursor = name.chars().count();
+        if lock_extension {
+            let (stem, ext) = split_rename_stem_ext(&name, is_dir);
+            state.edit_buf = stem.to_string();
+            state.rename_locked_ext = ext.map(str::to_string);
+        } else {
+            state.edit_buf = name;
+            state.rename_locked_ext = None;
+        }
+        state.edit_cursor = state.edit_buf.chars().count();
+        state.edit_select_all = true;
+    }
+}
+
+fn draw_inline_rename_box(
+    r: &mut D2dRenderer,
+    rc: RectF,
+    radius: f32,
+    font_sz: f32,
+    font_kind: FontKind,
+    align: Align,
+    snap: &PaintSnapshot,
+    col_input_bg: ColorF,
+    col_accent: ColorF,
+    col_text: ColorF,
+    col_muted: ColorF,
+    scale: f32,
+) {
+    r.fill_rounded_rect(rc, radius, col_input_bg);
+    r.stroke_rounded_rect(rc, radius, col_accent, 1.2);
+    let inner = rc.inset(pxf(4.0, scale), pxf(2.0, scale));
+    if snap.edit_select_all && !snap.edit_buf.is_empty() {
+        r.fill_rounded_rect(inner, pxf(4.0, scale), col_accent.with_alpha(0.24));
+    }
+    if let Some(ext) = snap.rename_locked_ext.as_deref() {
+        let ext_w = (r.measure_text_width(ext, font_sz, font_kind) + pxf(4.0, scale))
+            .min(inner.w * 0.45);
+        let stem_w = (inner.w - ext_w).max(20.0);
+        let stem_rc = RectF::new(inner.x, rc.y, stem_w, rc.h);
+        let ext_rc = RectF::new(inner.x + stem_w, rc.y, ext_w, rc.h);
+        let disp = format!("{}|", snap.edit_buf);
+        r.draw_text(&disp, stem_rc, font_sz, font_kind, align, col_text, true);
+        r.draw_text(ext, ext_rc, font_sz, font_kind, Align::Left, col_muted, true);
+    } else {
+        let disp = format!("{}|", snap.edit_buf);
+        r.draw_text(&disp, inner, font_sz, font_kind, align, col_text, true);
     }
 }
 
@@ -1377,13 +1533,19 @@ enum DeferredTextAction {
 
 fn commit_text_edit(state: &mut ExplorerState) -> DeferredTextAction {
     let focus = state.focus;
-    let buf = state.edit_buf.trim().to_string();
+    let raw_buf = state.edit_buf.clone();
     state.focus = TextFocus::None;
+    state.edit_select_all = false;
 
     match focus {
         TextFocus::AddressEdit => {
+            let buf = normalize_address_input(&raw_buf);
             if buf.eq_ignore_ascii_case("This PC") || buf.is_empty() {
                 navigate_active_tab(state, Location::ThisPc);
+            } else if buf.eq_ignore_ascii_case("Recycle Bin")
+                || buf.eq_ignore_ascii_case("shell:recyclebinfolder")
+            {
+                navigate_active_tab(state, Location::RecycleBin);
             } else if is_wsl_root(&buf) || Path::new(&maybe_extended_path(&buf)).is_dir() {
                 navigate_active_tab(state, Location::Dir(buf));
             } else if Path::new(&maybe_extended_path(&buf)).is_file() {
@@ -1393,13 +1555,15 @@ fn commit_text_edit(state: &mut ExplorerState) -> DeferredTextAction {
             }
         }
         TextFocus::InlineRename => {
+            let locked_ext = state.rename_locked_ext.take();
             if let Some(old_path) = state.rename_target_path.take() {
-                if !buf.is_empty() {
-                    return DeferredTextAction::RenameItem(old_path, buf);
+                if let Some(final_name) = finalize_rename_name(&raw_buf, locked_ext.as_deref()) {
+                    return DeferredTextAction::RenameItem(old_path, final_name);
                 }
             }
         }
         TextFocus::SidebarRename => {
+            let buf = raw_buf.trim().to_string();
             if let Some(idx) = state.sidebar_rename_idx.take() {
                 if !buf.is_empty() && rename_quick_access(&mut state.quick_dirs, idx, &buf) {
                     save_quick_access(&state.quick_dirs);
@@ -1421,18 +1585,22 @@ fn commit_text_edit(state: &mut ExplorerState) -> DeferredTextAction {
     DeferredTextAction::None
 }
 
-fn post_op_done(
+fn post_op_done_full(
     hwnd: HWND,
     status_note: String,
     select_path: Option<String>,
     enter_rename: bool,
     undo_records: Vec<UndoRecord>,
+    redo_records: Vec<UndoRecord>,
+    undo_keep_redo: Vec<UndoRecord>,
 ) {
     let payload = Box::new(OpDonePayload {
         status_note,
         select_path,
         enter_rename,
         undo_records,
+        redo_records,
+        undo_keep_redo,
     });
     let ptr = Box::into_raw(payload);
     unsafe {
@@ -1440,6 +1608,24 @@ fn post_op_done(
             drop(Box::from_raw(ptr));
         }
     }
+}
+
+fn post_op_done(
+    hwnd: HWND,
+    status_note: String,
+    select_path: Option<String>,
+    enter_rename: bool,
+    undo_records: Vec<UndoRecord>,
+) {
+    post_op_done_full(
+        hwnd,
+        status_note,
+        select_path,
+        enter_rename,
+        undo_records,
+        Vec::new(),
+        Vec::new(),
+    );
 }
 
 fn spawn_new_folder(hwnd: HWND, dir: String) {
@@ -1551,7 +1737,68 @@ fn spawn_undo_action(hwnd: HWND, record: UndoRecord) {
     std::thread::spawn(move || {
         let h = HWND(hwnd_raw as *mut _);
         match execute_undo(h, &record) {
-            Ok((note, sel)) => post_op_done(h, note, sel, false, Vec::new()),
+            Ok((note, sel)) => {
+                post_op_done_full(h, note, sel, false, Vec::new(), vec![record], Vec::new())
+            }
+            Err(e) => post_op_done(h, e, None, false, Vec::new()),
+        }
+    });
+}
+
+fn spawn_redo_action(hwnd: HWND, record: UndoRecord) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let h = HWND(hwnd_raw as *mut _);
+        match execute_redo(h, &record) {
+            Ok((note, sel)) => {
+                post_op_done_full(h, note, sel, false, Vec::new(), Vec::new(), vec![record])
+            }
+            Err(e) => post_op_done(h, e, None, false, Vec::new()),
+        }
+    });
+}
+
+fn spawn_recycle_restore(hwnd: HWND, fs_paths: Vec<String>) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let h = HWND(hwnd_raw as *mut _);
+        match restore_recycle_bin_by_fs_paths(h, &fs_paths) {
+            Ok(n) => post_op_done(h, format!("Restored {n} item(s)"), None, false, Vec::new()),
+            Err(e) => post_op_done(h, e, None, false, Vec::new()),
+        }
+    });
+}
+
+fn spawn_recycle_restore_all(hwnd: HWND) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let h = HWND(hwnd_raw as *mut _);
+        match restore_all_recycle_bin(h) {
+            Ok(0) => post_op_done(h, "Recycle Bin is already empty".to_string(), None, false, Vec::new()),
+            Ok(n) => post_op_done(h, format!("Restored {n} item(s)"), None, false, Vec::new()),
+            Err(e) => post_op_done(h, e, None, false, Vec::new()),
+        }
+    });
+}
+
+fn spawn_recycle_delete(hwnd: HWND, fs_paths: Vec<String>) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let h = HWND(hwnd_raw as *mut _);
+        match delete_recycle_bin_by_fs_paths(h, &fs_paths) {
+            Ok(n) => post_op_done(h, format!("Permanently deleted {n} item(s)"), None, false, Vec::new()),
+            Err(e) => post_op_done(h, e, None, false, Vec::new()),
+        }
+    });
+}
+
+fn spawn_empty_recycle_bin(hwnd: HWND) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let h = HWND(hwnd_raw as *mut _);
+        match empty_recycle_bin(h) {
+            Ok(true) => post_op_done(h, "Recycle Bin emptied".to_string(), None, false, Vec::new()),
+            Ok(false) => post_op_done(h, "Recycle Bin is already empty".to_string(), None, false, Vec::new()),
             Err(e) => post_op_done(h, e, None, false, Vec::new()),
         }
     });
@@ -1668,11 +1915,15 @@ fn update_marquee_selection(state: &mut ExplorerState, pane: usize) {
     let layout = state.pane_layouts[pane].clone();
     let lb = layout.list_bounds;
     let tab = state.panes.panes[pane].tab_mut();
-    let hits = match layout.view_mode {
-        ViewMode::Details => {
-            marquee_select_details(&tab.display_rows, layout.row_h, m.anchor_content_y, m.curr_content_y)
-        }
-        ViewMode::ThumbnailGrid => marquee_select_grid(
+    let hits = if layout.view_mode.uses_display_rows() {
+        marquee_select_details(
+            &tab.display_rows,
+            layout.row_h,
+            m.anchor_content_y,
+            m.curr_content_y,
+        )
+    } else {
+        marquee_select_grid(
             tab.filtered_indices.len(),
             layout.grid_cols,
             layout.grid_pad,
@@ -1681,7 +1932,7 @@ fn update_marquee_selection(state: &mut ExplorerState, pane: usize) {
             layout.grid_gap,
             lb.left,
             (m.anchor_x, m.anchor_content_y, m.curr_x, m.curr_content_y),
-        ),
+        )
     };
     let mut next = if m.additive {
         m.base_selected
@@ -1791,35 +2042,36 @@ fn ensure_row_visible(state: &mut ExplorerState, row: usize) {
     let layout = state.active_pane_layout().clone();
     let view_h = layout.content_view_h;
     let tab = state.tab_mut();
-    match tab.view_mode {
-        ViewMode::Details => {
-            let rh = row_height_px(scale, zoom);
-            let vis_idx = tab
-                .display_rows
-                .iter()
-                .position(|r| matches!(r, DisplayRow::Item { filtered_row } if *filtered_row == row))
-                .unwrap_or(row);
-            let y = (vis_idx as i32) * rh;
-            if y < tab.scroll_y {
-                tab.scroll_y = y;
-            } else if y + rh > tab.scroll_y + view_h {
-                tab.scroll_y = (y + rh - view_h).max(0);
-            }
+    if tab.view_mode.uses_display_rows() {
+        let rh = if layout.row_h > 0 {
+            layout.row_h
+        } else {
+            px((tab.view_mode.row_height_base() * zoom).round() as i32, scale).max(16)
+        };
+        let vis_idx = tab
+            .display_rows
+            .iter()
+            .position(|r| matches!(r, DisplayRow::Item { filtered_row } if *filtered_row == row))
+            .unwrap_or(row);
+        let y = (vis_idx as i32) * rh;
+        if y < tab.scroll_y {
+            tab.scroll_y = y;
+        } else if y + rh > tab.scroll_y + view_h {
+            tab.scroll_y = (y + rh - view_h).max(0);
         }
-        ViewMode::ThumbnailGrid => {
-            let cols = layout.grid_cols.max(1);
-            let grid_row = row / cols;
-            let tile_zoom = zoom.clamp(0.8, 1.5);
-            let tile_h = px((THUMB_TILE_H * tile_zoom).round() as i32, scale);
-            let gap = px(THUMB_GAP as i32, scale);
-            let pad = px(10, scale);
-            let step = tile_h + gap;
-            let y = pad + (grid_row as i32) * step;
-            if y < tab.scroll_y {
-                tab.scroll_y = y;
-            } else if y + tile_h > tab.scroll_y + view_h {
-                tab.scroll_y = (y + tile_h - view_h).max(0);
-            }
+    } else if let Some((_, base_h, base_gap, _)) = tab.view_mode.grid_metrics() {
+        let cols = layout.grid_cols.max(1);
+        let grid_row = row / cols;
+        let tile_zoom = zoom.clamp(0.8, 1.5);
+        let tile_h = px((base_h * tile_zoom).round() as i32, scale);
+        let gap = px(base_gap.round() as i32, scale);
+        let pad = px(10, scale);
+        let step = tile_h + gap;
+        let y = pad + (grid_row as i32) * step;
+        if y < tab.scroll_y {
+            tab.scroll_y = y;
+        } else if y + tile_h > tab.scroll_y + view_h {
+            tab.scroll_y = (y + tile_h - view_h).max(0);
         }
     }
 }
@@ -2127,6 +2379,12 @@ unsafe extern "system" fn wnd_proc(
                         for rec in payload.undo_records {
                             state.undo_stack.push(rec);
                         }
+                        for rec in payload.redo_records {
+                            state.undo_stack.push_redo(rec);
+                        }
+                        for rec in payload.undo_keep_redo {
+                            state.undo_stack.push_undo_keep_redo(rec);
+                        }
                         let mut matched = false;
                         if let Some(sel) = payload.select_path.as_deref() {
                             matched = select_matching_path(state.tab_mut(), sel);
@@ -2137,7 +2395,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                         if payload.enter_rename && matched {
-                            start_inline_rename(state);
+                            start_inline_rename(state, true);
                         }
                         state.status_note = Some(payload.status_note);
                     }
@@ -2225,19 +2483,31 @@ unsafe extern "system" fn wnd_proc(
                         }
                     } else {
                         if code == 0x08 {
-                            if state.edit_cursor > 0 {
+                            if state.edit_select_all {
+                                state.edit_buf.clear();
+                                state.edit_cursor = 0;
+                                state.edit_select_all = false;
+                                repaint = true;
+                            } else if state.edit_cursor > 0 {
                                 let end = char_to_byte(&state.edit_buf, state.edit_cursor);
                                 let start = char_to_byte(&state.edit_buf, state.edit_cursor - 1);
                                 state.edit_buf.replace_range(start..end, "");
                                 state.edit_cursor -= 1;
                                 repaint = true;
                             }
-                        } else if code >= 0x20 {
+                        } else if code >= 0x20 && !ctrl_down() && !alt_down() {
                             if let Some(ch) = char::from_u32(code) {
                                 if !ch.is_control() {
-                                    let idx = char_to_byte(&state.edit_buf, state.edit_cursor);
-                                    state.edit_buf.insert(idx, ch);
-                                    state.edit_cursor += 1;
+                                    if state.edit_select_all {
+                                        state.edit_buf.clear();
+                                        state.edit_buf.push(ch);
+                                        state.edit_cursor = 1;
+                                        state.edit_select_all = false;
+                                    } else {
+                                        let idx = char_to_byte(&state.edit_buf, state.edit_cursor);
+                                        state.edit_buf.insert(idx, ch);
+                                        state.edit_cursor += 1;
+                                    }
                                     repaint = true;
                                 }
                             }
@@ -2270,10 +2540,14 @@ unsafe extern "system" fn wnd_proc(
             let mut deferred_rename: Option<(String, String)> = None;
             let mut deferred_new_folder: Option<String> = None;
             let mut deferred_undo: Option<UndoRecord> = None;
+            let mut deferred_redo: Option<UndoRecord> = None;
             let mut deferred_preview: Option<(u64, FileEntry)> = None;
             let mut clip_copy: Option<(Vec<String>, bool)> = None;
             let mut do_paste_dest: Option<String> = None;
             let mut do_del: Option<(Vec<String>, bool)> = None;
+            let mut do_recycle_del: Option<Vec<String>> = None;
+            let mut text_clip_copy: Option<String> = None;
+            let mut do_text_paste = false;
 
             {
                 let mut guard = STATE.lock();
@@ -2286,7 +2560,9 @@ unsafe extern "system" fn wnd_proc(
                                     rebuild_filtered_indices(state.tab_mut());
                                 }
                                 state.focus = TextFocus::None;
+                                state.edit_select_all = false;
                                 state.rename_target_path = None;
+                                state.rename_locked_ext = None;
                                 state.sidebar_rename_idx = None;
                             }
                             x if x == VK_RETURN.0 => {
@@ -2306,32 +2582,68 @@ unsafe extern "system" fn wnd_proc(
                                     need_watcher_sync = true;
                                 }
                             }
-                            x if x == VK_LEFT.0 && state.edit_cursor > 0 => state.edit_cursor -= 1,
-                            x if x == VK_RIGHT.0 && state.edit_cursor < state.edit_buf.chars().count() => {
-                                state.edit_cursor += 1
+                            x if x == VK_LEFT.0 => {
+                                state.edit_select_all = false;
+                                if state.edit_cursor > 0 {
+                                    state.edit_cursor -= 1;
+                                }
                             }
-                            x if x == VK_HOME.0 => state.edit_cursor = 0,
-                            x if x == VK_END.0 => state.edit_cursor = state.edit_buf.chars().count(),
+                            x if x == VK_RIGHT.0 => {
+                                state.edit_select_all = false;
+                                if state.edit_cursor < state.edit_buf.chars().count() {
+                                    state.edit_cursor += 1;
+                                }
+                            }
+                            x if x == VK_HOME.0 => {
+                                state.edit_select_all = false;
+                                state.edit_cursor = 0;
+                            }
+                            x if x == VK_END.0 => {
+                                state.edit_select_all = false;
+                                state.edit_cursor = state.edit_buf.chars().count();
+                            }
                             x if x == VK_DELETE.0 => {
-                                let total = state.edit_buf.chars().count();
-                                if state.edit_cursor < total {
-                                    let start = char_to_byte(&state.edit_buf, state.edit_cursor);
-                                    let end = char_to_byte(&state.edit_buf, state.edit_cursor + 1);
-                                    state.edit_buf.replace_range(start..end, "");
+                                if state.edit_select_all {
+                                    state.edit_buf.clear();
+                                    state.edit_cursor = 0;
+                                    state.edit_select_all = false;
                                     if state.focus == TextFocus::FilterInput {
-                                        let f = state.edit_buf.clone();
-                                        state.tab_mut().filter_text = f;
+                                        state.tab_mut().filter_text.clear();
                                         rebuild_filtered_indices(state.tab_mut());
+                                    }
+                                } else {
+                                    let total = state.edit_buf.chars().count();
+                                    if state.edit_cursor < total {
+                                        let start = char_to_byte(&state.edit_buf, state.edit_cursor);
+                                        let end = char_to_byte(&state.edit_buf, state.edit_cursor + 1);
+                                        state.edit_buf.replace_range(start..end, "");
+                                        if state.focus == TextFocus::FilterInput {
+                                            let f = state.edit_buf.clone();
+                                            state.tab_mut().filter_text = f;
+                                            rebuild_filtered_indices(state.tab_mut());
+                                        }
                                     }
                                 }
                             }
                             x if is_ctrl && x == b'A' as u16 => {
+                                state.edit_select_all = true;
+                                state.edit_cursor = state.edit_buf.chars().count();
+                            }
+                            x if is_ctrl && x == b'C' as u16 => {
+                                text_clip_copy = Some(state.edit_buf.clone());
+                            }
+                            x if is_ctrl && x == b'X' as u16 => {
+                                text_clip_copy = Some(state.edit_buf.clone());
                                 state.edit_buf.clear();
                                 state.edit_cursor = 0;
+                                state.edit_select_all = false;
                                 if state.focus == TextFocus::FilterInput {
                                     state.tab_mut().filter_text.clear();
                                     rebuild_filtered_indices(state.tab_mut());
                                 }
+                            }
+                            x if is_ctrl && x == b'V' as u16 => {
+                                do_text_paste = true;
                             }
                             _ => {}
                         }
@@ -2457,14 +2769,26 @@ unsafe extern "system" fn wnd_proc(
                                 need_watcher_sync = true;
                             }
                             x if is_ctrl && is_shift && x == b'V' as u16 => {
-                                let tab = state.tab_mut();
-                                tab.view_mode = tab.view_mode.toggled();
-                                tab.scroll_y = 0;
-                                rebuild_filtered_indices(tab);
-                                state.status_note = Some(match tab.view_mode {
-                                    ViewMode::Details => "View: Details".to_string(),
-                                    ViewMode::ThumbnailGrid => "View: Thumbnail Grid".to_string(),
-                                });
+                                let key = folder_sort_key(&state.tab().location);
+                                let new_mode = {
+                                    let tab = state.tab_mut();
+                                    tab.view_mode = tab.view_mode.toggled();
+                                    tab.scroll_y = 0;
+                                    rebuild_filtered_indices(tab);
+                                    tab.view_mode
+                                };
+                                if state.locked_folder_views.contains_key(&key) {
+                                    state.locked_folder_views.insert(key, new_mode);
+                                    save_locked_views(&state.locked_folder_views);
+                                } else {
+                                    state.default_view_mode = new_mode;
+                                }
+                                state.status_note = Some(format!(
+                                    "View: {}",
+                                    view_mode_display_name(new_mode)
+                                ));
+                                evict_explorer_thumbnails(state);
+                                schedule_mem_trim(state.hwnd());
                             }
                             x if is_ctrl && is_shift && x == b'S' as u16 => {
                                 state.restore_session = !state.restore_session;
@@ -2477,7 +2801,17 @@ unsafe extern "system" fn wnd_proc(
                             x if x == VK_SPACE.0 && !is_ctrl && !is_alt => {
                                 deferred_preview = queue_preview_for_selection(state);
                             }
-                            x if is_ctrl && x == b'Z' as u16 => {
+                            x if (is_ctrl && is_shift && x == b'Z' as u16)
+                                || (is_ctrl && !is_shift && x == b'Y' as u16) =>
+                            {
+                                if let Some(rec) = state.undo_stack.pop_redo() {
+                                    state.status_note = Some(format!("Redoing: {}", rec.label));
+                                    deferred_redo = Some(rec);
+                                } else {
+                                    state.status_note = Some("Nothing to redo".to_string());
+                                }
+                            }
+                            x if is_ctrl && !is_shift && x == b'Z' as u16 => {
                                 if let Some(rec) = state.undo_stack.pop() {
                                     state.status_note = Some(format!("Undoing: {}", rec.label));
                                     deferred_undo = Some(rec);
@@ -2517,11 +2851,13 @@ unsafe extern "system" fn wnd_proc(
                                 state.focus = TextFocus::AddressEdit;
                                 state.edit_buf = state.tab().location.address_text();
                                 state.edit_cursor = state.edit_buf.chars().count();
+                                state.edit_select_all = true;
                             }
                             x if is_ctrl && x == b'F' as u16 => {
                                 state.focus = TextFocus::FilterInput;
                                 state.edit_buf = state.tab().filter_text.clone();
                                 state.edit_cursor = state.edit_buf.chars().count();
+                                state.edit_select_all = false;
                             }
                             x if is_ctrl && x == b'A' as u16 => {
                                 let len = state.tab().filtered_indices.len();
@@ -2550,11 +2886,15 @@ unsafe extern "system" fn wnd_proc(
                                     deferred_new_folder = Some(dir);
                                 }
                             }
-                            x if x == VK_F2.0 => start_inline_rename(state),
+                            x if x == VK_F2.0 => start_inline_rename(state, true),
                             x if x == VK_DELETE.0 => {
                                 let p = collect_selected_paths(state);
                                 if !p.is_empty() {
-                                    do_del = Some((p, is_shift));
+                                    if state.tab().location == Location::RecycleBin {
+                                        do_recycle_del = Some(p);
+                                    } else {
+                                        do_del = Some((p, is_shift));
+                                    }
                                 }
                             }
                             x if x == VK_RETURN.0 => {
@@ -2581,32 +2921,26 @@ unsafe extern "system" fn wnd_proc(
                                     let cols = layout.grid_cols.max(1);
                                     let cur = state.tab().focused_idx.unwrap_or(0);
                                     let scale = dpi_scale(hwnd);
-                                    let page = match view_mode {
-                                        ViewMode::Details => {
-                                            let rh = row_height_px(scale, state.zoom_scale).max(1);
-                                            (layout.content_view_h / rh).max(1) as usize
-                                        }
-                                        ViewMode::ThumbnailGrid => {
-                                            let tile_zoom = state.zoom_scale.clamp(0.8, 1.5);
-                                            let tile_h = px((THUMB_TILE_H * tile_zoom).round() as i32, scale);
-                                            let gap = px(THUMB_GAP as i32, scale);
-                                            let rows = (layout.content_view_h / (tile_h + gap).max(1)).max(1) as usize;
-                                            rows * cols
-                                        }
+                                    let is_grid = view_mode.is_grid();
+                                    let page = if let Some((_, base_h, base_gap, _)) = view_mode.grid_metrics() {
+                                        let tile_zoom = state.zoom_scale.clamp(0.8, 1.5);
+                                        let tile_h = px((base_h * tile_zoom).round() as i32, scale);
+                                        let gap = px(base_gap.round() as i32, scale);
+                                        let rows = (layout.content_view_h / (tile_h + gap).max(1)).max(1) as usize;
+                                        rows * cols
+                                    } else {
+                                        let rh = if layout.row_h > 0 {
+                                            layout.row_h
+                                        } else {
+                                            px((view_mode.row_height_base() * state.zoom_scale).round() as i32, scale).max(16)
+                                        };
+                                        (layout.content_view_h / rh).max(1) as usize
                                     };
-                                    let next = match (view_mode, vk) {
-                                        (ViewMode::ThumbnailGrid, k) if k == VK_RIGHT.0 => {
-                                            (cur + 1).min(len - 1)
-                                        }
-                                        (ViewMode::ThumbnailGrid, k) if k == VK_LEFT.0 => {
-                                            cur.saturating_sub(1)
-                                        }
-                                        (ViewMode::ThumbnailGrid, k) if k == VK_DOWN.0 => {
-                                            (cur + cols).min(len - 1)
-                                        }
-                                        (ViewMode::ThumbnailGrid, k) if k == VK_UP.0 => {
-                                            cur.saturating_sub(cols)
-                                        }
+                                    let next = match (is_grid, vk) {
+                                        (true, k) if k == VK_RIGHT.0 => (cur + 1).min(len - 1),
+                                        (true, k) if k == VK_LEFT.0 => cur.saturating_sub(1),
+                                        (true, k) if k == VK_DOWN.0 => (cur + cols).min(len - 1),
+                                        (true, k) if k == VK_UP.0 => cur.saturating_sub(cols),
                                         (_, k) if k == VK_DOWN.0 => (cur + 1).min(len - 1),
                                         (_, k) if k == VK_UP.0 => cur.saturating_sub(1),
                                         (_, k) if k == VK_NEXT.0 => (cur + page).min(len - 1),
@@ -2644,8 +2978,43 @@ unsafe extern "system" fn wnd_proc(
             if let Some(rec) = deferred_undo {
                 spawn_undo_action(hwnd, rec);
             }
+            if let Some(rec) = deferred_redo {
+                spawn_redo_action(hwnd, rec);
+            }
             if let Some((req_id, entry)) = deferred_preview {
                 spawn_preview_load(hwnd, req_id, entry);
+            }
+            if let Some(txt) = text_clip_copy {
+                copy_text_to_clipboard(hwnd, &txt);
+            }
+            if do_text_paste {
+                if let Some(raw) = read_text_from_clipboard(hwnd) {
+                    let clean: String = raw
+                        .chars()
+                        .filter(|c| !matches!(c, '\r' | '\n' | '\t'))
+                        .collect();
+                    let mut guard = STATE.lock();
+                    if let Some(state) = guard.as_mut() {
+                        if state.focus != TextFocus::None && !clean.is_empty() {
+                            if state.edit_select_all {
+                                state.edit_buf = clean;
+                                state.edit_cursor = state.edit_buf.chars().count();
+                                state.edit_select_all = false;
+                            } else {
+                                let idx = char_to_byte(&state.edit_buf, state.edit_cursor);
+                                state.edit_buf.insert_str(idx, &clean);
+                                state.edit_cursor += clean.chars().count();
+                            }
+                            if state.focus == TextFocus::FilterInput {
+                                let f = state.edit_buf.clone();
+                                let tab = state.tab_mut();
+                                tab.filter_text = f;
+                                tab.scroll_y = 0;
+                                rebuild_filtered_indices(tab);
+                            }
+                        }
+                    }
+                }
             }
             if let Some((paths, is_cut)) = clip_copy {
                 let res = clipboard_set_files(hwnd, &paths, is_cut);
@@ -2673,6 +3042,9 @@ unsafe extern "system" fn wnd_proc(
             }
             if let Some((paths, perm)) = do_del {
                 spawn_delete_paths(hwnd, paths, perm);
+            }
+            if let Some(paths) = do_recycle_del {
+                spawn_recycle_delete(hwnd, paths);
             }
             if let Some(file) = deferred_file {
                 shell_open_async(file, None);
@@ -2950,22 +3322,29 @@ unsafe extern "system" fn wnd_proc(
             let is_shift = shift_down();
             let mut destroy_win = false;
             let mut need_watcher_sync = false;
-            let mut need_refresh_all = false;
+            let need_refresh_all = false;
             let mut set_cap = false;
             let mut launch_file: Option<String> = None;
             let mut deferred_rename: Option<(String, String)> = None;
             let mut deferred_new_folder: Option<String> = None;
             let mut deferred_extract: Option<(Vec<String>, bool)> = None;
             let mut deferred_undo: Option<UndoRecord> = None;
-            let mut deferred_preview: Option<(u64, FileEntry)> = None;
-            let mut open_term_dir: Option<String> = None;
-            let mut open_qs_dir: Option<Option<String>> = None;
+            let mut deferred_redo: Option<UndoRecord> = None;
+            let deferred_preview: Option<(u64, FileEntry)> = None;
+            let open_term_dir: Option<String> = None;
+            let open_qs_dir: Option<Option<String>> = None;
             let mut open_settings_exe = false;
             let mut open_sort_menu: Option<(RECT, SortField, SortOrder, GroupBy)> = None;
+            let mut open_view_menu: Option<(RECT, ViewMode, bool, bool, bool, bool)> = None;
+            let mut open_more_menu: Option<(RECT, bool, bool, bool, bool)> = None;
             let mut open_compress_menu: Option<RECT> = None;
+            let mut do_empty_recycle_bin = false;
+            let mut do_restore_selected: Option<Vec<String>> = None;
+            let mut do_restore_all = false;
             let mut clip_copy: Option<(Vec<String>, bool)> = None;
             let mut do_paste_dest: Option<String> = None;
             let mut do_del: Option<(Vec<String>, bool)> = None;
+            let mut do_recycle_del: Option<Vec<String>> = None;
             let mut deferred_theme: Option<ThemePreset> = None;
 
             {
@@ -3049,6 +3428,8 @@ unsafe extern "system" fn wnd_proc(
                             HitAction::Breadcrumb(target) => {
                                 if target == "__THIS_PC__" {
                                     navigate_active_tab(state, Location::ThisPc);
+                                } else if target == "__RECYCLE_BIN__" {
+                                    navigate_active_tab(state, Location::RecycleBin);
                                 } else {
                                     navigate_active_tab(state, Location::Dir(target));
                                 }
@@ -3058,11 +3439,13 @@ unsafe extern "system" fn wnd_proc(
                                 state.focus = TextFocus::AddressEdit;
                                 state.edit_buf = state.tab().location.address_text();
                                 state.edit_cursor = state.edit_buf.chars().count();
+                                state.edit_select_all = true;
                             }
                             HitAction::SearchBox => {
                                 state.focus = TextFocus::FilterInput;
                                 state.edit_buf = state.tab().filter_text.clone();
                                 state.edit_cursor = state.edit_buf.chars().count();
+                                state.edit_select_all = false;
                             }
                             HitAction::CmdNewFolder => {
                                 if let Location::Dir(dir) = state.tab().location.clone() {
@@ -3101,11 +3484,15 @@ unsafe extern "system" fn wnd_proc(
                                     do_paste_dest = Some(dest);
                                 }
                             }
-                            HitAction::CmdRename => start_inline_rename(state),
+                            HitAction::CmdRename => start_inline_rename(state, true),
                             HitAction::CmdDelete => {
                                 let p = collect_selected_paths(state);
                                 if !p.is_empty() {
-                                    do_del = Some((p, is_shift));
+                                    if state.tab().location == Location::RecycleBin {
+                                        do_recycle_del = Some(p);
+                                    } else {
+                                        do_del = Some((p, is_shift));
+                                    }
                                 }
                             }
                             HitAction::CmdUndo => {
@@ -3114,6 +3501,14 @@ unsafe extern "system" fn wnd_proc(
                                     deferred_undo = Some(rec);
                                 } else {
                                     state.status_note = Some("Nothing to undo".to_string());
+                                }
+                            }
+                            HitAction::CmdRedo => {
+                                if let Some(rec) = state.undo_stack.pop_redo() {
+                                    state.status_note = Some(format!("Redoing: {}", rec.label));
+                                    deferred_redo = Some(rec);
+                                } else {
+                                    state.status_note = Some("Nothing to redo".to_string());
                                 }
                             }
                             HitAction::CmdSortMenu => {
@@ -3127,58 +3522,53 @@ unsafe extern "system" fn wnd_proc(
                                     ));
                                 }
                             }
-                            HitAction::CmdViewMode => {
-                                let tab = state.tab_mut();
-                                tab.view_mode = tab.view_mode.toggled();
-                                tab.scroll_y = 0;
-                                rebuild_filtered_indices(tab);
-                                state.status_note = Some(match tab.view_mode {
-                                    ViewMode::Details => "View: Details".to_string(),
-                                    ViewMode::ThumbnailGrid => "View: Thumbnail Grid".to_string(),
-                                });
-                            }
-                            HitAction::CmdPreview => {
-                                if state.preview.open {
-                                    state.preview.open = false;
-                                } else {
-                                    deferred_preview = queue_preview_for_selection(state);
-                                    if deferred_preview.is_none() {
-                                        state.status_note =
-                                            Some("Select a file to preview (Space)".to_string());
-                                    }
+                            HitAction::CmdViewMenu => {
+                                if let Some(idx) = hit_idx {
+                                    let locked = state
+                                        .locked_folder_views
+                                        .contains_key(&folder_sort_key(&state.tab().location));
+                                    open_view_menu = Some((
+                                        state.hitboxes[idx].rect,
+                                        state.tab().view_mode,
+                                        state.preview.open,
+                                        state.panes.enabled,
+                                        state.show_hidden,
+                                        locked,
+                                    ));
                                 }
                             }
-                            HitAction::CmdDualPane => {
-                                toggle_dual_pane_in_state(state);
+                            HitAction::CmdMoreMenu => {
+                                if let Some(idx) = hit_idx {
+                                    open_more_menu = Some((
+                                        state.hitboxes[idx].rect,
+                                        state.preview.open,
+                                        state.panes.enabled,
+                                        state.show_hidden,
+                                        state.restore_session,
+                                    ));
+                                }
+                            }
+                            HitAction::OpenRecycleBin => {
+                                navigate_active_tab(state, Location::RecycleBin);
                                 need_watcher_sync = true;
                             }
-                            HitAction::CmdToggleHidden => {
-                                state.show_hidden = !state.show_hidden;
-                                need_refresh_all = true;
+                            HitAction::CmdEmptyRecycleBin => {
+                                do_empty_recycle_bin = true;
                             }
-                            HitAction::CmdSessionToggle => {
-                                state.restore_session = !state.restore_session;
-                                state.status_note = Some(if state.restore_session {
-                                    "Session restore: On".to_string()
-                                } else {
-                                    "Session restore: Off".to_string()
-                                });
+                            HitAction::CmdRestoreSelected => {
+                                let p = collect_selected_paths(state);
+                                if !p.is_empty() {
+                                    do_restore_selected = Some(p);
+                                }
                             }
-                            HitAction::CmdTerminal => {
-                                open_term_dir = Some(match &state.tab().location {
-                                    Location::Dir(d) => d.clone(),
-                                    Location::ThisPc => "C:\\".to_string(),
-                                });
-                            }
-                            HitAction::CmdQuickSearch => {
-                                open_qs_dir = Some(match &state.tab().location {
-                                    Location::Dir(d) if !is_wsl_root(d) => Some(d.clone()),
-                                    _ => None,
-                                });
+                            HitAction::CmdRestoreAll => {
+                                do_restore_all = true;
                             }
                             HitAction::SidebarItem(path) => {
                                 if path == "__THIS_PC__" {
                                     navigate_active_tab(state, Location::ThisPc);
+                                } else if path == "__RECYCLE_BIN__" {
+                                    navigate_active_tab(state, Location::RecycleBin);
                                 } else {
                                     navigate_active_tab(state, Location::Dir(path));
                                 }
@@ -3371,6 +3761,9 @@ unsafe extern "system" fn wnd_proc(
             if let Some(rec) = deferred_undo {
                 spawn_undo_action(hwnd, rec);
             }
+            if let Some(rec) = deferred_redo {
+                spawn_redo_action(hwnd, rec);
+            }
             if let Some((req_id, entry)) = deferred_preview {
                 spawn_preview_load(hwnd, req_id, entry);
             }
@@ -3438,10 +3831,32 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             }
+            if do_empty_recycle_bin {
+                spawn_empty_recycle_bin(hwnd);
+            }
+            if let Some(paths) = do_restore_selected {
+                spawn_recycle_restore(hwnd, paths);
+            }
+            if do_restore_all {
+                spawn_recycle_restore_all(hwnd);
+            }
+            if let Some(paths) = do_recycle_del {
+                spawn_recycle_delete(hwnd, paths);
+            }
             if let Some((rc, sf, so, gb)) = open_sort_menu {
                 let mut pt = POINT { x: rc.left, y: rc.bottom };
                 let _ = ClientToScreen(hwnd, &mut pt);
                 show_sort_menu(hwnd, pt, sf, so, gb);
+            }
+            if let Some((rc, vm, prev_open, dual_on, hidden_on, locked)) = open_view_menu {
+                let mut pt = POINT { x: rc.left, y: rc.bottom };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                show_view_menu(hwnd, pt, vm, prev_open, dual_on, hidden_on, locked);
+            }
+            if let Some((rc, prev_open, dual_on, hidden_on, sess_on)) = open_more_menu {
+                let mut pt = POINT { x: rc.right, y: rc.bottom };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                show_more_menu(hwnd, pt, prev_open, dual_on, hidden_on, sess_on);
             }
             if let Some(rc) = open_compress_menu {
                 let mut pt = POINT { x: rc.left, y: rc.bottom };
@@ -3833,7 +4248,9 @@ unsafe extern "system" fn wnd_proc(
             let mut cursor_pt = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut cursor_pt);
             let mut sidebar_menu_info: Option<(Option<usize>, Option<String>, usize, bool)> = None;
-            let (has_selection, dir_loc, selected_paths, view_cfg, pin_label, archive_label, need_paint) = {
+            let mut open_recycle_menu = false;
+            let mut open_recycle_pane_menu: Option<(bool, bool)> = None;
+            let (has_selection, dir_loc, selected_paths, view_cfg, pin_label, archive_label, can_change_ext, need_paint) = {
                 let mut guard = STATE.lock();
                 if let Some(state) = guard.as_mut() {
                     if state.preview.open || state.theme_picker_open {
@@ -3855,6 +4272,9 @@ unsafe extern "system" fn wnd_proc(
                                     state.quick_dirs.len(),
                                     can_pin_cur,
                                 ));
+                            }
+                            HitAction::OpenRecycleBin => {
+                                open_recycle_menu = true;
                             }
                             HitAction::SidebarItem(path) => {
                                 let item_path = path.clone();
@@ -3884,7 +4304,7 @@ unsafe extern "system" fn wnd_proc(
                             _ => {}
                         }
                     }
-                    if sidebar_menu_info.is_none() && rect_contains(&state.sidebar_rect, x, y) {
+                    if !open_recycle_menu && sidebar_menu_info.is_none() && rect_contains(&state.sidebar_rect, x, y) {
                         state.sidebar_ctx_target = Some((None, None));
                         let can_pin_cur = matches!(&state.tab().location, Location::Dir(d) if !is_wsl_root(d) && !is_quick_access_pinned(&state.quick_dirs, d));
                         sidebar_menu_info = Some((
@@ -3903,11 +4323,18 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     state.last_rclick_pt = Some(cursor_pt);
+                    if !open_recycle_menu && sidebar_menu_info.is_none() && state.tab().location == Location::RecycleBin {
+                        open_recycle_pane_menu = Some((
+                            !selected_entries(state.tab()).is_empty(),
+                            !state.tab().entries.is_empty(),
+                        ));
+                    }
                     let dir = match &state.tab().location {
                         Location::Dir(d) => Some(d.clone()),
-                        Location::ThisPc => None,
+                        Location::ThisPc | Location::RecycleBin => None,
                     };
                     let sel_entries = selected_entries(state.tab());
+                    let can_change_ext = sel_entries.len() == 1 && !sel_entries[0].is_dir;
                     let pin_lbl = if sel_entries.len() == 1 && sel_entries[0].is_dir {
                         let d = &sel_entries[0].path;
                         if is_wsl_root(d) {
@@ -3946,13 +4373,21 @@ unsafe extern "system" fn wnd_proc(
                         state.tab().sort_order,
                         state.tab().group_by,
                     );
-                    (!sel.is_empty(), dir, sel, view_cfg, pin_lbl, archive_lbl, p)
+                    (!sel.is_empty(), dir, sel, view_cfg, pin_lbl, archive_lbl, can_change_ext, p)
                 } else {
                     return LRESULT(0);
                 }
             };
             if need_paint {
                 let _ = InvalidateRect(hwnd, None, false);
+            }
+            if open_recycle_menu {
+                show_recycle_bin_menu(hwnd, cursor_pt);
+                return LRESULT(0);
+            }
+            if let Some((has_sel, has_items)) = open_recycle_pane_menu {
+                show_recycle_pane_context_menu(hwnd, cursor_pt, has_sel, has_items);
+                return LRESULT(0);
             }
             if let Some((qidx, path_opt, qlen, can_pin_cur)) = sidebar_menu_info {
                 show_sidebar_context_menu(
@@ -3985,6 +4420,7 @@ unsafe extern "system" fn wnd_proc(
                         view_cfg.2,
                         pin_label,
                         archive_label.as_deref(),
+                        can_change_ext,
                     );
                 }
             }
@@ -3998,6 +4434,10 @@ unsafe extern "system" fn wnd_proc(
             let mut deferred_compress: Option<(String, Vec<String>, bool, ArchiveFormat)> = None;
             let mut deferred_preview: Option<(u64, FileEntry)> = None;
             let mut need_watcher_sync = false;
+            let mut need_refresh_all = false;
+            let mut do_empty_recycle_bin = false;
+            let mut do_restore_selected: Option<Vec<String>> = None;
+            let mut do_restore_all = false;
             let mut open_term_dir: Option<String> = None;
             let mut open_qs_dir: Option<Option<String>> = None;
             let mut open_settings_exe = false;
@@ -4006,6 +4446,7 @@ unsafe extern "system" fn wnd_proc(
             let mut clip_copy: Option<(Vec<String>, bool)> = None;
             let mut do_paste_dest: Option<String> = None;
             let mut do_del: Option<(Vec<String>, bool)> = None;
+            let mut do_recycle_del: Option<Vec<String>> = None;
             let mut more_options_target: Option<(Vec<String>, Option<String>, Option<POINT>)> =
                 None;
 
@@ -4041,7 +4482,7 @@ unsafe extern "system" fn wnd_proc(
                                 .map(|e| e.path.clone())
                                 .or_else(|| match &state.tab().location {
                                     Location::Dir(d) => Some(d.clone()),
-                                    Location::ThisPc => None,
+                                    Location::ThisPc | Location::RecycleBin => None,
                                 });
                         }
                         CMD_QUICKSEARCH => {
@@ -4116,11 +4557,16 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }
                         }
-                        CMD_RENAME => start_inline_rename(state),
+                        CMD_RENAME => start_inline_rename(state, true),
+                        CMD_CHANGE_EXTENSION => start_inline_rename(state, false),
                         CMD_DELETE => {
                             let p = collect_selected_paths(state);
                             if !p.is_empty() {
-                                do_del = Some((p, shift_down()));
+                                if state.tab().location == Location::RecycleBin {
+                                    do_recycle_del = Some(p);
+                                } else {
+                                    do_del = Some((p, shift_down()));
+                                }
                             }
                         }
                         CMD_PROPERTIES => {
@@ -4129,7 +4575,7 @@ unsafe extern "system" fn wnd_proc(
                                 .map(|e| e.path.clone())
                                 .or_else(|| match &state.tab().location {
                                     Location::Dir(d) => Some(d.clone()),
-                                    Location::ThisPc => None,
+                                    Location::ThisPc | Location::RecycleBin => None,
                                 });
                         }
                         CMD_REFRESH => refresh_active_tab(state),
@@ -4187,10 +4633,138 @@ unsafe extern "system" fn wnd_proc(
                             };
                             state.folder_views.insert(key, view);
                         }
+                        CMD_VIEW_EXTRA_LARGE | CMD_VIEW_LARGE | CMD_VIEW_MEDIUM | CMD_VIEW_SMALL
+                        | CMD_VIEW_LIST | CMD_VIEW_DETAILS | CMD_VIEW_TILES | CMD_VIEW_CONTENT => {
+                            let new_mode = match cmd {
+                                CMD_VIEW_EXTRA_LARGE => ViewMode::ExtraLargeIcons,
+                                CMD_VIEW_LARGE => ViewMode::LargeIcons,
+                                CMD_VIEW_MEDIUM => ViewMode::MediumIcons,
+                                CMD_VIEW_SMALL => ViewMode::SmallIcons,
+                                CMD_VIEW_LIST => ViewMode::List,
+                                CMD_VIEW_TILES => ViewMode::Tiles,
+                                CMD_VIEW_CONTENT => ViewMode::Content,
+                                _ => ViewMode::Details,
+                            };
+                            let key = folder_sort_key(&state.tab().location);
+                            {
+                                let tab = state.tab_mut();
+                                tab.view_mode = new_mode;
+                                tab.scroll_y = 0;
+                                rebuild_filtered_indices(tab);
+                            }
+                            if state.locked_folder_views.contains_key(&key) {
+                                state.locked_folder_views.insert(key, new_mode);
+                                save_locked_views(&state.locked_folder_views);
+                            } else {
+                                state.default_view_mode = new_mode;
+                            }
+                            state.status_note = Some(format!(
+                                "View: {}",
+                                view_mode_display_name(new_mode)
+                            ));
+                            evict_explorer_thumbnails(state);
+                            schedule_mem_trim(state.hwnd());
+                        }
+                        CMD_VIEW_LOCK_FOLDER => {
+                            if state.tab().location != Location::ThisPc {
+                                let key = folder_sort_key(&state.tab().location);
+                                if state.locked_folder_views.remove(&key).is_some() {
+                                    save_locked_views(&state.locked_folder_views);
+                                    state.status_note =
+                                        Some("Unlocked view for this folder".to_string());
+                                } else {
+                                    let vm = state.tab().view_mode;
+                                    state.locked_folder_views.insert(key, vm);
+                                    save_locked_views(&state.locked_folder_views);
+                                    state.status_note = Some(format!(
+                                        "Locked view ({}) to this folder",
+                                        view_mode_display_name(vm)
+                                    ));
+                                }
+                            }
+                        }
+                        CMD_VIEW_PREVIEW => {
+                            if state.preview.open {
+                                state.preview.open = false;
+                                state.preview.data = None;
+                                schedule_mem_trim(state.hwnd());
+                            } else {
+                                deferred_preview = queue_preview_for_selection(state);
+                                if deferred_preview.is_none() {
+                                    state.status_note =
+                                        Some("Select a file to preview (Space)".to_string());
+                                }
+                            }
+                        }
+                        CMD_VIEW_SPLIT => {
+                            toggle_dual_pane_in_state(state);
+                            need_watcher_sync = true;
+                        }
+                        CMD_VIEW_HIDDEN => {
+                            state.show_hidden = !state.show_hidden;
+                            need_refresh_all = true;
+                        }
+                        CMD_MORE_SESSION => {
+                            state.restore_session = !state.restore_session;
+                            state.status_note = Some(if state.restore_session {
+                                "Session restore: On".to_string()
+                            } else {
+                                "Session restore: Off".to_string()
+                            });
+                        }
+                        CMD_MORE_TERMINAL => {
+                            open_term_dir = Some(match &state.tab().location {
+                                Location::Dir(d) => d.clone(),
+                                Location::ThisPc | Location::RecycleBin => "C:\\".to_string(),
+                            });
+                        }
+                        CMD_MORE_QUICKSEARCH => {
+                            open_qs_dir = Some(match &state.tab().location {
+                                Location::Dir(d) if !is_wsl_root(d) => Some(d.clone()),
+                                _ => None,
+                            });
+                        }
+                        CMD_MORE_THEMES => {
+                            state.theme_picker_open = !state.theme_picker_open;
+                            state.theme_picker_scroll = 0;
+                            if state.theme_picker_open {
+                                state.preview.open = false;
+                                state.preview.data = None;
+                            }
+                        }
+                        CMD_MORE_SETTINGS => {
+                            open_settings_exe = true;
+                        }
+                        CMD_RECYCLE_OPEN => {
+                            navigate_active_tab(state, Location::RecycleBin);
+                            need_watcher_sync = true;
+                        }
+                        CMD_RECYCLE_OPEN_NEW_TAB => {
+                            open_new_tab(state, Location::RecycleBin, None);
+                            need_watcher_sync = true;
+                        }
+                        CMD_RECYCLE_RESTORE => {
+                            let p = collect_selected_paths(state);
+                            if !p.is_empty() {
+                                do_restore_selected = Some(p);
+                            }
+                        }
+                        CMD_RECYCLE_RESTORE_ALL => {
+                            do_restore_all = true;
+                        }
+                        CMD_RECYCLE_DELETE_PERM => {
+                            let p = collect_selected_paths(state);
+                            if !p.is_empty() {
+                                do_recycle_del = Some(p);
+                            }
+                        }
+                        CMD_RECYCLE_EMPTY => {
+                            do_empty_recycle_bin = true;
+                        }
                         CMD_MORE_OPTIONS => {
                             let dir = match &state.tab().location {
                                 Location::Dir(d) => Some(d.clone()),
-                                Location::ThisPc => None,
+                                Location::ThisPc | Location::RecycleBin => None,
                             };
                             more_options_target = Some((
                                 collect_selected_paths(state),
@@ -4232,6 +4806,8 @@ unsafe extern "system" fn wnd_proc(
                             if let Some((_, Some(path))) = state.sidebar_ctx_target.clone() {
                                 let loc = if path == "__THIS_PC__" {
                                     Location::ThisPc
+                                } else if path == "__RECYCLE_BIN__" {
+                                    Location::RecycleBin
                                 } else {
                                     Location::Dir(path)
                                 };
@@ -4260,6 +4836,7 @@ unsafe extern "system" fn wnd_proc(
                                     state.sidebar_rename_idx = Some(idx);
                                     state.edit_buf = name;
                                     state.edit_cursor = state.edit_buf.chars().count();
+                                    state.edit_select_all = true;
                                 }
                             }
                         }
@@ -4331,6 +4908,21 @@ unsafe extern "system" fn wnd_proc(
                         Err(e) => e,
                     });
                 }
+            }
+            if need_refresh_all {
+                refresh_all_dir_tabs_outside_lock();
+            }
+            if do_empty_recycle_bin {
+                spawn_empty_recycle_bin(hwnd);
+            }
+            if let Some(paths) = do_restore_selected {
+                spawn_recycle_restore(hwnd, paths);
+            }
+            if do_restore_all {
+                spawn_recycle_restore_all(hwnd);
+            }
+            if let Some(paths) = do_recycle_del {
+                spawn_recycle_delete(hwnd, paths);
             }
             if let Some(dest) = do_paste_dest {
                 if let Some((sources, is_move)) = clipboard_get_files(hwnd) {
@@ -4530,15 +5122,39 @@ unsafe extern "system" fn wnd_proc(
             if let Some(ic) = icons {
                 ic.clear();
             }
+            D2D.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
             PostQuitMessage(0);
             LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) != 0 {
+                let _ = InvalidateRect(hwnd, None, false);
+            } else {
+                schedule_mem_trim(hwnd);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_MEM_TRIM {
+                let _ = KillTimer(hwnd, TIMER_MEM_TRIM);
+                trim_working_set();
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => {
             let theme_msg = WINLITE_THEME_MSG.load(Ordering::Relaxed);
             let cfg_msg = WINLITE_CONFIG_MSG.load(Ordering::Relaxed);
+            let lang_msg = WINLITE_LANG_MSG.load(Ordering::Relaxed);
             if theme_msg != 0 && msg == theme_msg {
                 let preset = load_shared_theme_preset().unwrap_or_default();
                 apply_theme_preset(hwnd, preset, None);
+                LRESULT(0)
+            } else if lang_msg != 0 && msg == lang_msg {
+                win_lite_core::i18n::reload_language();
+                let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             } else if cfg_msg != 0 && msg == cfg_msg {
                 let quick_dirs = load_quick_access().unwrap_or_else(quick_access_dirs);
@@ -4601,6 +5217,209 @@ unsafe fn show_sort_menu(
     show_explorer_menu(hwnd, pt, MenuAlign::TopLeft, &items);
 }
 
+fn view_mode_display_name(mode: ViewMode) -> String {
+    match mode {
+        ViewMode::ExtraLargeIcons => win_lite_core::i18n::tr("exp.view_extra_large", "Extra large icons"),
+        ViewMode::LargeIcons => win_lite_core::i18n::tr("exp.view_large", "Large icons"),
+        ViewMode::MediumIcons => win_lite_core::i18n::tr("exp.view_medium", "Medium icons"),
+        ViewMode::SmallIcons => win_lite_core::i18n::tr("exp.view_small", "Small icons"),
+        ViewMode::List => win_lite_core::i18n::tr("exp.view_list", "List"),
+        ViewMode::Details => win_lite_core::i18n::tr("exp.view_details", "Details"),
+        ViewMode::Tiles => win_lite_core::i18n::tr("exp.view_tiles", "Tiles"),
+        ViewMode::Content => win_lite_core::i18n::tr("exp.view_content", "Content"),
+    }
+}
+
+unsafe fn show_view_menu(
+    hwnd: HWND,
+    pt: POINT,
+    view_mode: ViewMode,
+    preview_open: bool,
+    dual_pane: bool,
+    show_hidden: bool,
+    is_view_locked: bool,
+) {
+    let show_hdr = win_lite_core::i18n::tr("exp.show", "Show").to_uppercase();
+    let items = [
+        MenuItem::action(CMD_VIEW_EXTRA_LARGE, &view_mode_display_name(ViewMode::ExtraLargeIcons))
+            .with_glyph("\u{E8A9}")
+            .with_checked(view_mode == ViewMode::ExtraLargeIcons),
+        MenuItem::action(CMD_VIEW_LARGE, &view_mode_display_name(ViewMode::LargeIcons))
+            .with_glyph("\u{E8A9}")
+            .with_checked(view_mode == ViewMode::LargeIcons),
+        MenuItem::action(CMD_VIEW_MEDIUM, &view_mode_display_name(ViewMode::MediumIcons))
+            .with_glyph("\u{E8A9}")
+            .with_checked(view_mode == ViewMode::MediumIcons),
+        MenuItem::action(CMD_VIEW_SMALL, &view_mode_display_name(ViewMode::SmallIcons))
+            .with_glyph("\u{F0E2}")
+            .with_checked(view_mode == ViewMode::SmallIcons),
+        MenuItem::action(CMD_VIEW_LIST, &view_mode_display_name(ViewMode::List))
+            .with_glyph("\u{EA37}")
+            .with_checked(view_mode == ViewMode::List),
+        MenuItem::action(CMD_VIEW_DETAILS, &view_mode_display_name(ViewMode::Details))
+            .with_glyph("\u{E8FD}")
+            .with_checked(view_mode == ViewMode::Details),
+        MenuItem::action(CMD_VIEW_TILES, &view_mode_display_name(ViewMode::Tiles))
+            .with_glyph("\u{ECA5}")
+            .with_checked(view_mode == ViewMode::Tiles),
+        MenuItem::action(CMD_VIEW_CONTENT, &view_mode_display_name(ViewMode::Content))
+            .with_glyph("\u{E8FD}")
+            .with_checked(view_mode == ViewMode::Content),
+        MenuItem::separator(),
+        MenuItem::action(
+            CMD_VIEW_LOCK_FOLDER,
+            &win_lite_core::i18n::tr("exp.lock_folder_view", "Lock view to this folder"),
+        )
+        .with_glyph("\u{E72E}")
+        .with_checked(is_view_locked),
+        MenuItem::separator(),
+        MenuItem::action(
+            CMD_VIEW_PREVIEW,
+            &win_lite_core::i18n::tr("exp.preview_pane", "Preview pane"),
+        )
+        .with_glyph("\u{E890}")
+        .with_checked(preview_open),
+        MenuItem::action(
+            CMD_VIEW_SPLIT,
+            &win_lite_core::i18n::tr("exp.split_pane", "Split pane"),
+        )
+        .with_glyph("\u{E89F}")
+        .with_checked(dual_pane),
+        MenuItem::separator(),
+        MenuItem::header(&show_hdr),
+        MenuItem::action(
+            CMD_VIEW_HIDDEN,
+            &win_lite_core::i18n::tr("exp.hidden_items", "Hidden items"),
+        )
+        .with_glyph("\u{E7B3}")
+        .with_checked(show_hidden),
+    ];
+    show_explorer_menu(hwnd, pt, MenuAlign::TopLeft, &items);
+}
+
+unsafe fn show_more_menu(
+    hwnd: HWND,
+    pt: POINT,
+    preview_open: bool,
+    dual_pane: bool,
+    show_hidden: bool,
+    restore_session: bool,
+) {
+    let items = [
+        MenuItem::action(
+            CMD_VIEW_PREVIEW,
+            &win_lite_core::i18n::tr("exp.preview_pane", "Preview pane"),
+        )
+        .with_glyph("\u{E890}")
+        .with_checked(preview_open),
+        MenuItem::action(
+            CMD_VIEW_SPLIT,
+            &win_lite_core::i18n::tr("exp.split_pane", "Split pane"),
+        )
+        .with_glyph("\u{E89F}")
+        .with_checked(dual_pane),
+        MenuItem::action(
+            CMD_VIEW_HIDDEN,
+            &win_lite_core::i18n::tr("exp.hidden_items", "Hidden items"),
+        )
+        .with_glyph("\u{E7B3}")
+        .with_checked(show_hidden),
+        MenuItem::action(
+            CMD_MORE_SESSION,
+            &win_lite_core::i18n::tr("exp.restore_session", "Restore session"),
+        )
+        .with_glyph("\u{E74E}")
+        .with_checked(restore_session),
+        MenuItem::separator(),
+        MenuItem::action(
+            CMD_MORE_TERMINAL,
+            &win_lite_core::i18n::tr("exp.open_terminal", "Open Terminal"),
+        )
+        .with_glyph("\u{E756}"),
+        MenuItem::action(
+            CMD_MORE_QUICKSEARCH,
+            &win_lite_core::i18n::tr("exp.quicksearch", "QuickSearch"),
+        )
+        .with_glyph("\u{E721}"),
+        MenuItem::separator(),
+        MenuItem::action(
+            CMD_MORE_THEMES,
+            &win_lite_core::i18n::tr("exp.themes", "Themes"),
+        )
+        .with_glyph("\u{E790}"),
+        MenuItem::action(
+            CMD_MORE_SETTINGS,
+            &win_lite_core::i18n::tr("tb.settings", "Win-Lite Settings"),
+        )
+        .with_glyph("\u{E713}"),
+    ];
+    show_explorer_menu(hwnd, pt, MenuAlign::TopRight, &items);
+}
+
+unsafe fn show_recycle_bin_menu(hwnd: HWND, pt: POINT) {
+    let items = [
+        MenuItem::action(
+            CMD_RECYCLE_OPEN,
+            &win_lite_core::i18n::tr("exp.open_recycle_bin", "Open Recycle Bin"),
+        )
+        .with_glyph("\u{E8A7}"),
+        MenuItem::action(CMD_RECYCLE_OPEN_NEW_TAB, "Open in new tab").with_glyph("\u{E8A7}"),
+        MenuItem::separator(),
+        MenuItem::action(
+            CMD_RECYCLE_EMPTY,
+            &win_lite_core::i18n::tr("exp.empty_recycle_bin", "Empty Recycle Bin"),
+        )
+        .with_glyph("\u{E74D}"),
+    ];
+    show_explorer_menu(hwnd, pt, MenuAlign::TopLeft, &items);
+}
+
+unsafe fn show_recycle_pane_context_menu(
+    hwnd: HWND,
+    pt: POINT,
+    has_selection: bool,
+    has_items: bool,
+) {
+    let mut items = Vec::with_capacity(6);
+    if has_selection {
+        items.push(
+            MenuItem::action(
+                CMD_RECYCLE_RESTORE,
+                &win_lite_core::i18n::tr("exp.restore", "Restore"),
+            )
+            .with_glyph("\u{E7A7}"),
+        );
+        items.push(
+            MenuItem::action(
+                CMD_RECYCLE_DELETE_PERM,
+                &win_lite_core::i18n::tr("exp.delete_permanently", "Delete permanently"),
+            )
+            .with_glyph("\u{E74D}"),
+        );
+        items.push(MenuItem::separator());
+    } else if has_items {
+        items.push(
+            MenuItem::action(
+                CMD_RECYCLE_RESTORE_ALL,
+                &win_lite_core::i18n::tr("exp.restore_all", "Restore all"),
+            )
+            .with_glyph("\u{E845}"),
+        );
+    }
+    if has_items {
+        items.push(
+            MenuItem::action(
+                CMD_RECYCLE_EMPTY,
+                &win_lite_core::i18n::tr("exp.empty_recycle_bin", "Empty Recycle Bin"),
+            )
+            .with_glyph("\u{E74D}"),
+        );
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::action(CMD_REFRESH, "Refresh").with_glyph("\u{E72C}"));
+    show_explorer_menu(hwnd, pt, MenuAlign::TopLeft, &items);
+}
+
 unsafe fn show_compress_menu(hwnd: HWND, pt: POINT) {
     let items = [
         MenuItem::action(CMD_COMPRESS_ZIP, "ZIP archive (.zip)").with_glyph("\u{E8DE}"),
@@ -4656,6 +5475,7 @@ unsafe fn show_context_menu(
     _group_by: GroupBy,
     pin_label: Option<&str>,
     archive_label: Option<&str>,
+    can_change_ext: bool,
 ) {
     let mut items = Vec::with_capacity(16);
     if has_selection {
@@ -4677,6 +5497,15 @@ unsafe fn show_context_menu(
         items.push(MenuItem::action(CMD_COPY, "Copy").with_glyph("\u{E8C8}").with_shortcut("Ctrl+C"));
         items.push(MenuItem::action(CMD_COPY_PATH, "Copy path").with_glyph("\u{E71B}"));
         items.push(MenuItem::action(CMD_RENAME, "Rename").with_glyph("\u{E8AC}").with_shortcut("F2"));
+        if can_change_ext {
+            items.push(
+                MenuItem::action(
+                    CMD_CHANGE_EXTENSION,
+                    &win_lite_core::i18n::tr("exp.change_extension", "Change file extension"),
+                )
+                .with_glyph("\u{E70F}"),
+            );
+        }
         items.push(
             MenuItem::action(CMD_DELETE, "Delete")
                 .with_glyph("\u{E74D}")
@@ -4694,7 +5523,7 @@ unsafe fn show_context_menu(
         items.push(MenuItem::action(CMD_QUICKSEARCH, "QuickSearch here").with_glyph("\u{E721}"));
         items.push(MenuItem::action(CMD_TERMINAL, "Open Terminal").with_glyph("\u{E756}"));
         items.push(MenuItem::separator());
-        items.push(MenuItem::action(CMD_WINLITE_SETTINGS, "Win-Lite Settings").with_glyph("\u{E713}"));
+        items.push(MenuItem::action(CMD_WINLITE_SETTINGS, &win_lite_core::i18n::tr("tb.settings", "Win-Lite Settings")).with_glyph("\u{E713}"));
         items.push(MenuItem::action(CMD_MORE_OPTIONS, "More options").with_glyph("\u{E712}"));
     }
 
@@ -4765,14 +5594,18 @@ struct PaintSnapshot {
     split_ratio: f32,
     panes: [PaneSnap; 2],
     can_undo: bool,
+    can_redo: bool,
+    can_write_dir: bool,
+    can_paste: bool,
     selected_count: usize,
+    active_entry_count: usize,
     selected_archive_count: usize,
     marquee: Option<(usize, i32, i32, i32, i32)>,
-    restore_session: bool,
     focus: TextFocus,
     edit_buf: String,
+    edit_select_all: bool,
     rename_target_path: Option<String>,
-    show_hidden: bool,
+    rename_locked_ext: Option<String>,
     drives: Vec<DriveInfo>,
     quick_dirs: Vec<(String, String)>,
     wsl_distros: Vec<String>,
@@ -5098,12 +5931,22 @@ fn paint_pane(
         r.fill_rounded_gradient_v(hdr_strip, pxf(8.0, scale), col_card_top, col_card_bot);
         r.stroke_rounded_rect(hdr_strip.inset(0.5, 0.5), pxf(7.5, scale), col_hairline, 1.0);
 
-        let mut cols = vec![
+        let date_col_lbl = if pane_snap.loc == Location::RecycleBin {
+            win_lite_core::i18n::tr("exp.date_deleted", "Date deleted")
+        } else {
+            "Date modified".to_string()
+        };
+        let type_col_lbl = if pane_snap.loc == Location::RecycleBin {
+            win_lite_core::i18n::tr("exp.original_location", "Original location")
+        } else {
+            "Type".to_string()
+        };
+        let mut cols: Vec<(&str, SortField, f32, f32)> = vec![
             ("Name", SortField::Name, x_name, x_date),
-            ("Date modified", SortField::Modified, x_date, x_type),
+            (&date_col_lbl, SortField::Modified, x_date, x_type),
         ];
         if !compact {
-            cols.push(("Type", SortField::Type, x_type, x_size));
+            cols.push((&type_col_lbl, SortField::Type, x_type, x_size));
         }
         cols.push(("Size", SortField::Size, x_size, pane_right));
 
@@ -5150,6 +5993,16 @@ fn paint_pane(
                 Align::Left,
                 col_warn,
                 true,
+            );
+        } else if pane_snap.loc == Location::RecycleBin && pane_snap.entries.is_empty() {
+            r.draw_text(
+                &win_lite_core::i18n::tr("exp.recycle_empty_msg", "Recycle Bin is empty"),
+                RectF::new(pane_left, list_top, (pane_right - pane_left).max(40.0), list_h),
+                pxf(13.5, scale),
+                FontKind::Regular,
+                Align::Center,
+                col_muted,
+                false,
             );
         } else {
             r.push_clip(RectF::new(pane_left, list_top, (pane_right - pane_left).max(1.0), list_h));
@@ -5274,10 +6127,20 @@ fn paint_pane(
                         let name_font = pxf(12.5 * snap.zoom_scale, scale);
                         let meta_font = pxf(12.0 * snap.zoom_scale, scale);
                         if is_renaming {
-                            r.fill_rounded_rect(name_rc, pxf(7.0, scale), col_input_bg);
-                            r.stroke_rounded_rect(name_rc, pxf(7.0, scale), col_accent, 1.2);
-                            let disp = format!("{}|", snap.edit_buf);
-                            r.draw_text(&disp, name_rc, name_font, FontKind::Regular, Align::Left, col_text, true);
+                            draw_inline_rename_box(
+                                r,
+                                name_rc,
+                                pxf(7.0, scale),
+                                name_font,
+                                FontKind::Regular,
+                                Align::Left,
+                                snap,
+                                col_input_bg,
+                                col_accent,
+                                col_text,
+                                col_muted,
+                                scale,
+                            );
                         } else {
                             r.draw_text(&entry.name, name_rc, name_font, FontKind::Regular, Align::Left, col_text, true);
                         }
@@ -5359,19 +6222,371 @@ fn paint_pane(
                 );
             }
         }
+    } else if pane_snap.view_mode == ViewMode::List || pane_snap.view_mode == ViewMode::Content {
+        let is_content = pane_snap.view_mode == ViewMode::Content;
+        let mode_row_h = px(
+            (pane_snap.view_mode.row_height_base() * snap.zoom_scale).round() as i32,
+            scale,
+        )
+        .max(if is_content { 36 } else { 16 });
+        layout.row_h = mode_row_h;
+        let list_top = content_top + pxf(2.0, scale);
+        let list_h = (pane_bottom - list_top).max(1.0);
+        layout.list_bounds =
+            RectF::new(pane_left, list_top, (pane_right - pane_left).max(1.0), list_h).to_rect();
+        layout.name_col_right = 0;
+        layout.content_total_h = (pane_snap.display_rows.len() as i32) * mode_row_h;
+        layout.content_view_h = list_h as i32;
+        let max_scroll = (layout.content_total_h - layout.content_view_h).max(0);
+        if clamped_scroll > max_scroll {
+            clamped_scroll = max_scroll;
+        }
+
+        if let Some(err) = pane_snap.error_banner.as_deref() {
+            r.draw_text(
+                err,
+                RectF::new(
+                    pane_left + pxf(16.0, scale),
+                    list_top + pxf(20.0, scale),
+                    pane_right - pane_left,
+                    pxf(28.0, scale),
+                ),
+                pxf(13.0, scale),
+                FontKind::Medium,
+                Align::Left,
+                col_warn,
+                true,
+            );
+        } else {
+            r.push_clip(RectF::new(
+                pane_left,
+                list_top,
+                (pane_right - pane_left).max(1.0),
+                list_h,
+            ));
+            let first_vis = (clamped_scroll / mode_row_h).max(0) as usize;
+            let visible_count = ((layout.content_view_h / mode_row_h) + 2) as usize;
+            let end_vis = (first_vis + visible_count).min(pane_snap.display_rows.len());
+            let group_indent = if pane_snap.group_by != GroupBy::None {
+                pxf(12.0, scale)
+            } else {
+                0.0
+            };
+            let x_name = pane_left + pxf(10.0, scale);
+            let item_icon = if is_content {
+                pxf(32.0 * snap.zoom_scale.clamp(0.85, 1.35), scale)
+            } else {
+                list_icon
+            };
+
+            for vis_idx in first_vis..end_vis {
+                let y = list_top + (vis_idx as f32) * (mode_row_h as f32) - clamped_scroll as f32;
+                let rrc = RectF::new(
+                    pane_left + pxf(4.0, scale),
+                    y + pxf(1.0, scale),
+                    (pane_right - pane_left - pxf(6.0, scale)).max(20.0),
+                    mode_row_h as f32 - pxf(2.0, scale),
+                );
+                let hb_idx = new_hitboxes.len();
+
+                match &pane_snap.display_rows[vis_idx] {
+                    DisplayRow::GroupHeader {
+                        key,
+                        label,
+                        collapsed,
+                        ..
+                    } => {
+                        if snap.prev_hover == Some(hb_idx) {
+                            r.fill_rounded_rect(rrc, pxf(8.0, scale), col_hover);
+                        }
+                        let chev = if *collapsed { "\u{E76C}" } else { "\u{E70D}" };
+                        r.draw_text(
+                            chev,
+                            RectF::new(x_name, y, pxf(16.0, scale), mode_row_h as f32),
+                            pxf(10.0, scale),
+                            FontKind::Glyph,
+                            Align::Center,
+                            col_muted,
+                            false,
+                        );
+                        let lbl_font = pxf(12.5 * snap.zoom_scale, scale);
+                        let lbl_x = x_name + pxf(22.0, scale);
+                        let lbl_w = r.measure_text_width(label, lbl_font, FontKind::Medium);
+                        r.draw_text(
+                            label,
+                            RectF::new(
+                                lbl_x,
+                                y,
+                                (pane_right - lbl_x - pxf(16.0, scale)).max(40.0),
+                                mode_row_h as f32,
+                            ),
+                            lbl_font,
+                            FontKind::Medium,
+                            Align::Left,
+                            col_text,
+                            true,
+                        );
+                        let line_x1 = lbl_x + lbl_w + pxf(12.0, scale);
+                        let line_x2 = pane_right - pxf(10.0, scale);
+                        if line_x2 > line_x1 + pxf(8.0, scale) {
+                            let line_y = y + (mode_row_h as f32) * 0.5;
+                            r.draw_line(line_x1, line_y, line_x2, line_y, col_hairline, 1.0);
+                        }
+                        new_hitboxes.push(HitRect {
+                            rect: rrc.to_rect(),
+                            action: HitAction::GroupToggle(pane_idx, key.clone()),
+                        });
+                    }
+                    DisplayRow::Item { filtered_row } => {
+                        let row = *filtered_row;
+                        let ei = pane_snap.filtered_indices[row];
+                        let entry = &pane_snap.entries[ei];
+                        let is_drop = snap.drop_hover == Some(hb_idx);
+                        let is_sel = pane_snap.selected.contains(&row);
+                        let is_renaming = is_active_pane
+                            && snap.focus == TextFocus::InlineRename
+                            && snap.rename_target_path.as_deref() == Some(entry.path.as_str());
+
+                        if is_drop {
+                            r.draw_liquid_glass_panel(
+                                rrc,
+                                pxf(8.0, scale),
+                                col_drop_fill,
+                                col_selected_bot,
+                                col_sheen_top,
+                                col_accent,
+                                col_rim_mid,
+                                col_rim_bot,
+                            );
+                        } else if is_sel {
+                            r.draw_liquid_glass_panel(
+                                rrc,
+                                pxf(8.0, scale),
+                                col_selected_top,
+                                col_selected_bot,
+                                col_sheen_top,
+                                col_rim_mid,
+                                col_rim_bot,
+                                col_rim_bot,
+                            );
+                            if is_active_pane {
+                                r.fill_rounded_rect(
+                                    RectF::new(
+                                        rrc.x + pxf(3.0, scale),
+                                        rrc.y + pxf(6.0, scale),
+                                        pxf(3.0, scale),
+                                        rrc.h - pxf(12.0, scale),
+                                    ),
+                                    1.5,
+                                    col_accent,
+                                );
+                            }
+                        } else if snap.prev_hover == Some(hb_idx) {
+                            r.fill_rounded_rect(rrc, pxf(8.0, scale), col_hover);
+                        }
+
+                        if is_content {
+                            let icon_rc = RectF::new(
+                                x_name + group_indent + pxf(6.0, scale),
+                                y + (mode_row_h as f32 - item_icon) * 0.5,
+                                item_icon,
+                                item_icon,
+                            );
+                            draw_thumb_fit_d2d(
+                                r,
+                                snap.icons.get_or_queue_thumbnail(entry, px(48, scale).clamp(32, 64)),
+                                icon_rc,
+                            );
+                            let text_left = icon_rc.x + icon_rc.w + pxf(12.0, scale);
+                            let meta_col_w = pxf(156.0, scale).min((rrc.w * 0.34).max(80.0));
+                            let left_w = (pane_right - meta_col_w - text_left - pxf(10.0, scale)).max(50.0);
+                            let top_h = mode_row_h as f32 * 0.50;
+                            let bot_h = mode_row_h as f32 * 0.40;
+                            let top_y = y + pxf(5.0, scale);
+                            let bot_y = y + top_h;
+                            let name_rc = RectF::new(text_left, top_y, left_w, top_h);
+                            if is_renaming {
+                                draw_inline_rename_box(
+                                    r,
+                                    name_rc,
+                                    pxf(6.0, scale),
+                                    pxf(12.5 * snap.zoom_scale.min(1.25), scale),
+                                    FontKind::Medium,
+                                    Align::Left,
+                                    snap,
+                                    col_input_bg,
+                                    col_accent,
+                                    col_text,
+                                    col_muted,
+                                    scale,
+                                );
+                            } else {
+                                r.draw_text(
+                                    &entry.name,
+                                    name_rc,
+                                    pxf(12.5 * snap.zoom_scale.min(1.25), scale),
+                                    FontKind::Medium,
+                                    Align::Left,
+                                    col_text,
+                                    true,
+                                );
+                            }
+                            r.draw_text(
+                                &entry.type_label,
+                                RectF::new(text_left, bot_y, left_w, bot_h),
+                                pxf(11.0 * snap.zoom_scale.min(1.2), scale),
+                                FontKind::Regular,
+                                Align::Left,
+                                col_muted,
+                                true,
+                            );
+                            let meta_x = pane_right - meta_col_w - pxf(10.0, scale);
+                            r.draw_text(
+                                &entry.modified_str,
+                                RectF::new(meta_x, top_y, meta_col_w, top_h),
+                                pxf(11.0 * snap.zoom_scale.min(1.2), scale),
+                                FontKind::Regular,
+                                Align::Right,
+                                col_muted,
+                                true,
+                            );
+                            if !entry.is_dir {
+                                let sz_s = format_size(entry.size);
+                                r.draw_text(
+                                    &sz_s,
+                                    RectF::new(meta_x, bot_y, meta_col_w, bot_h),
+                                    pxf(11.0 * snap.zoom_scale.min(1.2), scale),
+                                    FontKind::Regular,
+                                    Align::Right,
+                                    col_muted,
+                                    false,
+                                );
+                            }
+                            if vis_idx + 1 < pane_snap.display_rows.len() {
+                                r.draw_line(
+                                    rrc.x + pxf(10.0, scale),
+                                    y + mode_row_h as f32 - 0.5,
+                                    rrc.x + rrc.w - pxf(10.0, scale),
+                                    y + mode_row_h as f32 - 0.5,
+                                    col_hairline.with_alpha(0.55),
+                                    1.0,
+                                );
+                            }
+                        } else {
+                            draw_icon_d2d(
+                                r,
+                                snap.icons.get_or_queue_entry(entry, list_icon_lookup),
+                                RectF::new(
+                                    x_name + group_indent + pxf(4.0, scale),
+                                    y + (mode_row_h as f32 - item_icon) * 0.5,
+                                    item_icon,
+                                    item_icon,
+                                ),
+                            );
+                            let name_left = x_name + group_indent + item_icon + pxf(10.0, scale);
+                            let name_rc = RectF::new(
+                                name_left,
+                                y,
+                                (pane_right - pxf(12.0, scale) - name_left).max(40.0),
+                                mode_row_h as f32,
+                            );
+                            let name_font = pxf(12.0 * snap.zoom_scale, scale);
+                            if is_renaming {
+                                draw_inline_rename_box(
+                                    r,
+                                    name_rc,
+                                    pxf(6.0, scale),
+                                    name_font,
+                                    FontKind::Regular,
+                                    Align::Left,
+                                    snap,
+                                    col_input_bg,
+                                    col_accent,
+                                    col_text,
+                                    col_muted,
+                                    scale,
+                                );
+                            } else {
+                                r.draw_text(
+                                    &entry.name,
+                                    name_rc,
+                                    name_font,
+                                    FontKind::Regular,
+                                    Align::Left,
+                                    col_text,
+                                    true,
+                                );
+                            }
+                        }
+
+                        new_hitboxes.push(HitRect {
+                            rect: rrc.to_rect(),
+                            action: HitAction::ListRow(pane_idx, row),
+                        });
+                    }
+                }
+            }
+            if let Some((mpane, ax, ay, cx_m, cy_m)) = snap.marquee {
+                if mpane == pane_idx {
+                    let sy1 = list_top + (ay - clamped_scroll) as f32;
+                    let sy2 = list_top + (cy_m - clamped_scroll) as f32;
+                    let lx = (ax.min(cx_m)) as f32;
+                    let rx = (ax.max(cx_m)) as f32;
+                    let ty = sy1.min(sy2);
+                    let by = sy1.max(sy2);
+                    let mrc = RectF::new(lx, ty, (rx - lx).max(1.0), (by - ty).max(1.0));
+                    r.fill_rounded_rect(mrc, pxf(4.0, scale), col_accent.with_alpha(0.22));
+                    r.stroke_rounded_rect(
+                        mrc.inset(0.5, 0.5),
+                        pxf(4.0, scale),
+                        col_accent.with_alpha(0.88),
+                        1.25,
+                    );
+                }
+            }
+            r.pop_clip();
+
+            if layout.content_total_h > layout.content_view_h {
+                let track = RectF::new(
+                    pane_rect.x + pane_rect.w - pxf(SCROLLBAR_W, scale) - pxf(4.0, scale),
+                    list_top + pxf(4.0, scale),
+                    pxf(SCROLLBAR_W, scale),
+                    list_h - pxf(8.0, scale),
+                );
+                layout.scroll_track_rect = track.to_rect();
+                new_hitboxes.push(HitRect {
+                    rect: layout.scroll_track_rect,
+                    action: HitAction::ScrollbarTrack(pane_idx),
+                });
+                let thumb_h =
+                    ((list_h / layout.content_total_h as f32) * track.h).max(pxf(30.0, scale));
+                let frac = clamped_scroll as f32 / max_scroll.max(1) as f32;
+                let thumb_top = track.y + (track.h - thumb_h) * frac;
+                r.fill_rounded_rect(
+                    RectF::new(track.x + pxf(2.5, scale), thumb_top, pxf(5.0, scale), thumb_h),
+                    2.5,
+                    col_scrollbar,
+                );
+            }
+        }
     } else {
-        // Thumbnail Grid Mode with lazy viewport-only IShellItemImageFactory thumbnail extraction
+        // Grid / Icon / Tile modes with lazy viewport-only thumbnail/icon extraction
+        let (base_w, base_h, base_gap, base_thumb) = pane_snap
+            .view_mode
+            .grid_metrics()
+            .unwrap_or((132.0, 142.0, 10.0, 96));
         let list_top = content_top;
         let list_h = (pane_bottom - list_top).max(1.0);
         let pad = pxf(10.0, scale);
         let tile_zoom = snap.zoom_scale.clamp(0.8, 1.5);
-        let tile_w = pxf(THUMB_TILE_W * tile_zoom, scale);
-        let tile_h = pxf(THUMB_TILE_H * tile_zoom, scale);
-        let gap = pxf(THUMB_GAP, scale);
+        let tile_w = pxf(base_w * tile_zoom, scale);
+        let tile_h = pxf(base_h * tile_zoom, scale);
+        let gap = pxf(base_gap, scale);
         let avail_w = (pane_right - pane_left - pad * 2.0).max(tile_w);
         let cols = ((avail_w + gap) / (tile_w + gap)).floor().max(1.0) as usize;
         layout.grid_cols = cols;
-        layout.list_bounds = RectF::new(pane_left, list_top, (pane_right - pane_left).max(1.0), list_h).to_rect();
+        layout.list_bounds =
+            RectF::new(pane_left, list_top, (pane_right - pane_left).max(1.0), list_h).to_rect();
         layout.grid_pad = pad.round() as i32;
         layout.grid_tile_w = tile_w.round() as i32;
         layout.grid_tile_h = tile_h.round() as i32;
@@ -5390,7 +6605,12 @@ fn paint_pane(
         if let Some(err) = pane_snap.error_banner.as_deref() {
             r.draw_text(
                 err,
-                RectF::new(pane_left + pxf(16.0, scale), list_top + pxf(20.0, scale), pane_right - pane_left, pxf(28.0, scale)),
+                RectF::new(
+                    pane_left + pxf(16.0, scale),
+                    list_top + pxf(20.0, scale),
+                    pane_right - pane_left,
+                    pxf(28.0, scale),
+                ),
                 pxf(13.0, scale),
                 FontKind::Medium,
                 Align::Left,
@@ -5398,11 +6618,17 @@ fn paint_pane(
                 true,
             );
         } else {
-            r.push_clip(RectF::new(pane_left, list_top, (pane_right - pane_left).max(1.0), list_h));
+            r.push_clip(RectF::new(
+                pane_left,
+                list_top,
+                (pane_right - pane_left).max(1.0),
+                list_h,
+            ));
             let first_grid_row = ((clamped_scroll - pad as i32).max(0) / row_step.max(1)) as usize;
             let visible_grid_rows = ((layout.content_view_h / row_step.max(1)) + 2) as usize;
             let end_grid_row = (first_grid_row + visible_grid_rows).min(total_grid_rows);
-            let thumb_px = px(96, scale).clamp(64, 192);
+            let thumb_px = px(base_thumb, scale).clamp(20, 192);
+            let mode = pane_snap.view_mode;
 
             for grid_row in first_grid_row..end_grid_row {
                 for col in 0..cols {
@@ -5413,7 +6639,8 @@ fn paint_pane(
                     let ei = pane_snap.filtered_indices[row];
                     let entry = &pane_snap.entries[ei];
                     let tx = pane_left + pad + (col as f32) * (tile_w + gap);
-                    let ty = list_top + pad + (grid_row as f32) * (row_step as f32) - clamped_scroll as f32;
+                    let ty = list_top + pad + (grid_row as f32) * (row_step as f32)
+                        - clamped_scroll as f32;
                     let trc = RectF::new(tx, ty, tile_w, tile_h);
 
                     let hb_idx = new_hitboxes.len();
@@ -5423,49 +6650,175 @@ fn paint_pane(
                         && snap.focus == TextFocus::InlineRename
                         && snap.rename_target_path.as_deref() == Some(entry.path.as_str());
 
+                    let radius = pxf(if mode == ViewMode::SmallIcons { 7.0 } else { 10.0 }, scale);
                     let (top_c, bot_c, r_top, r_mid) = if is_drop {
                         (col_drop_fill, col_selected_bot, col_accent, col_accent.with_alpha(0.5))
                     } else if is_sel {
                         (col_selected_top, col_selected_bot, col_accent, col_rim_mid)
                     } else if snap.prev_hover == Some(hb_idx) {
                         (col_hover, col_card_bot, col_rim_top, col_rim_mid)
+                    } else if mode == ViewMode::SmallIcons {
+                        (
+                            ColorF::rgba(0.0, 0.0, 0.0, 0.0),
+                            ColorF::rgba(0.0, 0.0, 0.0, 0.0),
+                            ColorF::rgba(0.0, 0.0, 0.0, 0.0),
+                            ColorF::rgba(0.0, 0.0, 0.0, 0.0),
+                        )
                     } else {
                         (col_card_top, col_card_bot, col_rim_top, col_rim_mid)
                     };
-                    r.draw_liquid_glass_panel(
-                        trc,
-                        pxf(12.0, scale),
-                        top_c,
-                        bot_c,
-                        col_sheen_top,
-                        r_top,
-                        r_mid,
-                        col_rim_bot,
-                    );
+                    if is_drop || is_sel || snap.prev_hover == Some(hb_idx) || mode != ViewMode::SmallIcons {
+                        r.draw_liquid_glass_panel(
+                            trc,
+                            radius,
+                            top_c,
+                            bot_c,
+                            col_sheen_top,
+                            r_top,
+                            r_mid,
+                            if mode == ViewMode::SmallIcons && !is_sel && !is_drop {
+                                ColorF::rgba(0.0, 0.0, 0.0, 0.0)
+                            } else {
+                                col_rim_bot
+                            },
+                        );
+                    }
 
-                    let thumb_pad = pxf(14.0 * tile_zoom, scale);
-                    let thumb_box = RectF::new(
-                        trc.x + thumb_pad,
-                        trc.y + pxf(10.0 * tile_zoom, scale),
-                        (trc.w - thumb_pad * 2.0).max(20.0),
-                        pxf(92.0 * tile_zoom, scale),
-                    );
-                    draw_thumb_fit_d2d(r, snap.icons.get_or_queue_thumbnail(entry, thumb_px), thumb_box);
-
-                    let lbl_rc = RectF::new(
-                        trc.x + pxf(6.0, scale),
-                        trc.y + pxf(108.0 * tile_zoom, scale),
-                        (trc.w - pxf(12.0, scale)).max(20.0),
-                        pxf(28.0 * tile_zoom, scale),
-                    );
-                    let lbl_font = pxf(11.5 * tile_zoom.min(1.25), scale);
-                    if is_renaming {
-                        r.fill_rounded_rect(lbl_rc, pxf(7.0, scale), col_input_bg);
-                        r.stroke_rounded_rect(lbl_rc, pxf(7.0, scale), col_accent, 1.2);
-                        let disp = format!("{}|", snap.edit_buf);
-                        r.draw_text(&disp, lbl_rc, lbl_font, FontKind::Regular, Align::Center, col_text, true);
-                    } else {
-                        r.draw_text(&entry.name, lbl_rc, lbl_font, FontKind::Regular, Align::Center, col_text, true);
+                    match mode {
+                        ViewMode::SmallIcons => {
+                            let icon_sz = pxf(18.0 * tile_zoom.min(1.25), scale);
+                            draw_icon_d2d(
+                                r,
+                                snap.icons.get_or_queue_entry(entry, 20),
+                                RectF::new(
+                                    trc.x + pxf(8.0, scale),
+                                    trc.y + (trc.h - icon_sz) * 0.5,
+                                    icon_sz,
+                                    icon_sz,
+                                ),
+                            );
+                            let lbl_x = trc.x + pxf(14.0, scale) + icon_sz;
+                            let lbl_rc = RectF::new(
+                                lbl_x,
+                                trc.y,
+                                (trc.x + trc.w - pxf(8.0, scale) - lbl_x).max(20.0),
+                                trc.h,
+                            );
+                            let lbl_font = pxf(11.5 * tile_zoom.min(1.2), scale);
+                            if is_renaming {
+                                draw_inline_rename_box(
+                                    r,
+                                    lbl_rc,
+                                    pxf(6.0, scale),
+                                    lbl_font,
+                                    FontKind::Regular,
+                                    Align::Left,
+                                    snap,
+                                    col_input_bg,
+                                    col_accent,
+                                    col_text,
+                                    col_muted,
+                                    scale,
+                                );
+                            } else {
+                                r.draw_text(&entry.name, lbl_rc, lbl_font, FontKind::Regular, Align::Left, col_text, true);
+                            }
+                        }
+                        ViewMode::Tiles => {
+                            let icon_sz = pxf(36.0 * tile_zoom.min(1.25), scale);
+                            let icon_rc = RectF::new(
+                                trc.x + pxf(10.0, scale),
+                                trc.y + (trc.h - icon_sz) * 0.5,
+                                icon_sz,
+                                icon_sz,
+                            );
+                            draw_thumb_fit_d2d(r, snap.icons.get_or_queue_thumbnail(entry, thumb_px), icon_rc);
+                            let tx_l = icon_rc.x + icon_rc.w + pxf(10.0, scale);
+                            let tw = (trc.x + trc.w - pxf(10.0, scale) - tx_l).max(20.0);
+                            let name_rc = RectF::new(tx_l, trc.y + pxf(8.0, scale), tw, trc.h * 0.44);
+                            let sub_rc = RectF::new(tx_l, trc.y + trc.h * 0.50, tw, trc.h * 0.36);
+                            let lbl_font = pxf(12.0 * tile_zoom.min(1.2), scale);
+                            if is_renaming {
+                                draw_inline_rename_box(
+                                    r,
+                                    name_rc,
+                                    pxf(6.0, scale),
+                                    lbl_font,
+                                    FontKind::Medium,
+                                    Align::Left,
+                                    snap,
+                                    col_input_bg,
+                                    col_accent,
+                                    col_text,
+                                    col_muted,
+                                    scale,
+                                );
+                            } else {
+                                r.draw_text(&entry.name, name_rc, lbl_font, FontKind::Medium, Align::Left, col_text, true);
+                            }
+                            let sub = if entry.is_dir {
+                                entry.type_label.clone()
+                            } else {
+                                format!("{} · {}", entry.type_label, format_size(entry.size))
+                            };
+                            r.draw_text(
+                                &sub,
+                                sub_rc,
+                                pxf(10.8 * tile_zoom.min(1.15), scale),
+                                FontKind::Regular,
+                                Align::Left,
+                                col_muted,
+                                true,
+                            );
+                        }
+                        _ => {
+                            // ExtraLargeIcons / LargeIcons / MediumIcons vertical card
+                            let lbl_h = pxf(
+                                if mode == ViewMode::MediumIcons { 24.0 } else { 28.0 } * tile_zoom,
+                                scale,
+                            );
+                            let thumb_pad = pxf(
+                                if mode == ViewMode::MediumIcons { 10.0 } else { 14.0 } * tile_zoom,
+                                scale,
+                            );
+                            let top_pad = pxf(8.0 * tile_zoom, scale);
+                            let thumb_h = (trc.h - lbl_h - top_pad - pxf(6.0 * tile_zoom, scale)).max(20.0);
+                            let thumb_box = RectF::new(
+                                trc.x + thumb_pad,
+                                trc.y + top_pad,
+                                (trc.w - thumb_pad * 2.0).max(20.0),
+                                thumb_h,
+                            );
+                            draw_thumb_fit_d2d(r, snap.icons.get_or_queue_thumbnail(entry, thumb_px), thumb_box);
+                            let lbl_rc = RectF::new(
+                                trc.x + pxf(6.0, scale),
+                                thumb_box.y + thumb_box.h + pxf(3.0, scale),
+                                (trc.w - pxf(12.0, scale)).max(20.0),
+                                lbl_h,
+                            );
+                            let lbl_font = pxf(
+                                if mode == ViewMode::MediumIcons { 10.8 } else { 11.5 } * tile_zoom.min(1.25),
+                                scale,
+                            );
+                            if is_renaming {
+                                draw_inline_rename_box(
+                                    r,
+                                    lbl_rc,
+                                    pxf(7.0, scale),
+                                    lbl_font,
+                                    FontKind::Regular,
+                                    Align::Center,
+                                    snap,
+                                    col_input_bg,
+                                    col_accent,
+                                    col_text,
+                                    col_muted,
+                                    scale,
+                                );
+                            } else {
+                                r.draw_text(&entry.name, lbl_rc, lbl_font, FontKind::Regular, Align::Center, col_text, true);
+                            }
+                        }
                     }
 
                     new_hitboxes.push(HitRect {
@@ -6142,8 +7495,13 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                     PaneSnap::empty()
                 },
             ],
-            can_undo: !state.undo_stack.is_empty(),
+            can_undo: state.undo_stack.can_undo(),
+            can_redo: state.undo_stack.can_redo(),
+            can_write_dir: matches!(&tab.location, Location::Dir(d) if !is_wsl_root(d)),
+            can_paste: matches!(&tab.location, Location::Dir(d) if !is_wsl_root(d))
+                && clipboard_has_files(),
             selected_count: selected_entries(tab).len(),
+            active_entry_count: tab.entries.len(),
             selected_archive_count: selected_entries(tab)
                 .into_iter()
                 .filter(|e| !e.is_dir && is_supported_archive(&e.path))
@@ -6153,11 +7511,11 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 .as_ref()
                 .filter(|m| m.active)
                 .map(|m| (m.pane, m.anchor_x, m.anchor_content_y, m.curr_x, m.curr_content_y)),
-            restore_session: state.restore_session,
             focus: state.focus,
             edit_buf: state.edit_buf.clone(),
+            edit_select_all: state.edit_select_all,
             rename_target_path: state.rename_target_path.clone(),
-            show_hidden: state.show_hidden,
+            rename_locked_ext: state.rename_locked_ext.clone(),
             drives: state.drives.clone(),
             quick_dirs: state.quick_dirs.clone(),
             wsl_distros: state.wsl_distros.clone(),
@@ -6394,10 +7752,12 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 2 => vectors::draw_arrow_up(r, icon_rc, icon_col),
                 _ => vectors::draw_refresh(r, icon_rc, icon_col),
             }
-            new_hitboxes.push(HitRect {
-                rect: rc.to_rect(),
-                action: act,
-            });
+            if enabled {
+                new_hitboxes.push(HitRect {
+                    rect: rc.to_rect(),
+                    action: act,
+                });
+            }
             nx += btn_sz + pxf(5.0, scale);
         }
 
@@ -6430,6 +7790,15 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
         });
 
         if snap.focus == TextFocus::AddressEdit {
+            let inner = RectF::new(
+                addr_rc.x + pxf(10.0, scale),
+                addr_rc.y + pxf(4.0, scale),
+                (addr_rc.w - pxf(20.0, scale)).max(20.0),
+                (addr_rc.h - pxf(8.0, scale)).max(12.0),
+            );
+            if snap.edit_select_all && !snap.edit_buf.is_empty() {
+                r.fill_rounded_rect(inner, pxf(6.0, scale), col_accent.with_alpha(0.24));
+            }
             let disp = format!("{}|", snap.edit_buf);
             r.draw_text(
                 &disp,
@@ -6542,60 +7911,232 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             col_rim_bot,
         );
 
-        let compact_cmd = width < pxf(1010.0, scale);
-        let mut cmds: Vec<(&str, String, HitAction, bool, bool, bool)> = Vec::with_capacity(16);
-        if snap.selected_archive_count > 0 && snap.selected_count == snap.selected_archive_count {
-            let extract_label = if snap.selected_archive_count > 1 {
-                format!("Extract ({})", snap.selected_archive_count)
-            } else {
-                "Extract".to_string()
-            };
-            cmds.push(("\u{E898}", extract_label, HitAction::CmdExtract, true, false, false));
-            cmds.push(("\u{E8B7}", "Extract here".to_string(), HitAction::CmdExtractHere, false, false, true));
-        } else if snap.selected_count > 0 {
-            let compress_label = if snap.selected_count > 1 {
-                format!("Compress ({})", snap.selected_count)
-            } else {
-                "Compress".to_string()
-            };
-            cmds.push(("\u{E8DE}", compress_label, HitAction::CmdCompressMenu, true, false, false));
+        let compact_cmd = width < pxf(860.0, scale);
+        // (glyph, label, action, accented, div_before, icon_when_compact, enabled)
+        let mut cmds: Vec<(&str, String, HitAction, bool, bool, bool, bool)> =
+            Vec::with_capacity(12);
+        if snap.loc == Location::RecycleBin {
+            cmds.extend([
+                (
+                    "\u{E74D}",
+                    win_lite_core::i18n::tr("exp.empty_recycle_bin", "Empty Recycle Bin"),
+                    HitAction::CmdEmptyRecycleBin,
+                    snap.active_entry_count > 0,
+                    false,
+                    false,
+                    snap.active_entry_count > 0,
+                ),
+                (
+                    "\u{E7A7}",
+                    win_lite_core::i18n::tr("exp.restore", "Restore"),
+                    HitAction::CmdRestoreSelected,
+                    false,
+                    true,
+                    false,
+                    snap.selected_count > 0,
+                ),
+                (
+                    "\u{E845}",
+                    win_lite_core::i18n::tr("exp.restore_all", "Restore all"),
+                    HitAction::CmdRestoreAll,
+                    false,
+                    false,
+                    false,
+                    snap.active_entry_count > 0,
+                ),
+                (
+                    "\u{E74D}",
+                    win_lite_core::i18n::tr("exp.delete", "Delete"),
+                    HitAction::CmdDelete,
+                    false,
+                    false,
+                    true,
+                    snap.selected_count > 0,
+                ),
+                (
+                    "\u{E8CB}",
+                    format!("{} \u{25BE}", win_lite_core::i18n::tr("exp.sort", "Sort")),
+                    HitAction::CmdSortMenu,
+                    snap.active_group_by != GroupBy::None,
+                    true,
+                    false,
+                    true,
+                ),
+                (
+                    if snap.active_view_mode.is_grid() {
+                        "\u{E8FD}"
+                    } else {
+                        "\u{F0E2}"
+                    },
+                    format!("{} \u{25BE}", win_lite_core::i18n::tr("exp.view", "View")),
+                    HitAction::CmdViewMenu,
+                    snap.active_view_mode != ViewMode::Details || snap.preview.open || snap.dual_pane,
+                    false,
+                    false,
+                    true,
+                ),
+                (
+                    "\u{E712}",
+                    String::new(),
+                    HitAction::CmdMoreMenu,
+                    false,
+                    true,
+                    true,
+                    true,
+                ),
+            ]);
         } else {
-            cmds.push(("\u{E8F4}", "New".to_string(), HitAction::CmdNewFolder, true, false, false));
+            if snap.selected_archive_count > 0 && snap.selected_count == snap.selected_archive_count {
+                let extract_label = if snap.selected_archive_count > 1 {
+                    format!("Extract ({})", snap.selected_archive_count)
+                } else {
+                    "Extract".to_string()
+                };
+                cmds.push((
+                    "\u{E898}",
+                    extract_label,
+                    HitAction::CmdExtract,
+                    snap.can_write_dir,
+                    false,
+                    false,
+                    snap.can_write_dir,
+                ));
+                cmds.push((
+                    "\u{E8B7}",
+                    "Extract here".to_string(),
+                    HitAction::CmdExtractHere,
+                    false,
+                    false,
+                    true,
+                    snap.can_write_dir,
+                ));
+            } else if snap.selected_count > 0 {
+                let compress_label = if snap.selected_count > 1 {
+                    format!("Compress ({})", snap.selected_count)
+                } else {
+                    "Compress".to_string()
+                };
+                cmds.push((
+                    "\u{E8DE}",
+                    compress_label,
+                    HitAction::CmdCompressMenu,
+                    snap.can_write_dir,
+                    false,
+                    false,
+                    snap.can_write_dir,
+                ));
+            } else {
+                cmds.push((
+                    "\u{E8F4}",
+                    win_lite_core::i18n::tr("exp.new_folder", "New"),
+                    HitAction::CmdNewFolder,
+                    snap.can_write_dir,
+                    false,
+                    false,
+                    snap.can_write_dir,
+                ));
+            }
+            cmds.extend([
+                (
+                    "\u{E8C6}",
+                    win_lite_core::i18n::tr("exp.cut", "Cut"),
+                    HitAction::CmdCut,
+                    false,
+                    true,
+                    true,
+                    snap.selected_count > 0,
+                ),
+                (
+                    "\u{E8C8}",
+                    win_lite_core::i18n::tr("exp.copy", "Copy"),
+                    HitAction::CmdCopy,
+                    false,
+                    false,
+                    true,
+                    snap.selected_count > 0,
+                ),
+                (
+                    "\u{E77F}",
+                    win_lite_core::i18n::tr("exp.paste", "Paste"),
+                    HitAction::CmdPaste,
+                    false,
+                    false,
+                    true,
+                    snap.can_paste,
+                ),
+                (
+                    "\u{E8AC}",
+                    win_lite_core::i18n::tr("exp.rename", "Rename"),
+                    HitAction::CmdRename,
+                    false,
+                    false,
+                    true,
+                    snap.selected_count == 1,
+                ),
+                (
+                    "\u{E74D}",
+                    win_lite_core::i18n::tr("exp.delete", "Delete"),
+                    HitAction::CmdDelete,
+                    false,
+                    false,
+                    true,
+                    snap.selected_count > 0,
+                ),
+                (
+                    "\u{E7A7}",
+                    win_lite_core::i18n::tr("exp.undo", "Undo"),
+                    HitAction::CmdUndo,
+                    false,
+                    true,
+                    true,
+                    snap.can_undo,
+                ),
+                (
+                    "\u{E7A6}",
+                    win_lite_core::i18n::tr("exp.redo", "Redo"),
+                    HitAction::CmdRedo,
+                    false,
+                    false,
+                    true,
+                    snap.can_redo,
+                ),
+                (
+                    "\u{E8CB}",
+                    format!("{} \u{25BE}", win_lite_core::i18n::tr("exp.sort", "Sort")),
+                    HitAction::CmdSortMenu,
+                    snap.active_group_by != GroupBy::None,
+                    true,
+                    false,
+                    snap.loc != Location::ThisPc,
+                ),
+                (
+                    if snap.active_view_mode.is_grid() {
+                        "\u{E8FD}"
+                    } else {
+                        "\u{F0E2}"
+                    },
+                    format!("{} \u{25BE}", win_lite_core::i18n::tr("exp.view", "View")),
+                    HitAction::CmdViewMenu,
+                    snap.active_view_mode != ViewMode::Details || snap.preview.open || snap.dual_pane,
+                    false,
+                    false,
+                    snap.loc != Location::ThisPc,
+                ),
+                (
+                    "\u{E712}",
+                    String::new(),
+                    HitAction::CmdMoreMenu,
+                    false,
+                    true,
+                    true,
+                    true,
+                ),
+            ]);
         }
-        cmds.extend([
-            ("\u{E8C6}", "Cut".to_string(), HitAction::CmdCut, false, true, true),
-            ("\u{E8C8}", "Copy".to_string(), HitAction::CmdCopy, false, false, true),
-            ("\u{E77F}", "Paste".to_string(), HitAction::CmdPaste, false, false, true),
-            ("\u{E8AC}", "Rename".to_string(), HitAction::CmdRename, false, false, true),
-            ("\u{E74D}", "Delete".to_string(), HitAction::CmdDelete, false, false, true),
-            ("\u{E7A7}", "Undo".to_string(), HitAction::CmdUndo, snap.can_undo, false, true),
-            (
-                "\u{E8CB}",
-                "Sort".to_string(),
-                HitAction::CmdSortMenu,
-                snap.active_group_by != GroupBy::None,
-                true,
-                false,
-            ),
-            (
-                if snap.active_view_mode == ViewMode::ThumbnailGrid { "\u{E8FD}" } else { "\u{F0E2}" },
-                if snap.active_view_mode == ViewMode::ThumbnailGrid { "Grid" } else { "Details" }.to_string(),
-                HitAction::CmdViewMode,
-                snap.active_view_mode == ViewMode::ThumbnailGrid,
-                false,
-                false,
-            ),
-            ("\u{E890}", "Preview".to_string(), HitAction::CmdPreview, snap.preview.open, false, true),
-            ("\u{E89F}", "Split".to_string(), HitAction::CmdDualPane, snap.dual_pane, false, false),
-            ("\u{E7B3}", "Hidden".to_string(), HitAction::CmdToggleHidden, snap.show_hidden, false, false),
-            ("\u{E74E}", "Session".to_string(), HitAction::CmdSessionToggle, snap.restore_session, false, false),
-            ("\u{E756}", "Terminal".to_string(), HitAction::CmdTerminal, false, true, false),
-            ("\u{E721}", "QuickSearch".to_string(), HitAction::CmdQuickSearch, false, false, false),
-        ]);
         let mut cx = cmd_panel.x + pxf(6.0, scale);
         let c_btn_h = (cmd_panel.h - pxf(6.0, scale)).max(22.0);
         let c_btn_y = cmd_panel.y + (cmd_panel.h - c_btn_h) * 0.5;
-        for (glyph, label, act, accented, div_before, icon_when_compact) in cmds {
+        for (glyph, label, act, accented, div_before, icon_when_compact, enabled) in cmds {
             if div_before {
                 r.draw_line(
                     cx + pxf(1.5, scale),
@@ -6607,7 +8148,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 );
                 cx += pxf(7.0, scale);
             }
-            let icon_only = compact_cmd && icon_when_compact;
+            let icon_only = label.is_empty() || (compact_cmd && icon_when_compact);
             let bw = if icon_only {
                 pxf(30.0, scale)
             } else {
@@ -6619,7 +8160,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             }
             let rc = RectF::new(cx, c_btn_y, bw, c_btn_h);
             let hb_idx = new_hitboxes.len();
-            if accented {
+            if enabled && accented {
                 r.draw_liquid_glass_panel(
                     rc,
                     pxf(8.0, scale),
@@ -6630,15 +8171,27 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                     col_rim_mid,
                     col_rim_bot,
                 );
-            } else if snap.prev_hover == Some(hb_idx) {
+            } else if enabled && snap.prev_hover == Some(hb_idx) {
                 r.fill_rounded_rect(rc, pxf(8.0, scale), col_hover);
             }
             let g_box = if icon_only {
                 rc.inset(pxf(7.5, scale), pxf(6.0, scale))
             } else {
-                RectF::new(rc.x + pxf(6.0, scale), rc.y + (rc.h - pxf(15.0, scale)) * 0.5, pxf(15.0, scale), pxf(15.0, scale))
+                RectF::new(
+                    rc.x + pxf(6.0, scale),
+                    rc.y + (rc.h - pxf(15.0, scale)) * 0.5,
+                    pxf(15.0, scale),
+                    pxf(15.0, scale),
+                )
             };
-            let g_col = if accented { col_text } else { col_accent };
+            let g_col = if !enabled {
+                col_disabled
+            } else if accented {
+                col_text
+            } else {
+                col_accent
+            };
+            let t_col = if enabled { col_text } else { col_disabled };
             let drew_vec = match &act {
                 HitAction::CmdExtract | HitAction::CmdExtractHere => {
                     vectors::draw_extract_icon(r, g_box, g_col);
@@ -6648,24 +8201,12 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                     vectors::draw_compress_icon(r, g_box, g_col);
                     true
                 }
-                HitAction::CmdViewMode => {
-                    if snap.active_view_mode == ViewMode::ThumbnailGrid {
+                HitAction::CmdViewMenu => {
+                    if snap.active_view_mode.is_grid() {
                         vectors::draw_view_grid_icon(r, g_box, g_col);
                     } else {
                         vectors::draw_view_list_icon(r, g_box, g_col);
                     }
-                    true
-                }
-                HitAction::CmdDualPane => {
-                    vectors::draw_split_pane_icon(r, g_box, g_col);
-                    true
-                }
-                HitAction::CmdTerminal => {
-                    vectors::draw_terminal_icon(r, g_box, g_col);
-                    true
-                }
-                HitAction::CmdQuickSearch => {
-                    vectors::draw_search_glyph(r, g_box, g_col);
                     true
                 }
                 HitAction::CmdDelete => {
@@ -6702,16 +8243,22 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                     &label,
                     RectF::new(rc.x + pxf(24.0, scale), rc.y, rc.w - pxf(27.0, scale), rc.h),
                     pxf(12.0, scale),
-                    if accented { FontKind::Medium } else { FontKind::Regular },
+                    if enabled && accented {
+                        FontKind::Medium
+                    } else {
+                        FontKind::Regular
+                    },
                     Align::Left,
-                    col_text,
+                    t_col,
                     false,
                 );
             }
-            new_hitboxes.push(HitRect {
-                rect: rc.to_rect(),
-                action: act,
-            });
+            if enabled {
+                new_hitboxes.push(HitRect {
+                    rect: rc.to_rect(),
+                    action: act,
+                });
+            }
             cx += bw + pxf(3.0, scale);
         }
 
@@ -6737,7 +8284,13 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             col_rim_mid,
             col_rim_bot,
         );
-        let sb_clip = sb_card.inset(pxf(2.0, scale), pxf(4.0, scale));
+        let sb_footer_h = pxf(42.0, scale);
+        let sb_clip = RectF::new(
+            sb_card.x + pxf(2.0, scale),
+            sb_card.y + pxf(4.0, scale),
+            (sb_card.w - pxf(4.0, scale)).max(16.0),
+            (sb_card.h - sb_footer_h - pxf(6.0, scale)).max(16.0),
+        );
         r.push_clip(sb_clip);
 
         let sb_row_h = pxf(30.0, scale);
@@ -6821,7 +8374,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             r,
             &mut new_hitboxes,
             RectF::new(row_x, sy, row_w, sb_row_h),
-            "This PC",
+            &win_lite_core::i18n::tr("exp.this_pc", "This PC"),
             "__THIS_PC__",
             snap.loc == Location::ThisPc,
             true,
@@ -7152,10 +8705,73 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
 
         sb_content_h_out =
             ((sy + snap.sidebar_scroll_y.max(0) as f32) - start_sy + pxf(16.0, scale)).ceil() as i32;
-        let sb_max_scroll = (sb_content_h_out - sb_card.h.round() as i32).max(0);
+        let sb_max_scroll = (sb_content_h_out - sb_clip.h.round() as i32).max(0);
         sb_scroll_out = snap.sidebar_scroll_y.clamp(0, sb_max_scroll);
 
         r.pop_clip();
+
+        // Pinned Recycle Bin footer at bottom-left of sidebar
+        let footer_top = sb_card.y + sb_card.h - sb_footer_h;
+        r.draw_line(
+            sb_card.x + pxf(10.0, scale),
+            footer_top,
+            sb_card.x + sb_card.w - pxf(10.0, scale),
+            footer_top,
+            col_hairline,
+            1.0,
+        );
+        let rb_rc = RectF::new(row_x, footer_top + pxf(6.0, scale), row_w, sb_row_h);
+        let rb_hb = new_hitboxes.len();
+        let rb_active = snap.loc == Location::RecycleBin;
+        if rb_active {
+            r.draw_liquid_glass_panel(
+                rb_rc,
+                pxf(9.0, scale),
+                col_selected_top,
+                col_selected_bot,
+                col_sheen_top,
+                col_rim_top,
+                col_rim_mid,
+                col_rim_bot,
+            );
+            r.fill_rounded_rect(
+                RectF::new(
+                    rb_rc.x + pxf(3.0, scale),
+                    rb_rc.y + pxf(7.0, scale),
+                    pxf(3.0, scale),
+                    rb_rc.h - pxf(14.0, scale),
+                ),
+                1.5,
+                col_accent,
+            );
+        } else if snap.prev_hover == Some(rb_hb) {
+            r.fill_rounded_rect(rb_rc, pxf(9.0, scale), col_hover);
+        }
+        let rb_icon = RectF::new(
+            rb_rc.x + pxf(10.0, scale),
+            rb_rc.y + (rb_rc.h - pxf(16.0, scale)) * 0.5,
+            pxf(16.0, scale),
+            pxf(16.0, scale),
+        );
+        vectors::draw_trash_icon(r, rb_icon, true, col_accent);
+        r.draw_text(
+            &win_lite_core::i18n::tr("exp.recycle_bin", "Recycle Bin"),
+            RectF::new(
+                rb_rc.x + pxf(34.0, scale),
+                rb_rc.y,
+                (rb_rc.w - pxf(40.0, scale)).max(12.0),
+                rb_rc.h,
+            ),
+            pxf(12.5, scale),
+            if rb_active { FontKind::Medium } else { FontKind::Regular },
+            Align::Left,
+            col_text,
+            true,
+        );
+        new_hitboxes.push(HitRect {
+            rect: rb_rc.to_rect(),
+            action: HitAction::OpenRecycleBin,
+        });
 
         // 5. Floating Inset Main Content Pane(s)
         let main_left = sb_card.x + sb_card.w + pxf(8.0, scale);
