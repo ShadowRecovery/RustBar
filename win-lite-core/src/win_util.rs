@@ -1,5 +1,42 @@
 //! Shared Win32 shell, DPI, memory, DWM backdrop, window shaping, and icon conversion helpers.
 
+/// Returns a short architecture label for the current build target (`"x64"`, `"x86"`, `"arm64"`).
+#[inline]
+pub fn target_arch_label() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else if cfg!(target_arch = "x86") {
+        "x86"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "unknown"
+    }
+}
+
+/// Returns `true` when `build` is Windows 11 (build 22000) or newer.
+#[inline]
+pub const fn is_windows_11_build(build: u32) -> bool {
+    build >= 22000
+}
+
+/// Returns a default ABGR tint color for `SetWindowCompositionAttribute`
+/// (`ACCENT_ENABLE_ACRYLICBLURBEHIND`) when `DWMWA_SYSTEMBACKDROP_TYPE` is unavailable (Windows 10).
+#[inline]
+pub fn default_acrylic_fallback_abgr(
+    mode: crate::theme::ThemeMode,
+    backdrop: crate::theme::BackdropKind,
+) -> u32 {
+    use crate::theme::{BackdropKind, ThemeMode};
+    match (mode, backdrop) {
+        (ThemeMode::Dark, BackdropKind::Acrylic) => 0xB8_18_14_12,
+        (ThemeMode::Dark, BackdropKind::Mica | BackdropKind::MicaAlt) => 0xD8_20_1D_1A,
+        (ThemeMode::Light, BackdropKind::Acrylic) => 0xC8_F6_F4_F2,
+        (ThemeMode::Light, BackdropKind::Mica | BackdropKind::MicaAlt) => 0xE4_F6_F3_F0,
+        _ => 0,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MemoryStatus {
     pub load_pct: u32,
@@ -26,12 +63,13 @@ pub fn pxf(logical: f32, scale: f32) -> f32 {
 
 #[cfg(windows)]
 mod imp {
-    use super::{MemoryStatus, WindowShape};
+    use super::{default_acrylic_fallback_abgr, is_windows_11_build, MemoryStatus, WindowShape};
     use crate::d2d::IconPixels;
     use crate::theme::{BackdropKind, ThemeMode};
     use std::ffi::{c_void, OsStr};
     use std::mem::{size_of, transmute, zeroed};
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
     use windows::core::{PCSTR, PCWSTR};
     use windows::Win32::Foundation::{BOOL, HWND};
     use windows::Win32::Graphics::Dwm::{
@@ -45,7 +83,7 @@ mod imp {
         GetObjectW, SetWindowRgn, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         HBITMAP, HRGN,
     };
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
@@ -122,6 +160,99 @@ mod imp {
         attrib: u32,
         pv_data: *mut c_void,
         cb_data: usize,
+    }
+
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    static WIN_BUILD_NUMBER: OnceLock<u32> = OnceLock::new();
+
+    /// Returns the real OS build number via `ntdll.dll!RtlGetVersion` (unlying across manifests).
+    /// Returns `0` if querying fails.
+    pub fn windows_build_number() -> u32 {
+        *WIN_BUILD_NUMBER.get_or_init(|| unsafe {
+            let ntdll_w = to_wide("ntdll.dll");
+            let Ok(hmod) = GetModuleHandleW(PCWSTR(ntdll_w.as_ptr())) else {
+                return 0;
+            };
+            let Some(proc) = GetProcAddress(hmod, PCSTR(b"RtlGetVersion\0".as_ptr())) else {
+                return 0;
+            };
+            type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+            let rtl_get_version: RtlGetVersionFn = transmute(proc);
+            let mut info: RtlOsVersionInfoW = zeroed();
+            info.dw_os_version_info_size = size_of::<RtlOsVersionInfoW>() as u32;
+            if rtl_get_version(&mut info) == 0 {
+                info.dw_build_number
+            } else {
+                0
+            }
+        })
+    }
+
+    /// Returns `true` when running on Windows 11 (build 22000) or newer.
+    pub fn is_windows_11() -> bool {
+        is_windows_11_build(windows_build_number())
+    }
+
+    /// Applies immersive dark mode on both Windows 11 / Windows 10 2004+ (attr 20) and
+    /// Windows 10 1809–1909 (fallback attr 19).
+    pub fn apply_immersive_dark_mode(hwnd: HWND, dark: bool) {
+        let val: i32 = i32::from(dark);
+        unsafe {
+            if DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &val as *const _ as *const _,
+                size_of::<i32>() as u32,
+            )
+            .is_err()
+            {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(19),
+                    &val as *const _ as *const _,
+                    size_of::<i32>() as u32,
+                );
+            }
+        }
+    }
+
+    /// Applies `ACCENT_ENABLE_ACRYLICBLURBEHIND` via `SetWindowCompositionAttribute` as a
+    /// Windows 10 fallback when `DWMWA_SYSTEMBACKDROP_TYPE` is unsupported.
+    pub fn apply_acrylic_composition_fallback(hwnd: HWND, gradient_abgr: u32) {
+        unsafe {
+            let user32_w = to_wide("user32.dll");
+            let Ok(hmod) = LoadLibraryW(PCWSTR(user32_w.as_ptr())) else {
+                return;
+            };
+            let Some(proc) = GetProcAddress(hmod, PCSTR(b"SetWindowCompositionAttribute\0".as_ptr()))
+            else {
+                return;
+            };
+            type SetWcaFn =
+                unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
+            let set_wca: SetWcaFn = transmute(proc);
+            let mut policy = AccentPolicy {
+                accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                accent_flags: 2,
+                gradient_color: gradient_abgr,
+                animation_id: 0,
+            };
+            let mut data = WindowCompositionAttribData {
+                attrib: 19, // WCA_ACCENT_POLICY
+                pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
+                cb_data: size_of::<AccentPolicy>(),
+            };
+            let _ = set_wca(hwnd, &mut data);
+        }
     }
 
     pub fn apply_window_composition_blur(hwnd: HWND, enable_blur: bool) {
@@ -204,16 +335,7 @@ mod imp {
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-            let dark: i32 = match mode {
-                ThemeMode::Dark => 1,
-                ThemeMode::Light => 0,
-            };
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark as *const _ as *const _,
-                size_of::<i32>() as u32,
-            );
+            apply_immersive_dark_mode(hwnd, mode == ThemeMode::Dark);
             let corner = DWMWCP_ROUND.0;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -224,13 +346,24 @@ mod imp {
             // DWMWA_SYSTEMBACKDROP_TYPE = 38 (disable legacy WCA blur so ClearGlass is pure 0-blur Sheet-of-Glass).
             apply_window_composition_blur(hwnd, false);
             let backdrop_val: i32 = backdrop.dwm_system_backdrop_value();
-            let _ = DwmSetWindowAttribute(
+            let backdrop_res = DwmSetWindowAttribute(
                 hwnd,
                 DWMWINDOWATTRIBUTE(38),
                 &backdrop_val as *const _ as *const _,
                 size_of::<i32>() as u32,
             );
             apply_clear_glass_alpha(hwnd, backdrop == BackdropKind::ClearGlass);
+            if backdrop_res.is_err()
+                && matches!(
+                    backdrop,
+                    BackdropKind::Acrylic | BackdropKind::Mica | BackdropKind::MicaAlt
+                )
+            {
+                apply_acrylic_composition_fallback(
+                    hwnd,
+                    default_acrylic_fallback_abgr(mode, backdrop),
+                );
+            }
             if backdrop != BackdropKind::None {
                 // Reset DWMWA_CAPTION_COLOR (35) to DWMWA_COLOR_DEFAULT so caption stays transparent.
                 let caption: u32 = 0xFFFF_FFFF;
@@ -392,3 +525,51 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{BackdropKind, ThemeMode};
+
+    #[test]
+    fn windows_11_build_detection() {
+        assert!(!is_windows_11_build(0));
+        assert!(!is_windows_11_build(17763)); // Win 10 1809
+        assert!(!is_windows_11_build(19045)); // Win 10 22H2
+        assert!(is_windows_11_build(22000)); // Win 11 21H2
+        assert!(is_windows_11_build(26100)); // Win 11 24H2
+    }
+
+    #[test]
+    fn acrylic_fallback_tint_matrix() {
+        assert_ne!(
+            default_acrylic_fallback_abgr(ThemeMode::Dark, BackdropKind::Acrylic),
+            0
+        );
+        assert_ne!(
+            default_acrylic_fallback_abgr(ThemeMode::Dark, BackdropKind::Mica),
+            0
+        );
+        assert_ne!(
+            default_acrylic_fallback_abgr(ThemeMode::Dark, BackdropKind::MicaAlt),
+            0
+        );
+        assert_ne!(
+            default_acrylic_fallback_abgr(ThemeMode::Light, BackdropKind::Acrylic),
+            0
+        );
+        assert_eq!(
+            default_acrylic_fallback_abgr(ThemeMode::Dark, BackdropKind::None),
+            0
+        );
+        assert_eq!(
+            default_acrylic_fallback_abgr(ThemeMode::Light, BackdropKind::ClearGlass),
+            0
+        );
+    }
+
+    #[test]
+    fn target_arch_label_is_known() {
+        assert!(matches!(target_arch_label(), "x64" | "x86" | "arm64" | "unknown"));
+    }
+}

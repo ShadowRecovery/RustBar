@@ -140,5 +140,5 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    println!("rust-explorer binary targets Windows (x86_64-pc-windows-gnu). Run `cargo test --lib` on Linux.");
+    println!("rust-explorer binary targets Windows (x86_64 / i686 / aarch64). Run `cargo test --lib` on Linux.");
 }

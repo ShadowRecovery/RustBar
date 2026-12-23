@@ -46,6 +46,8 @@ const SHELL_HOSTS: &[&str] = &[
     "shellexperiencehost",
     "startmenuexperiencehost",
     "searchhost",
+    "searchapp",
+    "searchui",
     "textinputhost",
     "applicationframehost",
     "runtimebroker",

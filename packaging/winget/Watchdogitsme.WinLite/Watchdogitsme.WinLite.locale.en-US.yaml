@@ -10,15 +10,16 @@ PackageName: Win-Lite
 PackageUrl: https://github.com/Watchdogitsme/Win-lite
 License: MIT
 LicenseUrl: https://github.com/Watchdogitsme/Win-lite/blob/main/LICENSE
-ShortDescription: Lightweight native Rust replacements for Windows 11 Start Menu, Search, File Explorer, and Taskbar.
+ShortDescription: Lightweight native Rust replacements for Windows 10/11 Start Menu, Search, File Explorer, and Taskbar.
 Description: |-
-  Win-Lite provides lightweight, native Rust replacements for the heaviest Windows 11 shell surfaces using Win32, Direct2D/DirectWrite, and DWM backdrops:
+  Win-Lite provides lightweight, native Rust replacements for the heaviest Windows 10/11 shell surfaces using Win32, Direct2D/DirectWrite, and DWM backdrops:
   - QuickSearch & Start Menu (Alt+Space, Win) with calculator, unit conversions, and folder-scoped search
   - Rust Explorer (Win+E) with tabs, dual-pane mode, native shell context menus, archive tools, and WSL browsing
   - Rust Taskbar with Quick Settings, Notification Center, Calendar/Focus bar, tray overflow, and multi-monitor support
   - Win-Lite Settings & theme studio synced across all apps
   All shell integration is 100% per-user (HKCU), requires no admin privileges, and restores stock Windows defaults on uninstall.
 Tags:
+  - windows-10
   - windows-11
   - rust
   - taskbar

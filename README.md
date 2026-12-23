@@ -1,15 +1,20 @@
 # Win-Lite
 
-Lightweight native Rust replacements for the heaviest Windows 11 shell surfaces — Start Menu, Search, File Explorer, Taskbar, and flyouts — built with Win32, Direct2D/DirectWrite, and DWM backdrops.
+Lightweight native Rust replacements for the heaviest **Windows 10 (1809+) and Windows 11** shell surfaces — Start Menu, Search, File Explorer, Taskbar, and flyouts — built with Win32, Direct2D/DirectWrite, and DWM backdrops. Supports **x64 (64-bit), x86 (32-bit), and ARM64**.
 
 ![Win-Lite desktop showing Tokyo Night Settings and Rust Taskbar with Lofi Radio](docs/screenshots/desktop-hero.jpg)
 
 ## Install (Recommended)
 
-1. Download **`WinLite-Setup-vX.Y.Z-x64.exe`** from the [GitHub Releases](https://github.com/Watchdogitsme/Win-lite/releases) page and run it.
+1. Download the installer for your architecture from the [GitHub Releases](https://github.com/Watchdogitsme/Win-lite/releases) page and run it:
+   - **x64 (64-bit):** `WinLite-Setup-vX.Y.Z-x64.exe` (or `WinLite-vX.Y.Z-win64-portable.zip`)
+   - **x86 (32-bit):** `WinLite-Setup-vX.Y.Z-x86.exe` (or `WinLite-vX.Y.Z-win32-portable.zip`)
+   - **ARM64:** `WinLite-Setup-vX.Y.Z-arm64.exe` (or `WinLite-vX.Y.Z-arm64-portable.zip`)
    - Installs per-user under `%LOCALAPPDATA%\WinLite` (**no admin rights required**).
 2. Pick the components you want, whether to start with Windows, and optional Desktop shortcuts.
 3. Uninstall anytime from **Windows Settings → Installed apps → Win-Lite** or the Start Menu **Uninstall Win-Lite** shortcut to restore stock Windows defaults.
+
+> **Windows 10 compatibility:** Automatically falls back to legacy acrylic blur (`SetWindowCompositionAttribute`), `Segoe UI` + `Segoe MDL2 Assets` fonts, `SearchApp.exe`/`SearchUI.exe` guardian targets, and left-aligned default Start Menu placement.
 
 <details>
 <summary>Silent CLI install & uninstall flags</summary>
@@ -78,12 +83,14 @@ cargo test --workspace --lib
 
 Cross-compile release binaries from WSL/Linux (requires `cargo-zigbuild`):
 ```bash
-bash scripts/build_all.sh
+bash scripts/build_all.sh        # x64 (default)
+bash scripts/build_all.sh all    # x64, x86 (32-bit), and arm64
 ```
 
 Package installer, portable ZIP, and SHA-256 checksums:
 ```bash
-bash scripts/package_release.sh 0.4.4
+bash scripts/package_release.sh 0.4.4       # all architectures
+bash scripts/package_release.sh 0.4.4 x64   # single architecture (x64, x86, or arm64)
 ```
 
 Or integrate/restore local builds directly with the reversible PowerShell script (`HKCU`-only):

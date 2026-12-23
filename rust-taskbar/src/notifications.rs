@@ -44,29 +44,31 @@ struct Sqlite3Stmt {
     _private: [u8; 0],
 }
 
-type SqliteOpenV2 = unsafe extern "C" fn(
+// Microsoft's system `winsqlite3.dll` uses `__stdcall` on x86 (verified via SysWOW64 disassembly).
+type SqliteOpenV2 = unsafe extern "system" fn(
     filename: *const c_char,
     pp_db: *mut *mut Sqlite3,
     flags: c_int,
     z_vfs: *const c_char,
 ) -> c_int;
-type SqliteClose = unsafe extern "C" fn(db: *mut Sqlite3) -> c_int;
-type SqlitePrepareV2 = unsafe extern "C" fn(
+type SqliteClose = unsafe extern "system" fn(db: *mut Sqlite3) -> c_int;
+type SqlitePrepareV2 = unsafe extern "system" fn(
     db: *mut Sqlite3,
     z_sql: *const c_char,
     n_byte: c_int,
     pp_stmt: *mut *mut Sqlite3Stmt,
     pz_tail: *mut *const c_char,
 ) -> c_int;
-type SqliteStep = unsafe extern "C" fn(stmt: *mut Sqlite3Stmt) -> c_int;
-type SqliteFinalize = unsafe extern "C" fn(stmt: *mut Sqlite3Stmt) -> c_int;
-type SqliteColumnInt64 = unsafe extern "C" fn(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
-type SqliteColumnText = unsafe extern "C" fn(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
-type SqliteColumnBlob = unsafe extern "C" fn(stmt: *mut Sqlite3Stmt, col: c_int) -> *const c_void;
-type SqliteColumnBytes = unsafe extern "C" fn(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
+type SqliteStep = unsafe extern "system" fn(stmt: *mut Sqlite3Stmt) -> c_int;
+type SqliteFinalize = unsafe extern "system" fn(stmt: *mut Sqlite3Stmt) -> c_int;
+type SqliteColumnInt64 = unsafe extern "system" fn(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
+type SqliteColumnText = unsafe extern "system" fn(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
+type SqliteColumnBlob =
+    unsafe extern "system" fn(stmt: *mut Sqlite3Stmt, col: c_int) -> *const c_void;
+type SqliteColumnBytes = unsafe extern "system" fn(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
 type SqliteBindInt64 =
-    unsafe extern "C" fn(stmt: *mut Sqlite3Stmt, idx: c_int, val: i64) -> c_int;
-type SqliteBusyTimeout = unsafe extern "C" fn(db: *mut Sqlite3, ms: c_int) -> c_int;
+    unsafe extern "system" fn(stmt: *mut Sqlite3Stmt, idx: c_int, val: i64) -> c_int;
+type SqliteBusyTimeout = unsafe extern "system" fn(db: *mut Sqlite3, ms: c_int) -> c_int;
 
 struct WinSqliteApi {
     open_v2: SqliteOpenV2,

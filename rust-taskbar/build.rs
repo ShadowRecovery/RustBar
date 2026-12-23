@@ -4,6 +4,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=resources.rc");
+    println!("cargo:rerun-if-changed=../assets/win-lite.manifest");
     println!("cargo:rerun-if-changed=assets/rust-taskbar.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

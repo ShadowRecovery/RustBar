@@ -140,7 +140,7 @@ mod imp {
     use std::hash::Hash;
     use std::sync::Arc;
     use windows::core::{IUnknown, Interface, Result, PCWSTR};
-    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Foundation::{BOOL, HWND, RECT};
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
         D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
@@ -219,10 +219,10 @@ mod imp {
         }
     }
     use windows::Win32::Graphics::DirectWrite::{
-        DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat,
-        DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+        DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteInlineObject,
+        IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
         DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_TEXT_ALIGNMENT_CENTER,
         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE,
@@ -241,10 +241,52 @@ mod imp {
         wrap: bool,
     }
 
+    struct FontFamilies {
+        text: &'static str,
+        display: &'static str,
+        glyph: &'static str,
+    }
+
+    fn detect_font_families(dwrite_factory: &IDWriteFactory) -> FontFamilies {
+        unsafe {
+            let mut coll: Option<IDWriteFontCollection> = None;
+            let _ = dwrite_factory.GetSystemFontCollection(&mut coll, false);
+            let has_family = |name: &str| -> bool {
+                let Some(ref c) = coll else {
+                    return false;
+                };
+                let wide = to_wide(name);
+                let mut index = 0u32;
+                let mut exists = BOOL(0);
+                c.FindFamilyName(PCWSTR(wide.as_ptr()), &mut index, &mut exists)
+                    .is_ok()
+                    && exists.as_bool()
+            };
+            FontFamilies {
+                text: if has_family("Segoe UI Variable Text") {
+                    "Segoe UI Variable Text"
+                } else {
+                    "Segoe UI"
+                },
+                display: if has_family("Segoe UI Variable Display") {
+                    "Segoe UI Variable Display"
+                } else {
+                    "Segoe UI"
+                },
+                glyph: if has_family("Segoe Fluent Icons") {
+                    "Segoe Fluent Icons"
+                } else {
+                    "Segoe MDL2 Assets"
+                },
+            }
+        }
+    }
+
     struct SharedFactories {
         d2d_factory: ID2D1Factory,
         dwrite_factory: IDWriteFactory,
         round_stroke: ID2D1StrokeStyle,
+        fonts: FontFamilies,
         formats: HashMap<FormatKey, (IDWriteTextFormat, Option<IDWriteInlineObject>)>,
     }
 
@@ -271,10 +313,12 @@ mod imp {
                         dashOffset: 0.0,
                     };
                     let round_stroke = d2d_factory.CreateStrokeStyle(&stroke_props, None)?;
+                    let fonts = detect_font_families(&dwrite_factory);
                     *opt = Some(SharedFactories {
                         d2d_factory,
                         dwrite_factory,
                         round_stroke,
+                        fonts,
                         formats: HashMap::new(),
                     });
                 }
@@ -1282,12 +1326,12 @@ mod imp {
             }
 
             let (family, weight) = match font {
-                FontKind::Regular => ("Segoe UI Variable Text", DWRITE_FONT_WEIGHT_NORMAL),
-                FontKind::Medium => ("Segoe UI Variable Text", DWRITE_FONT_WEIGHT_MEDIUM),
-                FontKind::SemiBold => ("Segoe UI Variable Text", DWRITE_FONT_WEIGHT_SEMI_BOLD),
-                FontKind::Bold => ("Segoe UI Variable Display", DWRITE_FONT_WEIGHT_BOLD),
+                FontKind::Regular => (shared.fonts.text, DWRITE_FONT_WEIGHT_NORMAL),
+                FontKind::Medium => (shared.fonts.text, DWRITE_FONT_WEIGHT_MEDIUM),
+                FontKind::SemiBold => (shared.fonts.text, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                FontKind::Bold => (shared.fonts.display, DWRITE_FONT_WEIGHT_BOLD),
                 FontKind::Mono => ("Consolas", DWRITE_FONT_WEIGHT_NORMAL),
-                FontKind::Glyph => ("Segoe Fluent Icons", DWRITE_FONT_WEIGHT_NORMAL),
+                FontKind::Glyph => (shared.fonts.glyph, DWRITE_FONT_WEIGHT_NORMAL),
             };
             let family_w = to_wide(family);
             let locale_w = to_wide("en-US");

@@ -1,6 +1,6 @@
 {
   "version": "0.4.4",
-  "description": "Lightweight native Rust replacements for Windows 11 Start Menu, Search, File Explorer, and Taskbar.",
+  "description": "Lightweight native Rust replacements for Windows 10/11 Start Menu, Search, File Explorer, and Taskbar.",
   "homepage": "https://github.com/Watchdogitsme/Win-lite",
   "license": "MIT",
   "architecture": {
@@ -31,6 +31,18 @@
     "architecture": {
       "64bit": {
         "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v$version/WinLite-v$version-win64-portable.zip",
+        "hash": {
+          "url": "$baseurl/SHA256SUMS.txt"
+        }
+      },
+      "32bit": {
+        "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v$version/WinLite-v$version-win32-portable.zip",
+        "hash": {
+          "url": "$baseurl/SHA256SUMS.txt"
+        }
+      },
+      "arm64": {
+        "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v$version/WinLite-v$version-arm64-portable.zip",
         "hash": {
           "url": "$baseurl/SHA256SUMS.txt"
         }

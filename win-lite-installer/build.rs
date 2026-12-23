@@ -48,6 +48,7 @@ fn pack_payload(payload_dir: &Path, out_path: &Path) -> Result<bool, String> {
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_embedded_payload)");
     println!("cargo:rerun-if-changed=resources.rc");
+    println!("cargo:rerun-if-changed=../assets/win-lite.manifest");
     println!("cargo:rerun-if-changed=assets/win-lite-setup.ico");
     println!("cargo:rerun-if-env-changed=WINLITE_PAYLOAD_DIR");
 

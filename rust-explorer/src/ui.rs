@@ -46,7 +46,6 @@ use rust_explorer::window_state::{
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -56,14 +55,14 @@ use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromRect,
     ScreenToClient, UpdateWindow, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Ole::DROPEFFECT_NONE;
 use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Controls::MARGINS;
@@ -801,46 +800,6 @@ fn build_panes_from_session(sess: &SessionData, _show_hidden: bool) -> DualPaneS
     }
 }
 
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut c_void,
-    cb_data: usize,
-}
-
-unsafe fn apply_acrylic_composition_fallback(hwnd: HWND, gradient_abgr: u32) {
-    let user32_w = to_wide("user32.dll");
-    let Ok(hmod) = LoadLibraryW(PCWSTR(user32_w.as_ptr())) else {
-        return;
-    };
-    let Some(proc) = GetProcAddress(hmod, PCSTR(b"SetWindowCompositionAttribute\0".as_ptr()))
-    else {
-        return;
-    };
-    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
-    let set_wca: SetWcaFn = transmute(proc);
-    let mut policy = AccentPolicy {
-        accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
-        accent_flags: 2,
-        gradient_color: gradient_abgr,
-        animation_id: 0,
-    };
-    let mut data = WindowCompositionAttribData {
-        attrib: 19, // WCA_ACCENT_POLICY
-        pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
-        cb_data: size_of::<AccentPolicy>(),
-    };
-    let _ = set_wca(hwnd, &mut data);
-}
-
 unsafe fn apply_win11_dwm(hwnd: HWND, preset: ThemePreset, sys_mode: ThemeMode) {
     let cfg = dwm_window_config(preset, sys_mode);
     let margins = if cfg.backdrop == BackdropKind::None {
@@ -860,13 +819,12 @@ unsafe fn apply_win11_dwm(hwnd: HWND, preset: ThemePreset, sys_mode: ThemeMode) 
     };
     let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-    let dark: i32 = cfg.colors.immersive_dark;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        &dark as *const _ as *const _,
-        size_of::<i32>() as u32,
-    );
+    let eff_mode = if cfg.colors.immersive_dark != 0 {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    win_lite_core::win_util::apply_immersive_dark_mode(hwnd, eff_mode == ThemeMode::Dark);
     let corner = DWMWCP_ROUND.0;
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -899,8 +857,22 @@ unsafe fn apply_win11_dwm(hwnd: HWND, preset: ThemePreset, sys_mode: ThemeMode) 
         size_of::<i32>() as u32,
     );
     win_lite_core::win_util::apply_clear_glass_alpha(hwnd, cfg.backdrop == BackdropKind::ClearGlass);
-    if res.is_err() && cfg.backdrop == BackdropKind::Acrylic {
-        apply_acrylic_composition_fallback(hwnd, cfg.acrylic_fallback_abgr);
+    if res.is_err() {
+        match cfg.backdrop {
+            BackdropKind::Acrylic => {
+                win_lite_core::win_util::apply_acrylic_composition_fallback(
+                    hwnd,
+                    cfg.acrylic_fallback_abgr,
+                );
+            }
+            BackdropKind::Mica | BackdropKind::MicaAlt => {
+                win_lite_core::win_util::apply_acrylic_composition_fallback(
+                    hwnd,
+                    win_lite_core::win_util::default_acrylic_fallback_abgr(eff_mode, cfg.backdrop),
+                );
+            }
+            _ => {}
+        }
     }
     let _ = SetWindowPos(
         hwnd,

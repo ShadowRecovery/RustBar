@@ -148,5 +148,5 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    println!("rust-taskbar is a Windows desktop shell binary; run `cargo test --lib` on Linux or cross-compile with scripts/build.sh.");
+    println!("rust-taskbar binary targets Windows (x86_64 / i686 / aarch64). Run `cargo test --lib` on Linux.");
 }

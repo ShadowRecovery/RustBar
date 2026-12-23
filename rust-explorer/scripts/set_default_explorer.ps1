@@ -72,7 +72,7 @@ $wsh = New-Object -ComObject WScript.Shell
 $sc = $wsh.CreateShortcut($StartMenuLnk)
 $sc.TargetPath = $ExePath
 $sc.WorkingDirectory = Split-Path -Parent $ExePath
-$sc.Description = 'Rust Explorer - Lightweight Windows 11-styled File Explorer'
+$sc.Description = 'Rust Explorer - Lightweight Windows 10/11 File Explorer'
 $sc.IconLocation = "$ExePath,0"
 $sc.Save()
 

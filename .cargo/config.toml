@@ -1,0 +1,5 @@
+[target.i686-pc-windows-gnullvm]
+rustflags = ["-C", "link-arg=-lunwind"]
+
+[target.aarch64-pc-windows-gnullvm]
+rustflags = ["-C", "link-arg=-lunwind"]

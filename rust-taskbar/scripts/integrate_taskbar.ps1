@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Integrates Rust Taskbar into Windows 11 (HKCU-only, zero admin, zero WSL changes):
+    Integrates Rust Taskbar into Windows 10/11 (HKCU-only, zero admin, zero WSL changes):
       - Adds Rust Taskbar auto-start on login (HKCU Run + Startup folder shortcut)
       - Creates a Start Menu shortcut ("Rust Taskbar") with embedded icon
     Fully reversible with -Restore (stops rust-taskbar.exe, restores native taskbar & shell hosts,
@@ -50,7 +50,7 @@ foreach ($lnkPath in @($StartMenuLnk, $StartupLnk)) {
     $sc = $wsh.CreateShortcut($lnkPath)
     $sc.TargetPath = $ExePath
     $sc.WorkingDirectory = Split-Path -Parent $ExePath
-    $sc.Description = 'Rust Taskbar - Lightweight Windows 11 Taskbar & Shell Flyouts'
+    $sc.Description = 'Rust Taskbar - Lightweight Windows Taskbar & Shell Flyouts'
     $sc.IconLocation = "$ExePath,0"
     $sc.Save()
 }

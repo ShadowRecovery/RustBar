@@ -35,15 +35,15 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowExW, FindWindowW, GetIconInfo, GetMessageW, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA,
-    HICON, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA,
-    WM_CREATE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    FindWindowExW, FindWindowW, GetIconInfo, GetMessageW, GetWindowThreadProcessId, IsWindow,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW,
+    SendNotifyMessageW, SetForegroundWindow, SetWindowPos, TranslateMessage, ASFW_ANY,
+    CREATESTRUCTW, GWLP_USERDATA, HICON, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, MSG,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const SHELL_TRAY_MAGIC: u32 = 0x3475_3423;
@@ -1205,6 +1205,30 @@ unsafe extern "system" fn notify_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+#[cfg(target_pointer_width = "64")]
+#[inline]
+unsafe fn get_window_user_data(hwnd: HWND) -> isize {
+    windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+unsafe fn get_window_user_data(hwnd: HWND) -> isize {
+    windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, GWLP_USERDATA) as isize
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+unsafe fn set_window_user_data(hwnd: HWND, val: isize) -> isize {
+    windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, val)
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+unsafe fn set_window_user_data(hwnd: HWND, val: isize) -> isize {
+    windows::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, GWLP_USERDATA, val as i32) as isize
+}
+
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1214,12 +1238,12 @@ unsafe extern "system" fn tray_wnd_proc(
     match msg {
         WM_NCCREATE => {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            set_window_user_data(hwnd, cs.lpCreateParams as isize);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CREATE => LRESULT(0),
         WM_COPYDATA => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayServer;
+            let ptr = get_window_user_data(hwnd) as *const TrayServer;
             if ptr.is_null() || lparam.0 == 0 {
                 return LRESULT(0);
             }
@@ -1261,7 +1285,7 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const TrayServer;
+            let ptr = set_window_user_data(hwnd, 0) as *const TrayServer;
             if !ptr.is_null() {
                 drop(Arc::from_raw(ptr));
             }
@@ -1270,7 +1294,7 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         _ => {
             if msg >= WM_USER {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayServer;
+                let ptr = get_window_user_data(hwnd) as *const TrayServer;
                 if !ptr.is_null() {
                     let server = &*ptr;
                     if !server.is_standalone() {

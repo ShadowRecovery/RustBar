@@ -929,7 +929,9 @@ unsafe fn add_tray_icon(hwnd: HWND, hotkey: &str, hicon: HICON) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
     nid.hIcon = hicon;
-    format_pwstr_buffer(&mut nid.szTip, &format!("QuickSearch ({hotkey}) - Indexing..."));
+    let mut tip_buf = [0u16; 128];
+    format_pwstr_buffer(&mut tip_buf, &format!("QuickSearch ({hotkey}) - Indexing..."));
+    nid.szTip = tip_buf;
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
@@ -939,7 +941,9 @@ unsafe fn update_tray_tooltip(hwnd: HWND, tip: &str) {
     nid.hWnd = hwnd;
     nid.uID = TRAY_UID;
     nid.uFlags = NIF_TIP;
-    format_pwstr_buffer(&mut nid.szTip, tip);
+    let mut tip_buf = [0u16; 128];
+    format_pwstr_buffer(&mut tip_buf, tip);
+    nid.szTip = tip_buf;
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
@@ -1076,9 +1080,14 @@ fn resolve_start_menu_anchor() -> (StartMenuAlign, StartMenuEdge, i32) {
     let (cfg_align, cfg_edge, cfg_h) = std::fs::read_to_string(taskbar_config_path())
         .map(|raw| parse_taskbar_anchor_toml(&raw))
         .unwrap_or((None, None, None));
+    let default_align = if win_lite_core::win_util::is_windows_11() {
+        StartMenuAlign::Center
+    } else {
+        StartMenuAlign::Left
+    };
     let align = cfg_align
         .or_else(read_windows_taskbar_alignment)
-        .unwrap_or(StartMenuAlign::Center);
+        .unwrap_or(default_align);
     let edge = cfg_edge.unwrap_or(StartMenuEdge::Bottom);
     let bar_h_dip = cfg_h.unwrap_or(48);
     (align, edge, bar_h_dip)

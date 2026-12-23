@@ -531,20 +531,26 @@ unsafe fn paint(hwnd: HWND) {
             "Native Rust shell suite · Per-user install (no admin required)"
         };
 
+        let ver_label = format!(
+            "v{} • {}",
+            env!("CARGO_PKG_VERSION"),
+            win_lite_core::win_util::target_arch_label()
+        );
+        let ver_w = pxf(104.0, scale);
         r.draw_text(
             title,
-            RectF::new(pad, y, cw - pxf(72.0, scale), pxf(30.0, scale)),
+            RectF::new(pad, y, cw - ver_w - pxf(10.0, scale), pxf(30.0, scale)),
             pxf(22.0, scale),
             FontKind::Bold,
             Align::Left,
             pal.text,
             false,
         );
-        let ver_rc = RectF::new(pad + cw - pxf(62.0, scale), y + pxf(4.0, scale), pxf(62.0, scale), pxf(22.0, scale));
+        let ver_rc = RectF::new(pad + cw - ver_w, y + pxf(4.0, scale), ver_w, pxf(22.0, scale));
         r.fill_rounded_rect(ver_rc, pxf(11.0, scale), pal.accent.with_alpha(0.14));
         r.stroke_rounded_rect(ver_rc, pxf(11.0, scale), pal.accent.with_alpha(0.55), 1.0);
         r.draw_text(
-            &format!("v{}", env!("CARGO_PKG_VERSION")),
+            &ver_label,
             ver_rc,
             pxf(10.5, scale),
             FontKind::SemiBold,
@@ -609,7 +615,7 @@ unsafe fn paint(hwnd: HWND) {
             );
             let lines = [
                 "• Stops QuickSearch, Rust Explorer, Rust Taskbar & Settings",
-                "• Restores native Windows 11 taskbar and search box defaults",
+                "• Restores native Windows taskbar and search box defaults",
                 "• Restores HKCU folder associations from automatic backups",
                 "• Removes Start Menu, Startup, Desktop & Installed Apps entries",
             ];

@@ -2924,7 +2924,7 @@ fn paint_flyout(hwnd: HWND) {
                                         true,
                                     );
                                     renderer.draw_text(
-                                        "Windows 11 blocks live Wi-Fi scans while Location is off.",
+                                        "Windows blocks live Wi-Fi scans while Location is off.",
                                         RectF::new(
                                             card_r.x + 12.0 * s,
                                             card_r.y + 25.0 * s,

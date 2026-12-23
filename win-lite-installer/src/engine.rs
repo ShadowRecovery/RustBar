@@ -490,7 +490,7 @@ pub fn run_install(
                 &tb_exe,
                 None,
                 &bin_dir,
-                "Rust Taskbar - Lightweight Windows 11 Taskbar",
+                "Rust Taskbar - Lightweight Windows Taskbar",
                 &tb_exe,
             );
         }
@@ -533,7 +533,7 @@ pub fn run_install(
                 &tb_exe,
                 None,
                 &bin_dir,
-                "Rust Taskbar - Lightweight Windows 11 Taskbar",
+                "Rust Taskbar - Lightweight Windows Taskbar",
                 &tb_exe,
             );
         } else {

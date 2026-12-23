@@ -478,10 +478,11 @@ fn query_shfi_pixels(
             flags,
         )
     };
-    if res != 0 && !shfi.hIcon.is_invalid() {
-        let px = unsafe { hicon_to_pbgra(shfi.hIcon) };
+    let hicon = shfi.hIcon;
+    if res != 0 && !hicon.is_invalid() {
+        let px = unsafe { hicon_to_pbgra(hicon) };
         unsafe {
-            let _ = DestroyIcon(shfi.hIcon);
+            let _ = DestroyIcon(hicon);
         }
         px
     } else {

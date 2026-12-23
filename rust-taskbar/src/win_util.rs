@@ -17,8 +17,8 @@ use windows::core::{GUID, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmGetColorizationColor, DwmSetWindowAttribute,
-    DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
@@ -49,7 +49,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CopyIcon, DestroyIcon, FindWindowW,
-    GetClassLongPtrW, GetForegroundWindow, GetIconInfo, GetWindowThreadProcessId, LoadIconW,
+    GetForegroundWindow, GetIconInfo, GetWindowThreadProcessId, LoadIconW,
     LoadImageW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ASFW_ANY,
     GCLP_HICON, GCLP_HICONSM, HICON, HWND_BROADCAST, ICONINFO, ICON_BIG, ICON_SMALL, ICON_SMALL2,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_LOADFROMFILE, SMTO_ABORTIFHUNG,
@@ -134,13 +134,7 @@ pub fn apply_acrylic_backdrop(
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        let dark: i32 = i32::from(mode == ThemeMode::Dark);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            size_of::<i32>() as u32,
-        );
+        win_lite_core::win_util::apply_immersive_dark_mode(hwnd, mode == ThemeMode::Dark);
 
         let corner = if rounded {
             DWMWCP_ROUND.0
@@ -157,13 +151,24 @@ pub fn apply_acrylic_backdrop(
         // DWMWA_SYSTEMBACKDROP_TYPE = 38 (disable legacy WCA blur so ClearGlass is pure 0-blur Sheet-of-Glass).
         win_lite_core::win_util::apply_window_composition_blur(hwnd, false);
         let backdrop_val: i32 = backdrop.dwm_system_backdrop_value();
-        let _ = DwmSetWindowAttribute(
+        let backdrop_res = DwmSetWindowAttribute(
             hwnd,
             DWMWINDOWATTRIBUTE(38),
             &backdrop_val as *const _ as *const _,
             size_of::<i32>() as u32,
         );
         win_lite_core::win_util::apply_clear_glass_alpha(hwnd, backdrop == BackdropKind::ClearGlass);
+        if backdrop_res.is_err()
+            && matches!(
+                backdrop,
+                BackdropKind::Acrylic | BackdropKind::Mica | BackdropKind::MicaAlt
+            )
+        {
+            win_lite_core::win_util::apply_acrylic_composition_fallback(
+                hwnd,
+                win_lite_core::win_util::default_acrylic_fallback_abgr(mode, backdrop),
+            );
+        }
 
         let border: u32 = if backdrop == BackdropKind::None {
             border_colorref
@@ -1096,7 +1101,7 @@ fn extract_hwnd_hicon(hwnd: HWND) -> Option<IconPixels> {
         }
 
         for idx in [GCLP_HICON, GCLP_HICONSM] {
-            let raw = GetClassLongPtrW(hwnd, idx);
+            let raw = get_class_long_ptr(hwnd, idx);
             if raw != 0 {
                 if let Ok(copy) = CopyIcon(HICON(raw as *mut _)) {
                     let px = hicon_to_pbgra(copy);
@@ -1148,15 +1153,34 @@ fn query_shfi_pixels(
             flags,
         )
     };
-    if res != 0 && !shfi.hIcon.is_invalid() {
-        let px = unsafe { hicon_to_pbgra(shfi.hIcon) };
+    let hicon = shfi.hIcon;
+    if res != 0 && !hicon.is_invalid() {
+        let px = unsafe { hicon_to_pbgra(hicon) };
         unsafe {
-            let _ = DestroyIcon(shfi.hIcon);
+            let _ = DestroyIcon(hicon);
         }
         px
     } else {
         None
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+unsafe fn get_class_long_ptr(
+    hwnd: HWND,
+    idx: windows::Win32::UI::WindowsAndMessaging::GET_CLASS_LONG_INDEX,
+) -> usize {
+    windows::Win32::UI::WindowsAndMessaging::GetClassLongPtrW(hwnd, idx)
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+unsafe fn get_class_long_ptr(
+    hwnd: HWND,
+    idx: windows::Win32::UI::WindowsAndMessaging::GET_CLASS_LONG_INDEX,
+) -> usize {
+    windows::Win32::UI::WindowsAndMessaging::GetClassLongW(hwnd, idx) as usize
 }
 
 unsafe fn hicon_to_pbgra(hicon: HICON) -> Option<IconPixels> {
