@@ -10,6 +10,7 @@ pub struct ClipItem {
     pub text: String,
     pub preview_title: String,
     pub captured_at: u64,
+    pub pinned: bool,
 }
 
 /// Bounded in-memory clipboard history ring buffer (newest at index 0).
@@ -42,11 +43,73 @@ impl ClipboardHistory {
     }
 
     pub fn clear(&mut self) {
-        self.items.clear();
+        self.items.retain(|c| c.pinned);
     }
 
     pub fn items(&self) -> &VecDeque<ClipItem> {
         &self.items
+    }
+
+    pub fn is_pinned(&self, text: &str) -> bool {
+        self.items.iter().any(|c| c.text == text && c.pinned)
+    }
+
+    pub fn pinned_texts(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|c| c.pinned)
+            .map(|c| c.text.clone())
+            .collect()
+    }
+
+    /// Loads persisted pinned clips into history, preserving order and marking existing matches pinned.
+    pub fn load_pinned_texts(&mut self, texts: Vec<String>) {
+        for text in texts.into_iter().rev() {
+            if text.trim().is_empty() || text.len() > MAX_CLIP_BYTES {
+                continue;
+            }
+            if let Some(pos) = self.items.iter().position(|c| c.text == text) {
+                if let Some(mut existing) = self.items.remove(pos) {
+                    existing.pinned = true;
+                    self.items.push_front(existing);
+                }
+            } else {
+                let preview_title = make_preview_title(&text);
+                self.items.push_front(ClipItem {
+                    text,
+                    preview_title,
+                    captured_at: 0,
+                    pinned: true,
+                });
+            }
+        }
+        self.evict_excess();
+    }
+
+    /// Toggles the pinned flag for `text`. Returns the new pinned state if the item exists.
+    pub fn toggle_pin(&mut self, text: &str) -> Option<bool> {
+        let item = self.items.iter_mut().find(|c| c.text == text)?;
+        item.pinned = !item.pinned;
+        Some(item.pinned)
+    }
+
+    /// Removes the clip matching `text`. Returns `true` if removed.
+    pub fn remove(&mut self, text: &str) -> bool {
+        if let Some(pos) = self.items.iter().position(|c| c.text == text) {
+            self.items.remove(pos);
+            return true;
+        }
+        false
+    }
+
+    fn evict_excess(&mut self) {
+        while self.items.len() > self.max_items {
+            if let Some(pos) = self.items.iter().rposition(|c| !c.pinned) {
+                self.items.remove(pos);
+            } else {
+                break;
+            }
+        }
     }
 
     /// Pushes a text clip to the front, deduplicating existing identical entries and enforcing capacity.
@@ -58,66 +121,82 @@ impl ClipboardHistory {
         if self.items.front().map(|f| f.text == text).unwrap_or(false) {
             return false;
         }
-        if let Some(pos) = self.items.iter().position(|c| c.text == text) {
-            self.items.remove(pos);
-        }
+        let was_pinned = if let Some(pos) = self.items.iter().position(|c| c.text == text) {
+            self.items.remove(pos).map(|c| c.pinned).unwrap_or(false)
+        } else {
+            false
+        };
         let preview_title = make_preview_title(&text);
         self.items.push_front(ClipItem {
             text,
             preview_title,
             captured_at,
+            pinned: was_pinned,
         });
-        while self.items.len() > self.max_items {
-            self.items.pop_back();
-        }
+        self.evict_excess();
         true
     }
 
-    /// Queries clipboard history entries, returning newest-first when `filter` is empty.
+    fn format_subtitle(item: &ClipItem) -> String {
+        let chars = item.text.chars().count();
+        if item.pinned {
+            format!("Pinned • Enter paste • Ctrl+P unpin • Del remove ({chars} chars)")
+        } else {
+            format!("Enter paste • Ctrl+P pin • Del remove ({chars} chars)")
+        }
+    }
+
+    /// Queries clipboard history entries, returning pinned items first and newest-first within each group.
     pub fn query(&self, filter: &str, max_results: usize) -> Vec<SearchResult> {
         let max_results = max_results.max(1);
         let q = filter.trim().to_lowercase();
         let mut out = Vec::new();
 
         if q.is_empty() {
-            for (idx, item) in self.items.iter().take(max_results).enumerate() {
+            let mut order: Vec<(bool, usize)> = self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| (!item.pinned, idx))
+                .collect();
+            order.sort_unstable();
+            for (rank, (_, idx)) in order.into_iter().take(max_results).enumerate() {
+                let item = &self.items[idx];
                 out.push(SearchResult {
                     entry: IndexEntry::new(
                         item.preview_title.clone(),
-                        format!(
-                            "Enter to paste • Tab to copy ({} chars)",
-                            item.text.chars().count()
-                        ),
+                        Self::format_subtitle(item),
                         item.text.clone(),
                         EntryKind::Clipboard,
                     ),
-                    score: 9_000 - idx as i32,
+                    score: 9_000 - rank as i32,
                     match_indices: Vec::new(),
                 });
             }
             return out;
         }
 
-        let mut scored: Vec<(i32, usize, Vec<usize>)> = Vec::new();
+        let mut scored: Vec<(bool, i32, usize, Vec<usize>)> = Vec::new();
         for (idx, item) in self.items.iter().enumerate() {
             let text_low = item.text.to_lowercase();
             if let Some((s, spans)) = score_match_with_spans(&q, &item.preview_title, &text_low) {
                 // Slight recency tie-breaker for newer clips
                 let recency_bias = (self.max_items.saturating_sub(idx)) as i32;
-                scored.push((s + recency_bias, idx, spans));
+                scored.push((item.pinned, s + recency_bias, idx, spans));
             }
         }
-        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
 
-        for (score, idx, match_indices) in scored.into_iter().take(max_results) {
+        for (_, score, idx, match_indices) in scored.into_iter().take(max_results) {
             let item = &self.items[idx];
             out.push(SearchResult {
                 entry: IndexEntry::new(
                     item.preview_title.clone(),
-                    format!(
-                        "Enter to paste • Tab to copy ({} chars)",
-                        item.text.chars().count()
-                    ),
+                    Self::format_subtitle(item),
                     item.text.clone(),
                     EntryKind::Clipboard,
                 ),
@@ -289,5 +368,39 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].entry.launch_target, "cargo test --lib");
         assert_eq!(filtered[0].match_indices, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn pinned_clips_survive_eviction_sort_first_and_remove() {
+        let mut hist = ClipboardHistory::new(3);
+        hist.push("keep-me".into(), 1);
+        assert_eq!(hist.toggle_pin("keep-me"), Some(true));
+        assert!(hist.is_pinned("keep-me"));
+
+        hist.push("second".into(), 2);
+        hist.push("third".into(), 3);
+        hist.push("fourth".into(), 4);
+
+        assert_eq!(hist.len(), 3);
+        assert!(hist.is_pinned("keep-me"));
+        assert!(hist.items().iter().all(|c| c.text != "second"));
+
+        let list = hist.query("", 10);
+        assert_eq!(list[0].entry.launch_target, "keep-me");
+        assert!(list[0].entry.subtitle.starts_with("Pinned •"));
+
+        // Re-pushing a pinned item keeps it pinned
+        assert!(hist.push("keep-me".into(), 5));
+        assert!(hist.is_pinned("keep-me"));
+
+        // Unpin & remove
+        assert_eq!(hist.toggle_pin("keep-me"), Some(false));
+        assert!(hist.remove("keep-me"));
+        assert!(!hist.remove("missing"));
+        assert_eq!(hist.len(), 2);
+
+        // Reloading persisted pins restores them at the front
+        hist.load_pinned_texts(vec!["restored-a".into(), "restored-b".into()]);
+        assert_eq!(hist.pinned_texts(), vec!["restored-a", "restored-b"]);
     }
 }

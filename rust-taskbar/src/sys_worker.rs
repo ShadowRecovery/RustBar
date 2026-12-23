@@ -2,7 +2,7 @@ use crate::notifications::{self, NotificationCenterState};
 use crate::sys_info::{self, CachedAudioEndpoint, CachedBrightness};
 use parking_lot::{Condvar, Mutex};
 use rust_taskbar::model::{
-    AppAudioSession, BluetoothDeviceEntry, DisplayTopology, NotificationEntry,
+    AppAudioSession, AudioDeviceInfo, BluetoothDeviceEntry, DisplayTopology, NotificationEntry,
     NotificationSource, SystemStatusSnapshot, WifiNetworkEntry,
 };
 use std::collections::VecDeque;
@@ -44,6 +44,7 @@ pub enum SysCmd {
     ToggleMute,
     AdjustVolumeDelta(f32),
     LoadAudioSessions,
+    SetDefaultAudioDevice(String),
     ToggleAppSessionMute(u32),
     MediaPlayPause,
     MediaNext,
@@ -79,6 +80,7 @@ pub struct SysCache {
     pub wifi_networks: Vec<WifiNetworkEntry>,
     pub wifi_location_blocked: bool,
     pub bluetooth_devices: Vec<BluetoothDeviceEntry>,
+    pub audio_devices: Vec<AudioDeviceInfo>,
     pub audio_sessions: Vec<AppAudioSession>,
     pub notifications: Vec<NotificationEntry>,
     pub dnd_enabled: bool,
@@ -599,13 +601,41 @@ fn run_worker_loop(handle: Arc<SysWorkerHandle>) {
                         handle.cache.lock().loading_audio = true;
                     }
                     handle.post_sys_updated();
+                    let devices = sys_info::list_audio_output_devices();
                     let sessions = sys_info::list_app_audio_sessions();
+                    let def_name = devices
+                        .iter()
+                        .find(|d| d.is_default)
+                        .map(|d| d.name.clone());
                     {
                         let mut g = handle.cache.lock();
+                        if let Some(name) = def_name {
+                            g.snapshot.audio.device_name = name;
+                        }
+                        g.audio_devices = devices;
                         g.audio_sessions = sessions;
                         g.loading_audio = false;
                     }
                     handle.post_sys_updated();
+                }
+                SysCmd::SetDefaultAudioDevice(device_id) => {
+                    let _ = sys_info::set_default_audio_output_device(&device_id);
+                    audio.invalidate();
+                    std::thread::sleep(Duration::from_millis(120));
+                    let mut aud = audio.query_audio();
+                    let devices = sys_info::list_audio_output_devices();
+                    let sessions = sys_info::list_app_audio_sessions();
+                    if let Some(def) = devices.iter().find(|d| d.is_default) {
+                        aud.device_name = def.name.clone();
+                    }
+                    {
+                        let mut g = handle.cache.lock();
+                        g.snapshot.audio = aud;
+                        g.audio_devices = devices;
+                        g.audio_sessions = sessions;
+                    }
+                    handle.post_sys_updated();
+                    handle.post_sync_bar_status();
                 }
                 SysCmd::ToggleAppSessionMute(pid) => {
                     sys_info::toggle_app_session_mute(pid);

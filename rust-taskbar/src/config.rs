@@ -78,6 +78,8 @@ pub struct Config {
     pub freeze_shell_experience_host: bool,
     #[serde(default = "default_true")]
     pub auto_hide_on_fullscreen: bool,
+    #[serde(default)]
+    pub auto_hide: bool,
     #[serde(default = "default_true")]
     pub multi_monitor: bool,
     #[serde(default)]
@@ -118,6 +120,7 @@ impl Default for Config {
             freeze_widgets: true,
             freeze_shell_experience_host: false,
             auto_hide_on_fullscreen: true,
+            auto_hide: false,
             multi_monitor: true,
             custom_explorer: String::new(),
             custom_quicksearch: String::new(),

@@ -774,6 +774,84 @@ pub fn launch_entry_async(
     });
 }
 
+/// Launches an app, file, shell command, system tool, or terminal elevated via `ShellExecuteW("runas")`.
+pub fn launch_entry_elevated_async(_hwnd: HWND, entry: IndexEntry) {
+    if !quicksearch::model::can_run_as_admin(&entry) {
+        return;
+    }
+    std::thread::spawn(move || {
+        // Wait for QuickSearch and any popup menu to finish hiding before UAC captures the
+        // Secure Desktop background, and pass NULL parent HWND so the prompt is desktop-owned.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() });
+        let hwnd = HWND::default();
+        match entry.kind {
+            EntryKind::App | EntryKind::File | EntryKind::Recent => {
+                shell_execute(hwnd, "runas", &entry.launch_target, None);
+            }
+            EntryKind::Command => {
+                if let Some(ps_cmd) = entry.launch_target.strip_prefix("ps:") {
+                    let args = format!("-NoExit -Command \"{ps_cmd}\"");
+                    shell_execute(hwnd, "runas", "powershell.exe", Some(&args));
+                } else if let Some(cmdk) = entry.launch_target.strip_prefix("cmdk:") {
+                    let args = format!("/K {cmdk}");
+                    shell_execute(hwnd, "runas", "cmd.exe", Some(&args));
+                } else if matches!(
+                    entry.launch_target.as_str(),
+                    "wt.exe" | "powershell.exe" | "cmd.exe"
+                ) {
+                    shell_execute(hwnd, "runas", &entry.launch_target, None);
+                } else {
+                    let args = format!("/C start \"\" {}", entry.launch_target);
+                    shell_execute(hwnd, "runas", "cmd.exe", Some(&args));
+                }
+            }
+            EntryKind::Action => {
+                let target = entry.launch_target.trim();
+                let low = target.to_ascii_lowercase();
+                if low.starts_with("action:")
+                    || low.starts_with("ms-settings:")
+                    || low.starts_with("ms-screenclip:")
+                    || low.is_empty()
+                {
+                    return;
+                }
+                if low.ends_with(".msc") {
+                    shell_execute(hwnd, "runas", "mmc.exe", Some(target));
+                } else if low.ends_with(".cpl") {
+                    shell_execute(hwnd, "runas", "control.exe", Some(target));
+                } else if let Some((exe, params)) = target.split_once(' ') {
+                    shell_execute(hwnd, "runas", exe, Some(params));
+                } else {
+                    shell_execute(hwnd, "runas", target, None);
+                }
+            }
+            EntryKind::UwpApp => {
+                let low = entry.launch_target.to_ascii_lowercase();
+                if low.contains("windowsterminal") || entry.name_lower.contains("terminal") {
+                    shell_execute(hwnd, "runas", "wt.exe", None);
+                } else if low.contains("powershell") || entry.name_lower.contains("powershell") {
+                    let ps_exe = if Path::new("C:\\Program Files\\PowerShell\\7\\pwsh.exe").exists() {
+                        "pwsh.exe"
+                    } else {
+                        "powershell.exe"
+                    };
+                    shell_execute(hwnd, "runas", ps_exe, None);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
 pub fn launch_entry(
     hwnd: HWND,
     entry: &IndexEntry,

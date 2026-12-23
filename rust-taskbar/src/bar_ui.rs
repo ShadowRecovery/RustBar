@@ -7,12 +7,13 @@ use crate::d2d::{Align, D2dRenderer, FontKind};
 use crate::flyouts::{
     alt_tab_cancel, alt_tab_commit, alt_tab_nav, alt_tab_step, create_flyout_window,
     create_osd_window, draw_vector_battery, hide_flyout, is_any_flyout_visible,
-    is_flyout_visible_kind, notification_badge_status, notify_flyout_icon_ready,
-    on_flyout_notifs_updated, on_flyout_sys_updated, on_flyout_tray_updated,
-    refresh_flyout_windows, show_volume_osd, tick_background_focus_timer, toggle_flyout,
-    update_flyout_theme, FlyoutKind, CMD_OPEN_CONFIG, CMD_PEEK_NATIVE_TRAY, CMD_REFRESH_WINDOWS,
-    CMD_RELOAD_PINS, CMD_RESTORE_AND_EXIT, CMD_THEME_CHANGED, CMD_TOGGLE_ALIGNMENT,
-    CMD_TRAY_PREFS_CHANGED, WM_APP_FLYOUT_COMMAND,
+    is_cursor_in_flyout_or_bridge, is_flyout_visible_kind, is_hover_preview_visible,
+    notification_badge_status, notify_flyout_icon_ready, on_flyout_notifs_updated,
+    on_flyout_sys_updated, on_flyout_tray_updated, promote_hover_preview_to_sticky,
+    refresh_flyout_windows, show_hover_preview, show_volume_osd, tick_background_focus_timer,
+    toggle_flyout, update_flyout_theme, FlyoutKind, CMD_OPEN_CONFIG, CMD_PEEK_NATIVE_TRAY,
+    CMD_REFRESH_WINDOWS, CMD_RELOAD_PINS, CMD_RESTORE_AND_EXIT, CMD_THEME_CHANGED,
+    CMD_TOGGLE_ALIGNMENT, CMD_TRAY_PREFS_CHANGED, WM_APP_FLYOUT_COMMAND,
 };
 use crate::shell_guardian;
 use crate::sys_info;
@@ -45,7 +46,7 @@ use rust_taskbar::layout::{
 };
 use rust_taskbar::model::{
     effective_media_status, format_clock_time, format_media_tooltip, format_short_date,
-    merge_pins_and_windows, volume_glyph, wifi_glyph, AudioStatus, BatteryStatus,
+    merge_pins_and_windows, network_glyph, volume_glyph, AudioStatus, BatteryStatus,
     KeyboardLayoutInfo, MediaStatus, NotificationSource, RadioStatus, TaskbarItem, TrayAppEntry,
     WifiStatus, WindowEntry,
 };
@@ -79,7 +80,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowPos,
     SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, HHOOK, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
-    LLKHF_INJECTED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    LLKHF_INJECTED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE,
     SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -384,6 +386,20 @@ const TIMER_CLOCK_STATUS: usize = 101;
 const TIMER_GUARDIAN: usize = 102;
 const TIMER_FULLSCREEN_CHECK: usize = 103;
 const TIMER_TOOLTIP: usize = 105;
+const TIMER_AUTOHIDE: usize = 106;
+const TIMER_AUTOHIDE_ANIM: usize = 107;
+const TIMER_PREVIEW_LEAVE: usize = 108;
+
+fn autohide_window_y(bar_rc: RECT, pos: TaskbarPosition, progress: f32) -> i32 {
+    // Keep at least 4 px inside the primary monitor so the window never crosses monitor boundaries,
+    // triggers spurious WM_DPICHANGED, or peeks onto an adjacent monitor.
+    let max_travel = ((bar_rc.bottom - bar_rc.top) - 4).max(1) as f32;
+    let offset = (progress.clamp(0.0, 1.0) * max_travel).round() as i32;
+    match pos {
+        TaskbarPosition::Bottom => bar_rc.top + offset,
+        TaskbarPosition::Top => bar_rc.top - offset,
+    }
+}
 
 const TOOLTIP_DELAY_MS: u32 = 350;
 const NATIVE_PEEK_SUPPRESS_MS: u64 = 1200;
@@ -419,6 +435,13 @@ struct BarState {
     lbuttondown_fg_hwnd: isize,
     show_desktop_active: bool,
     fullscreen_lowered: bool,
+    auto_hidden: bool,
+    auto_hide_away_since: Option<Instant>,
+    auto_hide_progress: f32,
+    auto_hide_target: f32,
+    auto_hide_anim: Option<(Instant, f32, f32)>,
+    preview_leave_since: Option<Instant>,
+    hover_preview_anchor: Option<(String, i32)>,
     deferred_redock: bool,
     native_peek_until: Option<Instant>,
     last_taskview_hotkey_at: Option<Instant>,
@@ -523,6 +546,13 @@ fn bar_lock() -> &'static Mutex<BarState> {
             lbuttondown_fg_hwnd: 0,
             show_desktop_active: false,
             fullscreen_lowered: false,
+            auto_hidden: false,
+            auto_hide_away_since: None,
+            auto_hide_progress: 0.0,
+            auto_hide_target: 0.0,
+            auto_hide_anim: None,
+            preview_leave_since: None,
+            hover_preview_anchor: None,
             deferred_redock: false,
             native_peek_until: None,
             last_taskview_hotkey_at: None,
@@ -907,12 +937,24 @@ fn check_fullscreen_state(hwnd: HWND) {
                 let mut g = bar_lock().lock();
                 g.fullscreen_lowered = is_fs;
                 let dr = g.deferred_redock;
-                if !is_fs {
+                if is_fs {
+                    g.auto_hide_anim = None;
+                } else {
                     g.deferred_redock = false;
+                    if g.cfg.auto_hide {
+                        g.auto_hidden = false;
+                        g.auto_hide_progress = 0.0;
+                        g.auto_hide_target = 0.0;
+                        g.auto_hide_anim = None;
+                        g.auto_hide_away_since = None;
+                    }
                 }
                 (dr, g.worker.clone())
             };
             if is_fs {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
+                }
                 cancel_and_hide_tooltip(hwnd);
                 hide_flyout();
                 unsafe {
@@ -1072,18 +1114,24 @@ fn dock_bar_to_primary_monitor(hwnd: HWND) {
         return;
     }
 
-    let (hide_native, mut appbar, mut renderer) = {
+    let (hide_native, auto_hide_bar, mut appbar, mut renderer) = {
         let mut g = bar_lock().lock();
         g.scale = scale;
         g.deferred_redock = false;
         g.fullscreen_lowered = false;
         (
             g.cfg.hide_native_taskbar,
+            g.cfg.auto_hide,
             g.appbar.take(),
             g.renderer.take(),
         )
     };
-    let docked_rc = if let Some(ab) = appbar.as_mut() {
+    let docked_rc = if auto_hide_bar {
+        if let Some(ab) = appbar.as_mut() {
+            ab.release_workarea_for_autohide(mon);
+        }
+        expected_rc
+    } else if let Some(ab) = appbar.as_mut() {
         ab.dock_on_monitor(hide_native, mon, pos, bar_h_px, WM_APP_APPBAR_CB)
     } else {
         expected_rc
@@ -1102,6 +1150,11 @@ fn dock_bar_to_primary_monitor(hwnd: HWND) {
         g.monitor_rect = mon.rc_monitor;
         g.bar_rect = docked_rc;
         g.recreate_retries = 0;
+        g.auto_hidden = false;
+        g.auto_hide_target = 0.0;
+        g.auto_hide_progress = 0.0;
+        g.auto_hide_anim = None;
+        g.auto_hide_away_since = None;
         recompute_items_and_layout(&mut g);
         (g.tray.clone(), collect_tray_icon_screen_rects(&g))
     };
@@ -1113,6 +1166,7 @@ fn dock_bar_to_primary_monitor(hwnd: HWND) {
     }
 
     unsafe {
+        let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -1122,6 +1176,7 @@ fn dock_bar_to_primary_monitor(hwnd: HWND) {
             h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
         let _ = UpdateWindow(hwnd);
     }
@@ -1421,66 +1476,97 @@ fn cancel_and_hide_tooltip(bar_hwnd: HWND) {
 fn schedule_tooltip_for_hover(bar_hwnd: HWND, hit: BarHitTarget) {
     let candidate = {
         let g = bar_lock().lock();
-        if !g.cfg.show_tooltips || g.drag_pin_idx.is_some() {
+        if g.drag_pin_idx.is_some() {
             None
         } else {
+            let show_tips = g.cfg.show_tooltips;
             match hit {
                 BarHitTarget::AppItem(idx) => {
                     match (g.items.get(idx), g.layout.app_rects.get(idx)) {
                         (Some(item), Some(r)) => {
                             let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
                             let text = item.name.trim().to_string();
-                            if text.is_empty() {
-                                None
-                            } else {
+                            // Always schedule hover for running apps so live thumbnail previews work
+                            // even when plain text tooltips are disabled in config.
+                            if !item.windows.is_empty() || (show_tips && !text.is_empty()) {
                                 Some((hit, text, ax))
+                            } else {
+                                None
                             }
                         }
                         _ => None,
                     }
                 }
                 BarHitTarget::TrayIcon(idx) => {
-                    match (g.promoted_tray.get(idx), g.layout.tray_icon_rects.get(idx)) {
-                        (Some(entry), Some(r)) => {
-                            let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
-                            let tip = if !entry.tooltip.trim().is_empty() {
-                                entry.tooltip.trim()
-                            } else {
-                                entry.name.trim()
-                            };
-                            if tip.is_empty() {
-                                None
-                            } else {
-                                Some((hit, tip.to_string(), ax))
+                    if !show_tips {
+                        None
+                    } else {
+                        match (g.promoted_tray.get(idx), g.layout.tray_icon_rects.get(idx)) {
+                            (Some(entry), Some(r)) => {
+                                let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                                let tip = if !entry.tooltip.trim().is_empty() {
+                                    entry.tooltip.trim()
+                                } else {
+                                    entry.name.trim()
+                                };
+                                if tip.is_empty() {
+                                    None
+                                } else {
+                                    Some((hit, tip.to_string(), ax))
+                                }
                             }
+                            _ => None,
                         }
-                        _ => None,
                     }
                 }
-                BarHitTarget::MediaBody => g.layout.media_rect.map(|r| {
-                    let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
-                    let (eff, _) = effective_media_status(&g.media, &g.radio);
-                    let txt = if eff.active {
-                        format_media_tooltip(&eff)
+                BarHitTarget::MediaBody => {
+                    if !show_tips {
+                        None
                     } else {
-                        "Media & Lofi Radio".to_string()
-                    };
-                    (hit, txt, ax)
-                }),
-                BarHitTarget::MediaPrev => g.layout.media_prev_rect.map(|r| {
-                    let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
-                    (hit, "Previous".to_string(), ax)
-                }),
-                BarHitTarget::MediaPlayPause => g.layout.media_play_rect.map(|r| {
-                    let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
-                    let (eff, _) = effective_media_status(&g.media, &g.radio);
-                    let lbl = if eff.is_playing { "Pause" } else { "Play" };
-                    (hit, lbl.to_string(), ax)
-                }),
-                BarHitTarget::MediaNext => g.layout.media_next_rect.map(|r| {
-                    let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
-                    (hit, "Next".to_string(), ax)
-                }),
+                        g.layout.media_rect.map(|r| {
+                            let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                            let (eff, _) = effective_media_status(&g.media, &g.radio);
+                            let txt = if eff.active {
+                                format_media_tooltip(&eff)
+                            } else {
+                                "Media & Lofi Radio".to_string()
+                            };
+                            (hit, txt, ax)
+                        })
+                    }
+                }
+                BarHitTarget::MediaPrev => {
+                    if !show_tips {
+                        None
+                    } else {
+                        g.layout.media_prev_rect.map(|r| {
+                            let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                            (hit, "Previous".to_string(), ax)
+                        })
+                    }
+                }
+                BarHitTarget::MediaPlayPause => {
+                    if !show_tips {
+                        None
+                    } else {
+                        g.layout.media_play_rect.map(|r| {
+                            let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                            let (eff, _) = effective_media_status(&g.media, &g.radio);
+                            let lbl = if eff.is_playing { "Pause" } else { "Play" };
+                            (hit, lbl.to_string(), ax)
+                        })
+                    }
+                }
+                BarHitTarget::MediaNext => {
+                    if !show_tips {
+                        None
+                    } else {
+                        g.layout.media_next_rect.map(|r| {
+                            let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                            (hit, "Next".to_string(), ax)
+                        })
+                    }
+                }
                 _ => None,
             }
         }
@@ -1530,13 +1616,14 @@ fn show_pending_tooltip(bar_hwnd: HWND) {
         let _ = KillTimer(bar_hwnd, TIMER_TOOLTIP);
     }
     let Some(pending) = ({
-        let g = bar_lock().lock();
-        if !g.cfg.show_tooltips || g.drag_pin_idx.is_some() {
+        let mut g = bar_lock().lock();
+        if g.drag_pin_idx.is_some() {
             None
         } else {
-            g.tooltip_pending.clone().and_then(|(target, text, anchor_cx)| {
+            let entry = g.tooltip_pending.clone().and_then(|(target, text, anchor_cx)| {
                 if g.hover == Some(target) {
                     Some((
+                        target,
                         text,
                         anchor_cx,
                         g.bar_rect,
@@ -1544,11 +1631,40 @@ fn show_pending_tooltip(bar_hwnd: HWND) {
                         g.cfg.position,
                         g.scale,
                         g.palette,
+                        g.cfg.clone(),
                     ))
                 } else {
                     None
                 }
-            })
+            });
+            if let Some((BarHitTarget::AppItem(idx), _, anchor_cx, bar_rc, _, pos, scale, pal, cfg)) =
+                &entry
+            {
+                if let Some(item) = g.items.get(*idx) {
+                    if !item.windows.is_empty() {
+                        let key = item.key.clone();
+                        let items = g.items.clone();
+                        g.hover_preview_anchor = Some((key.clone(), *anchor_cx));
+                        g.preview_leave_since = None;
+                        let (bar_rc, pos, scale, pal, cfg, anchor_cx) =
+                            (*bar_rc, *pos, *scale, *pal, cfg.clone(), *anchor_cx);
+                        drop(g);
+                        cancel_and_hide_tooltip(bar_hwnd);
+                        show_hover_preview(key, bar_rc, anchor_cx, pos, scale, cfg, pal, items);
+                        unsafe {
+                            let _ = SetTimer(bar_hwnd, TIMER_PREVIEW_LEAVE, 100, None);
+                        }
+                        return;
+                    }
+                }
+            }
+            if !g.cfg.show_tooltips {
+                None
+            } else {
+                entry.map(|(_, text, anchor_cx, bar_rc, mon_rc, pos, scale, pal, _)| {
+                    (text, anchor_cx, bar_rc, mon_rc, pos, scale, pal)
+                })
+            }
         }
     }) else {
         return;
@@ -2244,6 +2360,9 @@ pub fn run_taskbar() {
         let _ = SetTimer(hwnd, TIMER_CLOCK_STATUS, 1000, None);
         let _ = SetTimer(hwnd, TIMER_GUARDIAN, 5000, None);
         let _ = SetTimer(hwnd, TIMER_FULLSCREEN_CHECK, 2000, None);
+        if cfg.auto_hide {
+            let _ = SetTimer(hwnd, TIMER_AUTOHIDE, 50, None);
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     trim_working_set();
@@ -2658,7 +2777,7 @@ fn paint_bar() {
         let slot_w = (qs_r.w - 8.0 * s) / slot_count;
         let gx0 = qs_r.x + 4.0 * s;
         renderer.draw_text(
-            wifi_glyph(&wifi),
+            network_glyph(&wifi),
             RectF::new(gx0, qs_r.y, slot_w, qs_r.h),
             13.5 * s,
             FontKind::Glyph,
@@ -3061,6 +3180,8 @@ fn draw_task_view_logo(renderer: &D2dRenderer, rect: RectF, pal: &TaskbarPalette
     renderer.fill_rounded_rect(front, 2.0 * s, front_col);
 }
 
+static BAR_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
 fn show_tb_menu(hwnd: HWND, pos: TaskbarPosition, items: &[MenuItem]) -> Option<usize> {
     let preset = load_shared_theme_preset().unwrap_or_default();
     let (sys_mode, accent) = read_system_theme_and_accent();
@@ -3073,6 +3194,14 @@ fn show_tb_menu(hwnd: HWND, pos: TaskbarPosition, items: &[MenuItem]) -> Option<
     } else {
         MenuAlign::TopLeft
     };
+    struct MenuOpenGuard;
+    impl Drop for MenuOpenGuard {
+        fn drop(&mut self) {
+            BAR_MENU_OPEN.store(false, Ordering::Release);
+        }
+    }
+    BAR_MENU_OPEN.store(true, Ordering::Release);
+    let _menu_guard = MenuOpenGuard;
     unsafe { show_popup_menu(hwnd, pt, align, preset, sys_mode, accent, items) }
 }
 
@@ -3147,6 +3276,9 @@ fn show_bar_context_menu(hwnd: HWND) {
         MenuItem::action(IDM_BAR_BASE + 9, "Music player")
             .with_glyph("\u{E8D6}")
             .with_checked(cfg.show_media_player),
+        MenuItem::action(IDM_BAR_BASE + 10, "Auto-hide taskbar")
+            .with_glyph("\u{E740}")
+            .with_checked(cfg.auto_hide),
         MenuItem::separator(),
         MenuItem::action(IDM_BAR_BASE + 8, "Taskbar settings").with_glyph("\u{E713}"),
     ];
@@ -3210,6 +3342,31 @@ fn show_bar_context_menu(hwnd: HWND) {
                     tray.report_icon_rect(&entry, screen_rc);
                 }
             }
+            invalidate_hwnd(hwnd);
+        }
+        x if x == IDM_BAR_BASE + 10 => {
+            let (cfg_save, ah) = {
+                let mut g = bar_lock().lock();
+                g.cfg.auto_hide = !g.cfg.auto_hide;
+                g.auto_hidden = false;
+                g.auto_hide_away_since = None;
+                g.auto_hide_progress = 0.0;
+                g.auto_hide_target = 0.0;
+                g.auto_hide_anim = None;
+                (g.cfg.clone(), g.cfg.auto_hide)
+            };
+            cfg_save.save();
+            unsafe {
+                if ah {
+                    let _ = SetTimer(hwnd, TIMER_AUTOHIDE, 50, None);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_AUTOHIDE);
+                    let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            dock_bar_to_primary_monitor(hwnd);
+            sync_secondary_bars();
             invalidate_hwnd(hwnd);
         }
         x if x == IDM_BAR_BASE + 8 => {
@@ -3649,12 +3806,16 @@ unsafe extern "system" fn bar_wnd_proc(
                 replace_tv,
                 replace_at,
                 hide_native_changed,
+                ah_now,
+                auto_hide_changed,
             ) = {
                 let mut g = bar_lock().lock();
                 let hide_chg = g.cfg.hide_native_taskbar != new_cfg.hide_native_taskbar;
+                let auto_hide_chg = g.cfg.auto_hide != new_cfg.auto_hide;
                 let redock = g.cfg.height_px != new_cfg.height_px
                     || g.cfg.position != new_cfg.position
-                    || hide_chg;
+                    || hide_chg
+                    || auto_hide_chg;
                 let tray_changed = g.cfg.show_promoted_tray_icons != new_cfg.show_promoted_tray_icons
                     || g.cfg.max_promoted_tray_icons != new_cfg.max_promoted_tray_icons
                     || g.cfg.tray_mode != new_cfg.tray_mode;
@@ -3670,7 +3831,15 @@ unsafe extern "system" fn bar_wnd_proc(
                 let hide_t = g.cfg.show_tooltips && !new_cfg.show_tooltips;
                 let replace_tv = new_cfg.replace_task_view;
                 let replace_at = new_cfg.replace_alt_tab;
+                let ah_now = new_cfg.auto_hide;
                 g.cfg = new_cfg.clone();
+                if auto_hide_chg {
+                    g.auto_hidden = false;
+                    g.auto_hide_away_since = None;
+                    g.auto_hide_progress = 0.0;
+                    g.auto_hide_target = 0.0;
+                    g.auto_hide_anim = None;
+                }
                 if relayout && !redock {
                     recompute_items_and_layout(&mut g);
                 }
@@ -3684,8 +3853,19 @@ unsafe extern "system" fn bar_wnd_proc(
                     replace_tv,
                     replace_at,
                     if hide_chg { Some(new_cfg.hide_native_taskbar) } else { None },
+                    ah_now,
+                    auto_hide_chg,
                 )
             };
+            if ah_now {
+                let _ = SetTimer(hwnd, TIMER_AUTOHIDE, 50, None);
+            } else {
+                let _ = KillTimer(hwnd, TIMER_AUTOHIDE);
+                let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
+                if auto_hide_changed {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
             if let Some(hide_now) = hide_native_changed {
                 if hide_now {
                     ensure_native_taskbars_hidden();
@@ -3895,9 +4075,24 @@ unsafe extern "system" fn bar_wnd_proc(
             handle_flyout_command(hwnd, CMD_THEME_CHANGED);
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        WM_DISPLAYCHANGE => {
             dock_bar_to_primary_monitor(hwnd);
             sync_secondary_bars();
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let changed = {
+                let g = bar_lock().lock();
+                let cur_dpi = (g.scale * 96.0).round() as u32;
+                let sliding = g.cfg.auto_hide
+                    && (g.auto_hidden || g.auto_hide_anim.is_some() || g.auto_hide_progress > 0.001);
+                new_dpi > 0 && new_dpi != cur_dpi && !sliding
+            };
+            if changed {
+                dock_bar_to_primary_monitor(hwnd);
+                sync_secondary_bars();
+            }
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
@@ -3919,10 +4114,11 @@ unsafe extern "system" fn bar_wnd_proc(
             match wparam.0 {
                 TIMER_CLOCK_STATUS => {
                     tick_background_focus_timer(hwnd);
-                    let (fs_lowered, radio_active, use_24h, show_secs, last_t, last_d, last_badge, worker_opt) = {
+                    let (fs_lowered, ah_idle, radio_active, use_24h, show_secs, last_t, last_d, last_badge, worker_opt) = {
                         let g = bar_lock().lock();
                         (
                             g.fullscreen_lowered,
+                            g.cfg.auto_hide && g.auto_hidden && g.auto_hide_anim.is_none(),
                             g.radio.active_station.is_some(),
                             g.cfg.use_24h_clock,
                             g.cfg.show_clock_seconds,
@@ -3943,7 +4139,7 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                     let (t_str, d_str) = current_clock_strings(use_24h, show_secs);
                     let badge = notification_badge_status();
-                    if t_str != last_t || d_str != last_d || badge != last_badge {
+                    if !ah_idle && (t_str != last_t || d_str != last_d || badge != last_badge) {
                         invalidate_hwnd(hwnd);
                         if t_str != last_t || d_str != last_d {
                             invalidate_all_secondary_bars();
@@ -3951,6 +4147,227 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                     if let Some(worker) = worker_opt {
                         worker.send(SysCmd::RefreshBarStatus);
+                    }
+                }
+                TIMER_AUTOHIDE => {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_err() {
+                        return LRESULT(0);
+                    }
+                    let fly_open =
+                        is_any_flyout_visible() && !is_flyout_visible_kind(&FlyoutKind::AltTab);
+                    let menu_open = BAR_MENU_OPEN.load(Ordering::Acquire);
+                    let (action, bar_rc, pos) = {
+                        let mut g = bar_lock().lock();
+                        if !g.cfg.auto_hide || g.fullscreen_lowered {
+                            return LRESULT(0);
+                        }
+                        let mon = g.monitor_rect;
+                        let bar = g.bar_rect;
+                        let pos = g.cfg.position;
+                        let in_x = pt.x >= mon.left && pt.x <= mon.right;
+                        let at_edge = in_x
+                            && match pos {
+                                TaskbarPosition::Bottom => pt.y >= mon.bottom - 4,
+                                TaskbarPosition::Top => pt.y <= mon.top + 3,
+                            };
+                        let in_bar = pt.x >= bar.left
+                            && pt.x <= bar.right
+                            && pt.y >= bar.top
+                            && pt.y <= bar.bottom;
+                        let dragging = g.drag_pin_idx.is_some();
+                        if at_edge
+                            || fly_open
+                            || menu_open
+                            || dragging
+                            || ((!g.auto_hidden || g.auto_hide_anim.is_some()) && in_bar)
+                        {
+                            g.auto_hide_away_since = None;
+                            if g.auto_hidden || g.auto_hide_target > 0.0 {
+                                g.auto_hidden = false;
+                                g.auto_hide_target = 0.0;
+                                if g.cfg.smooth_animations {
+                                    let cur = g.auto_hide_progress;
+                                    g.auto_hide_anim = Some((Instant::now(), cur, 0.0));
+                                    (1u8, bar, pos) // animate show
+                                } else {
+                                    g.auto_hide_progress = 0.0;
+                                    g.auto_hide_anim = None;
+                                    (2u8, bar, pos) // snap show
+                                }
+                            } else {
+                                (0u8, bar, pos)
+                            }
+                        } else if !g.auto_hidden && g.auto_hide_target < 1.0 {
+                            let now = Instant::now();
+                            let since = g.auto_hide_away_since.get_or_insert(now);
+                            if now.saturating_duration_since(*since) >= Duration::from_millis(450) {
+                                g.auto_hidden = true;
+                                g.auto_hide_target = 1.0;
+                                g.auto_hide_away_since = None;
+                                if g.cfg.smooth_animations {
+                                    let cur = g.auto_hide_progress;
+                                    g.auto_hide_anim = Some((now, cur, 1.0));
+                                    (3u8, bar, pos) // animate hide
+                                } else {
+                                    g.auto_hide_progress = 1.0;
+                                    g.auto_hide_anim = None;
+                                    (4u8, bar, pos) // snap hide
+                                }
+                            } else {
+                                (0u8, bar, pos)
+                            }
+                        } else {
+                            (0u8, bar, pos)
+                        }
+                    };
+                    match action {
+                        1 => {
+                            let cur_p = bar_lock().lock().auto_hide_progress;
+                            let y = autohide_window_y(bar_rc, pos, cur_p);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                bar_rc.left,
+                                y,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                            );
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            let _ = SetTimer(hwnd, TIMER_AUTOHIDE_ANIM, 16, None);
+                            invalidate_hwnd(hwnd);
+                        }
+                        2 => {
+                            let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                bar_rc.left,
+                                bar_rc.top,
+                                (bar_rc.right - bar_rc.left).max(1),
+                                (bar_rc.bottom - bar_rc.top).max(1),
+                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            invalidate_hwnd(hwnd);
+                        }
+                        3 => {
+                            cancel_and_hide_tooltip(hwnd);
+                            let _ = SetTimer(hwnd, TIMER_AUTOHIDE_ANIM, 16, None);
+                        }
+                        4 => {
+                            let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
+                            cancel_and_hide_tooltip(hwnd);
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                        _ => {}
+                    }
+                }
+                TIMER_AUTOHIDE_ANIM => {
+                    let step = {
+                        let mut g = bar_lock().lock();
+                        if !g.cfg.auto_hide || g.fullscreen_lowered {
+                            g.auto_hide_anim = None;
+                            None
+                        } else if let Some((started, from, to)) = g.auto_hide_anim {
+                            let dur_ms = if to < from { 180.0 } else { 200.0 };
+                            let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+                            let t = (elapsed_ms / dur_ms).clamp(0.0, 1.0);
+                            let eased = 1.0 - (1.0 - t).powi(3);
+                            let p = from + (to - from) * eased;
+                            let done = t >= 1.0;
+                            g.auto_hide_progress = if done { to } else { p };
+                            if done {
+                                g.auto_hide_anim = None;
+                            }
+                            let y = autohide_window_y(g.bar_rect, g.cfg.position, g.auto_hide_progress);
+                            Some((g.bar_rect.left, y, done, to))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((bx, by, done, to)) = step {
+                        if done && to >= 1.0 {
+                            let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        } else {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                bx,
+                                by,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                            );
+                            if done {
+                                let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
+                                invalidate_hwnd(hwnd);
+                            }
+                        }
+                    } else {
+                        let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
+                    }
+                }
+                TIMER_PREVIEW_LEAVE => {
+                    if !is_hover_preview_visible() {
+                        let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
+                        let mut g = bar_lock().lock();
+                        g.preview_leave_since = None;
+                        g.hover_preview_anchor = None;
+                        return LRESULT(0);
+                    }
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_err() {
+                        return LRESULT(0);
+                    }
+                    let (keep, should_hide) = {
+                        let mut g = bar_lock().lock();
+                        let Some((ref anchor_key, anchor_x)) = g.hover_preview_anchor.clone() else {
+                            return LRESULT(0);
+                        };
+                        let in_fly_or_bridge = is_cursor_in_flyout_or_bridge(
+                            pt,
+                            anchor_x,
+                            g.bar_rect,
+                            g.cfg.position,
+                        );
+                        let in_bar = pt.x >= g.bar_rect.left
+                            && pt.x <= g.bar_rect.right
+                            && pt.y >= g.bar_rect.top
+                            && pt.y <= g.bar_rect.bottom;
+                        let on_same_btn = if in_bar {
+                            match g.hover {
+                                Some(BarHitTarget::AppItem(idx)) => g
+                                    .items
+                                    .get(idx)
+                                    .map(|it| &it.key == anchor_key)
+                                    .unwrap_or(false),
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if in_fly_or_bridge || on_same_btn {
+                            g.preview_leave_since = None;
+                            (true, false)
+                        } else {
+                            let now = Instant::now();
+                            let since = g.preview_leave_since.get_or_insert(now);
+                            if now.saturating_duration_since(*since) >= Duration::from_millis(260) {
+                                g.preview_leave_since = None;
+                                g.hover_preview_anchor = None;
+                                (false, true)
+                            } else {
+                                (false, false)
+                            }
+                        }
+                    };
+                    let _ = keep;
+                    if should_hide {
+                        let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
+                        hide_flyout();
                     }
                 }
                 TIMER_GUARDIAN => {
@@ -3973,7 +4390,14 @@ unsafe extern "system" fn bar_wnd_proc(
                         return LRESULT(0);
                     }
                     // Self-heal if the taskbar drifted from its configured edge (e.g. after sleep/display reset).
-                    if IsWindowVisible(hwnd).as_bool() {
+                    let skip_redock = {
+                        let g = bar_lock().lock();
+                        g.cfg.auto_hide
+                            && (g.auto_hidden
+                                || g.auto_hide_anim.is_some()
+                                || g.auto_hide_progress > 0.001)
+                    };
+                    if !skip_redock && IsWindowVisible(hwnd).as_bool() {
                         let (expected_bar, mon_rc, pos, height_dip, scale) = {
                             let g = bar_lock().lock();
                             (g.bar_rect, g.monitor_rect, g.cfg.position, g.cfg.height_px, g.scale)
@@ -4099,7 +4523,61 @@ unsafe extern "system" fn bar_wnd_proc(
                     cancel_and_hide_tooltip(hwnd);
                 }
             } else if hover_changed {
-                schedule_tooltip_for_hover(hwnd, new_hit);
+                if is_hover_preview_visible() {
+                    let switch_info = {
+                        let mut g = bar_lock().lock();
+                        match new_hit {
+                            BarHitTarget::AppItem(idx) => {
+                                if let (Some(item), Some(r)) =
+                                    (g.items.get(idx), g.layout.app_rects.get(idx))
+                                {
+                                    if !item.windows.is_empty() {
+                                        let key = item.key.clone();
+                                        let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                                        g.hover_preview_anchor = Some((key.clone(), ax));
+                                        g.preview_leave_since = None;
+                                        Some(Some((
+                                            key,
+                                            g.bar_rect,
+                                            ax,
+                                            g.cfg.position,
+                                            g.scale,
+                                            g.cfg.clone(),
+                                            g.palette,
+                                            g.items.clone(),
+                                        )))
+                                    } else {
+                                        g.hover_preview_anchor = None;
+                                        g.preview_leave_since = None;
+                                        Some(None)
+                                    }
+                                } else {
+                                    g.hover_preview_anchor = None;
+                                    g.preview_leave_since = None;
+                                    Some(None)
+                                }
+                            }
+                            _ => {
+                                g.hover_preview_anchor = None;
+                                g.preview_leave_since = None;
+                                Some(None)
+                            }
+                        }
+                    };
+                    match switch_info {
+                        Some(Some((key, bar_rc, ax, pos, scale, cfg, pal, items))) => {
+                            show_hover_preview(key, bar_rc, ax, pos, scale, cfg, pal, items);
+                        }
+                        Some(None) => {
+                            let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
+                            hide_flyout();
+                            schedule_tooltip_for_hover(hwnd, new_hit);
+                        }
+                        None => {}
+                    }
+                } else {
+                    schedule_tooltip_for_hover(hwnd, new_hit);
+                }
             }
 
             if hover_changed || drag_dirty {
@@ -4440,25 +4918,32 @@ unsafe extern "system" fn bar_wnd_proc(
                             activate_or_toggle_window(wh, true, was_active);
                             refresh_windows_and_repaint(hwnd);
                         } else {
-                            let ax = bar_lock()
-                                .lock()
-                                .layout
-                                .app_rects
-                                .get(idx)
-                                .map(|r| bar_rc.left + (r.x + r.w * 0.5).round() as i32)
-                                .unwrap_or(bar_rc.left + x.round() as i32);
-                            toggle_flyout(
-                                FlyoutKind::WindowGroup {
-                                    item_key: item.key.clone(),
-                                },
-                                bar_rc,
-                                ax,
-                                cfg.position,
-                                scale,
-                                cfg,
-                                pal,
-                                items,
-                            );
+                            if promote_hover_preview_to_sticky(&item.key) {
+                                let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
+                                let mut g = bar_lock().lock();
+                                g.preview_leave_since = None;
+                                g.hover_preview_anchor = None;
+                            } else {
+                                let ax = bar_lock()
+                                    .lock()
+                                    .layout
+                                    .app_rects
+                                    .get(idx)
+                                    .map(|r| bar_rc.left + (r.x + r.w * 0.5).round() as i32)
+                                    .unwrap_or(bar_rc.left + x.round() as i32);
+                                toggle_flyout(
+                                    FlyoutKind::WindowGroup {
+                                        item_key: item.key.clone(),
+                                    },
+                                    bar_rc,
+                                    ax,
+                                    cfg.position,
+                                    scale,
+                                    cfg,
+                                    pal,
+                                    items,
+                                );
+                            }
                         }
                     }
                 }
@@ -4508,6 +4993,31 @@ unsafe extern "system" fn bar_wnd_proc(
                 BarHitTarget::QuickSettings => {
                     handle_quick_settings_toggle_mute(hwnd);
                 }
+                BarHitTarget::MediaBody | BarHitTarget::MediaPlayPause => {
+                    let (is_radio, worker_opt) = {
+                        let mut g = bar_lock().lock();
+                        let (eff, is_r) = effective_media_status(&g.media, &g.radio);
+                        if is_r {
+                            let next = !(g.radio.is_playing
+                                || g.radio.is_buffering
+                                || g.radio.is_reconnecting);
+                            g.radio.is_playing = next;
+                            g.radio.is_buffering = next;
+                            g.radio.is_reconnecting = false;
+                        } else if eff.active {
+                            g.media.is_playing = !g.media.is_playing;
+                        }
+                        (is_r, g.worker.clone())
+                    };
+                    invalidate_hwnd(hwnd);
+                    if let Some(worker) = worker_opt {
+                        worker.send(if is_radio {
+                            SysCmd::RadioTogglePlayPause
+                        } else {
+                            SysCmd::MediaPlayPause
+                        });
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -4522,6 +5032,34 @@ unsafe extern "system" fn bar_wnd_proc(
             let hit = bar_lock().lock().layout.hit_test(pt.x as f32, pt.y as f32);
             if matches!(hit, BarHitTarget::QuickSettings) {
                 handle_quick_settings_volume_delta(hwnd, delta * 0.04);
+            } else if matches!(
+                hit,
+                BarHitTarget::MediaBody
+                    | BarHitTarget::MediaPlayPause
+                    | BarHitTarget::MediaPrev
+                    | BarHitTarget::MediaNext
+            ) {
+                let (radio_vol, worker_opt) = {
+                    let mut g = bar_lock().lock();
+                    if g.radio.active_station.is_some()
+                        && (g.radio.is_playing || g.radio.is_buffering)
+                    {
+                        let step = if delta > 0.0 { 5i32 } else { -5i32 };
+                        let next = (g.radio.volume_pct as i32 + step).clamp(0, 100) as u8;
+                        g.radio.volume_pct = next;
+                        (Some(next), g.worker.clone())
+                    } else {
+                        (None, None)
+                    }
+                };
+                if let Some(next_vol) = radio_vol {
+                    if let Some(worker) = worker_opt {
+                        worker.send(SysCmd::RadioSetVolume(next_vol));
+                    }
+                    invalidate_hwnd(hwnd);
+                } else {
+                    handle_quick_settings_volume_delta(hwnd, delta * 0.04);
+                }
             }
             LRESULT(0)
         }
@@ -4580,6 +5118,9 @@ unsafe extern "system" fn bar_wnd_proc(
             let _ = KillTimer(hwnd, TIMER_GUARDIAN);
             let _ = KillTimer(hwnd, TIMER_FULLSCREEN_CHECK);
             let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+            let _ = KillTimer(hwnd, TIMER_AUTOHIDE);
+            let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
+            let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
             PostQuitMessage(0);
             LRESULT(0)
         }

@@ -18,8 +18,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, ShowWindow, SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETWORKAREA,
-    SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    IsIconic, IsWindowVisible, IsZoomed, ShowWindow, SystemParametersInfoW, SPIF_SENDCHANGE,
+    SPI_SETWORKAREA, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 static NATIVE_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -341,6 +341,33 @@ impl AppBarRegistration {
             }
         }
     }
+
+    /// Restores the full monitor work area when auto-hide is enabled so maximized apps
+    /// can occupy the full screen height, while remembering the original work area to restore
+    /// when auto-hide is turned off or the taskbar exits.
+    pub fn release_workarea_for_autohide(&mut self, mon: MonitorRect) {
+        unsafe {
+            if self.registered {
+                let mut abd = APPBARDATA {
+                    cbSize: size_of::<APPBARDATA>() as u32,
+                    hWnd: self.hwnd,
+                    ..Default::default()
+                };
+                let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
+                self.registered = false;
+            }
+            self.record_original_workarea(mon.rc_monitor, mon.rc_work);
+            if !rect_eq(mon.rc_work, mon.rc_monitor) {
+                let mut full_work = mon.rc_monitor;
+                let _ = SystemParametersInfoW(
+                    SPI_SETWORKAREA,
+                    0,
+                    Some(&mut full_work as *mut _ as *mut c_void),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(SPIF_SENDCHANGE.0),
+                );
+            }
+        }
+    }
 }
 
 impl Drop for AppBarRegistration {
@@ -401,6 +428,13 @@ pub fn is_foreground_fullscreen_on_monitor(mon: RECT, own_pid: u32) -> bool {
             Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_APP)
         ) {
             return true;
+        }
+
+        // Ordinary maximized desktop windows (Chrome, VS Code, Explorer, Terminal) expand to cover
+        // the full monitor when taskbar auto-hide releases the work area; they must not trigger
+        // fullscreen-game hiding. Real borderless fullscreen / F11 / video clears WS_MAXIMIZE.
+        if IsZoomed(fg).as_bool() {
+            return false;
         }
 
         // Use DWM extended frame bounds to exclude Windows 11's invisible 7px shadow frame so

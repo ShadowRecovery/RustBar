@@ -334,6 +334,8 @@ dependencies = [
  "quicksearch",
  "rust-explorer",
  "rust-taskbar",
+ "serde",
+ "serde_json",
  "win-lite-core",
  "windows",
  "windows-core",

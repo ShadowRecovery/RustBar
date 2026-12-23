@@ -1,19 +1,51 @@
 //! Windows-only process RAM inspection, HKCU startup entries, and sibling binary helpers.
 
+use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use win_lite_core::guardian::{snapshot_processes, terminate_pid};
 use win_lite_core::win_util::to_wide;
+use win_lite_settings::state::RELEASES_PAGE_URL;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_SHOWNORMAL, WM_CLOSE};
+
+pub const WM_APP_UPDATE_CHECK: u32 = 0x8000 + 42;
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckResult {
+    pub tag: String,
+    pub html_url: String,
+    pub error: Option<String>,
+}
+
+struct WinHttpHandle(*mut c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -240,4 +272,200 @@ pub fn set_run_entry(value_name: &str, exe_name: &str, enable: bool) -> Result<(
         let _ = RegCloseKey(hkey);
     }
     Ok(())
+}
+
+/// Checks GitHub Releases API asynchronously using WinHTTP (6s timeouts) and posts a boxed
+/// `UpdateCheckResult` via `WM_APP_UPDATE_CHECK`.
+pub fn spawn_update_check(hwnd: HWND) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let res = fetch_latest_release_blocking();
+        let raw = Box::into_raw(Box::new(res));
+        unsafe {
+            if PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_UPDATE_CHECK,
+                WPARAM(0),
+                LPARAM(raw as isize),
+            )
+            .is_err()
+            {
+                drop(Box::from_raw(raw));
+            }
+        }
+    });
+}
+
+fn fetch_latest_release_blocking() -> UpdateCheckResult {
+    let err_res = |msg: String| UpdateCheckResult {
+        tag: String::new(),
+        html_url: RELEASES_PAGE_URL.to_string(),
+        error: Some(msg),
+    };
+
+    let ua = to_wide("Win-Lite-Settings/0.4.4");
+    let host = to_wide("api.github.com");
+    let verb = to_wide("GET");
+    let path = to_wide("/repos/Watchdogitsme/Win-lite/releases/latest");
+    let headers = to_wide("Accept: application/vnd.github+json\r\n");
+
+    let body = unsafe {
+        let session = WinHttpHandle(WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return err_res("Could not open WinHTTP session".to_string());
+        }
+        let _ = WinHttpSetTimeouts(session.0, 6_000, 6_000, 6_000, 6_000);
+
+        let conn = WinHttpHandle(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), 443, 0));
+        if conn.0.is_null() {
+            return err_res("Could not connect to api.github.com".to_string());
+        }
+
+        let req = WinHttpHandle(WinHttpOpenRequest(
+            conn.0,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if req.0.is_null() {
+            return err_res("Could not open HTTPS request".to_string());
+        }
+
+        let sent = WinHttpSendRequest(
+            req.0,
+            Some(&headers[..headers.len() - 1]),
+            None,
+            0,
+            0,
+            0,
+        );
+        if sent.is_err() || WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
+            return err_res("Update check request failed".to_string());
+        }
+
+        let mut bytes: Vec<u8> = Vec::with_capacity(4096);
+        loop {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(req.0, &mut avail).is_err() || avail == 0 {
+                break;
+            }
+            if bytes.len() > 256 * 1024 {
+                break;
+            }
+            let chunk_len = avail.min(16 * 1024) as usize;
+            let start = bytes.len();
+            bytes.resize(start + chunk_len, 0);
+            let mut read: u32 = 0;
+            if WinHttpReadData(
+                req.0,
+                bytes[start..].as_mut_ptr() as *mut c_void,
+                chunk_len as u32,
+                &mut read,
+            )
+            .is_err()
+            {
+                break;
+            }
+            bytes.truncate(start + read as usize);
+            if read == 0 {
+                break;
+            }
+        }
+        bytes
+    };
+
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return err_res("Invalid response from GitHub".to_string());
+    };
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tag.is_empty() {
+        return err_res("No published release found".to_string());
+    }
+    let html_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("https://github.com/"))
+        .unwrap_or(RELEASES_PAGE_URL)
+        .to_string();
+
+    UpdateCheckResult {
+        tag,
+        html_url,
+        error: None,
+    }
+}
+
+pub fn pick_backup_save_path(hwnd: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "Win-Lite Backup (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let def_ext = to_wide("json");
+    let title = to_wide("Export Win-Lite Backup");
+    let mut file_buf = [0u16; 1024];
+    let default_name = to_wide("win-lite-backup.json");
+    let copy_len = default_name.len().min(file_buf.len());
+    file_buf[..copy_len].copy_from_slice(&default_name[..copy_len]);
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    unsafe {
+        if GetSaveFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn pick_backup_open_path(hwnd: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "Win-Lite Backup (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide("Import Win-Lite Backup");
+    let mut file_buf = [0u16; 1024];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    unsafe {
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+        } else {
+            None
+        }
+    }
 }

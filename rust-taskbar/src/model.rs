@@ -276,6 +276,9 @@ pub struct WifiStatus {
     pub connected: bool,
     pub ssid: String,
     pub signal_quality: u8,
+    pub ethernet_connected: bool,
+    pub ethernet_primary: bool,
+    pub ethernet_name: String,
 }
 
 impl Default for WifiStatus {
@@ -286,6 +289,9 @@ impl Default for WifiStatus {
             connected: false,
             ssid: String::new(),
             signal_quality: 0,
+            ethernet_connected: false,
+            ethernet_primary: false,
+            ethernet_name: String::new(),
         }
     }
 }
@@ -295,6 +301,31 @@ pub struct AudioDeviceInfo {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+}
+
+/// Returns a Segoe Fluent Icons glyph matching an audio output device's friendly name.
+pub fn audio_device_glyph(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("headphone")
+        || lower.contains("headset")
+        || lower.contains("buds")
+        || lower.contains("airpods")
+        || lower.contains("airdopes")
+        || lower.contains("ear")
+        || lower.contains("rockerz")
+    {
+        "\u{E7F6}" // Headphones
+    } else if lower.contains("hdmi")
+        || lower.contains("monitor")
+        || lower.contains("display")
+        || lower.contains("tv")
+        || lower.contains("nvidia")
+        || lower.contains("amd high")
+    {
+        "\u{E7F4}" // Display / TV audio
+    } else {
+        "\u{E767}" // Speakers
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1191,6 +1222,16 @@ pub fn wifi_glyph(wifi: &WifiStatus) -> &'static str {
     }
 }
 
+/// Returns the taskbar network tray glyph: Ethernet when wired is active/primary,
+/// otherwise Wi-Fi signal bars or the disconnected globe.
+pub fn network_glyph(wifi: &WifiStatus) -> &'static str {
+    if wifi.ethernet_connected && (wifi.ethernet_primary || !wifi.connected) {
+        "\u{E839}" // Ethernet
+    } else {
+        wifi_glyph(wifi)
+    }
+}
+
 /// Returns a Segoe Fluent Icons glyph for audio volume/mute state.
 pub fn volume_glyph(audio: &AudioStatus) -> &'static str {
     if audio.muted || audio.volume_pct == 0 {
@@ -1387,6 +1428,7 @@ mod tests {
             connected: true,
             ssid: "Home".into(),
             signal_quality: 90,
+            ..WifiStatus::default()
         };
         assert_eq!(wifi_glyph(&wifi_strong), "\u{E701}");
         let wifi_med = WifiStatus {
@@ -1394,6 +1436,27 @@ mod tests {
             ..wifi_strong.clone()
         };
         assert_eq!(wifi_glyph(&wifi_med), "\u{E874}");
+
+        let eth_only = WifiStatus {
+            ethernet_connected: true,
+            ethernet_primary: true,
+            ethernet_name: "Ethernet".into(),
+            ..WifiStatus::default()
+        };
+        assert_eq!(network_glyph(&eth_only), "\u{E839}");
+        let eth_and_wifi_primary = WifiStatus {
+            ethernet_connected: true,
+            ethernet_primary: true,
+            ..wifi_strong.clone()
+        };
+        assert_eq!(network_glyph(&eth_and_wifi_primary), "\u{E839}");
+        let wifi_and_local_eth = WifiStatus {
+            ethernet_connected: true,
+            ethernet_primary: false,
+            ..wifi_strong.clone()
+        };
+        assert_eq!(network_glyph(&wifi_and_local_eth), "\u{E701}");
+        assert_eq!(network_glyph(&wifi_off), "\u{F384}");
 
         let desktop_ac = BatteryStatus::default();
         assert_eq!(battery_glyph(&desktop_ac), "\u{EA16}");
@@ -1786,5 +1849,14 @@ mod tests {
             .map(|n| n.ssid)
             .collect();
         assert_eq!(saved_blocked, vec!["Home", "Work", "OldCafe"]);
+    }
+
+    #[test]
+    fn selects_audio_output_device_glyphs() {
+        assert_eq!(audio_device_glyph("Headphones (Rockerz 370)"), "\u{E7F6}");
+        assert_eq!(audio_device_glyph("OnePlus Nord Buds 2"), "\u{E7F6}");
+        assert_eq!(audio_device_glyph("LG HDR 4K (NVIDIA High Definition Audio)"), "\u{E7F4}");
+        assert_eq!(audio_device_glyph("DELL Monitor (HDMI)"), "\u{E7F4}");
+        assert_eq!(audio_device_glyph("Speakers (Realtek(R) Audio)"), "\u{E767}");
     }
 }

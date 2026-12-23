@@ -189,6 +189,28 @@ pub fn is_secondary_app(entry: &IndexEntry) -> bool {
     )
 }
 
+/// Returns `true` if `entry` can be launched elevated with `ShellExecuteW("runas")`.
+pub fn can_run_as_admin(entry: &IndexEntry) -> bool {
+    match entry.kind {
+        EntryKind::App | EntryKind::File | EntryKind::Recent | EntryKind::Command => true,
+        EntryKind::Action => {
+            let t = entry.launch_target.trim().to_ascii_lowercase();
+            !t.is_empty()
+                && !t.starts_with("action:")
+                && !t.starts_with("ms-settings:")
+                && !t.starts_with("ms-screenclip:")
+        }
+        EntryKind::UwpApp => {
+            let t = entry.launch_target.to_ascii_lowercase();
+            t.contains("windowsterminal")
+                || t.contains("powershell")
+                || entry.name_lower.contains("terminal")
+                || entry.name_lower.contains("powershell")
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +246,36 @@ mod tests {
         ] {
             assert!(is_secondary_app(&e), "expected hidden: {}", e.name);
         }
+    }
+
+    #[test]
+    fn can_run_as_admin_covers_apps_commands_actions_and_terminal_uwp() {
+        let mk = |name: &str, target: &str, kind: EntryKind| IndexEntry::new(name, "", target, kind);
+
+        assert!(can_run_as_admin(&mk("Notepad", r"C:\Windows\notepad.exe", EntryKind::App)));
+        assert!(can_run_as_admin(&mk("script.ps1", r"C:\tmp\script.ps1", EntryKind::File)));
+        assert!(can_run_as_admin(&mk("ipconfig", "cmdk:ipconfig", EntryKind::Command)));
+        assert!(can_run_as_admin(&mk("Windows Terminal", "wt.exe", EntryKind::Action)));
+        assert!(can_run_as_admin(&mk("Services", "services.msc", EntryKind::Action)));
+        assert!(can_run_as_admin(&mk("Network Connections", "ncpa.cpl", EntryKind::Action)));
+        assert!(can_run_as_admin(&mk("Command Prompt", "cmd.exe", EntryKind::Action)));
+        assert!(can_run_as_admin(&mk("PowerShell", "powershell.exe", EntryKind::Action)));
+        assert!(can_run_as_admin(&mk(
+            "Terminal",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            EntryKind::UwpApp
+        )));
+        assert!(can_run_as_admin(&mk(
+            "PowerShell 7",
+            "Microsoft.PowerShell_8wekyb3d8bbwe!App",
+            EntryKind::UwpApp
+        )));
+
+        assert!(!can_run_as_admin(&mk("Display Settings", "ms-settings:display", EntryKind::Action)));
+        assert!(!can_run_as_admin(&mk("Snipping Tool", "ms-screenclip:", EntryKind::Action)));
+        assert!(!can_run_as_admin(&mk("Lock PC", "action:lock", EntryKind::Action)));
+        assert!(!can_run_as_admin(&mk("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", EntryKind::UwpApp)));
+        assert!(!can_run_as_admin(&mk("clip", "hello", EntryKind::Clipboard)));
+        assert!(!can_run_as_admin(&mk("calc", "42", EntryKind::Calc)));
     }
 }

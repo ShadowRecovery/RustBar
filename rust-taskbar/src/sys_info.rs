@@ -2,16 +2,17 @@ use crate::win_util::{expand_shell_icon_path, force_foreground, shell_open, to_w
 use parking_lot::Mutex;
 use rust_taskbar::model::{
     bt_category_from_cod, parse_bt_mac_from_instance_id, signal_bars_to_pct, AppAudioSession,
-    AudioStatus, BatteryStatus, BluetoothDeviceCategory, BluetoothDeviceEntry, DisplayTopology,
-    KeyboardLayoutInfo, PowerMode, SystemStatusSnapshot, WifiNetworkEntry, WifiStatus,
+    AudioDeviceInfo, AudioStatus, BatteryStatus, BluetoothDeviceCategory, BluetoothDeviceEntry,
+    DisplayTopology, KeyboardLayoutInfo, PowerMode, SystemStatusSnapshot, WifiNetworkEntry,
+    WifiStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::core::{Interface, GUID, PCSTR, PCWSTR, PWSTR};
+use windows::core::{Interface, IUnknown, GUID, HRESULT, PCSTR, PCWSTR, PWSTR};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
-use windows::Networking::Connectivity::NetworkInformation;
+use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Networking::NetworkOperators::{
     NetworkOperatorTetheringManager, TetheringOperationalState,
 };
@@ -21,6 +22,7 @@ use windows::Win32::Devices::Display::{
     SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL,
     SDC_TOPOLOGY_INTERNAL,
 };
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::{
     GetLocaleInfoW, LOCALE_SISO3166CTRYNAME, LOCALE_SISO639LANGNAME2,
@@ -51,7 +53,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -141,7 +143,6 @@ impl CachedAudioEndpoint {
         Self { endpoint: None }
     }
 
-    #[allow(dead_code)]
     pub fn invalidate(&mut self) {
         self.endpoint = None;
     }
@@ -324,6 +325,109 @@ fn query_pid_exe_stem(pid: u32) -> String {
         }
     }
     format!("App {pid}")
+}
+
+/// Lists active audio playback (render) output devices and marks the current default.
+pub fn list_audio_output_devices() -> Vec<AudioDeviceInfo> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()
+            .and_then(|d| d.GetId().ok())
+            .map(|p| pwstr_to_string_and_free(p))
+            .unwrap_or_default();
+        let Ok(coll) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return out;
+        };
+        let count = coll.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(dev) = coll.Item(i) else {
+                continue;
+            };
+            let Ok(raw_id) = dev.GetId() else {
+                continue;
+            };
+            let id = pwstr_to_string_and_free(raw_id);
+            if id.is_empty() {
+                continue;
+            }
+            let name = dev
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
+                .map(|pv| pv.to_string().trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Audio Output".to_string());
+            let is_default = !default_id.is_empty() && id.eq_ignore_ascii_case(&default_id);
+            out.push(AudioDeviceInfo {
+                id,
+                name,
+                is_default,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    out
+}
+
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+struct RawComGuard(*mut c_void);
+
+impl Drop for RawComGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let vtbl = *(self.0 as *const *const usize);
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(2));
+                let _ = release(self.0);
+            }
+        }
+    }
+}
+
+/// Switches the system default audio output device across Console, Multimedia, and
+/// Communications roles using the Windows `IPolicyConfig::SetDefaultEndpoint` COM interface.
+pub fn set_default_audio_output_device(device_id: &str) -> bool {
+    if device_id.trim().is_empty() {
+        return false;
+    }
+    let id_w = to_wide(device_id);
+    unsafe {
+        let Ok(unk): windows::core::Result<IUnknown> =
+            CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+        if unk.query(&IID_IPOLICY_CONFIG, &mut raw_ptr).is_err() || raw_ptr.is_null() {
+            return false;
+        }
+        let guard = RawComGuard(raw_ptr);
+        let vtbl = *(guard.0 as *const *const usize);
+        type SetDefaultEndpointFn = unsafe extern "system" fn(*mut c_void, PCWSTR, u32) -> HRESULT;
+        let set_default: SetDefaultEndpointFn = std::mem::transmute(*vtbl.add(13));
+        let r0 = set_default(guard.0, PCWSTR(id_w.as_ptr()), 0).is_ok(); // eConsole
+        let r1 = set_default(guard.0, PCWSTR(id_w.as_ptr()), 1).is_ok(); // eMultimedia
+        let _r2 = set_default(guard.0, PCWSTR(id_w.as_ptr()), 2).is_ok(); // eCommunications
+        r0 || r1
+    }
+}
+
+pub fn open_sound_settings() {
+    shell_open("ms-settings:sound", "");
 }
 
 /// Lists active per-application audio sessions on the default output device.
@@ -521,6 +625,12 @@ fn extract_winrt_wlan_profile(
     if !profile.IsWlanConnectionProfile().unwrap_or(false) {
         return None;
     }
+    let lvl = profile
+        .GetNetworkConnectivityLevel()
+        .unwrap_or(NetworkConnectivityLevel::None);
+    if lvl == NetworkConnectivityLevel::None {
+        return None;
+    }
     let ssid = profile
         .WlanConnectionProfileDetails()
         .ok()
@@ -541,6 +651,71 @@ fn extract_winrt_wlan_profile(
         .map(signal_bars_to_pct)
         .unwrap_or(75);
     Some((ssid, sig))
+}
+
+fn extract_winrt_ethernet_profile(
+    profile: &windows::Networking::Connectivity::ConnectionProfile,
+    from_internet_profile: bool,
+) -> Option<(String, bool)> {
+    if profile.IsWlanConnectionProfile().unwrap_or(false) {
+        return None;
+    }
+    let lvl = profile
+        .GetNetworkConnectivityLevel()
+        .unwrap_or(NetworkConnectivityLevel::None);
+    if lvl == NetworkConnectivityLevel::None {
+        return None;
+    }
+    let name = profile
+        .ProfileName()
+        .ok()
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Ethernet".to_string());
+    let iana = profile
+        .NetworkAdapter()
+        .ok()
+        .and_then(|a| a.IanaInterfaceType().ok())
+        .unwrap_or(0);
+    if from_internet_profile
+        || lvl == NetworkConnectivityLevel::InternetAccess
+        || lvl == NetworkConnectivityLevel::ConstrainedInternetAccess
+    {
+        return Some((name, true));
+    }
+    // Local-only wired Ethernet (ignore virtual Hyper-V/WSL/loopback adapters).
+    if iana == 6 {
+        let lower = name.to_ascii_lowercase();
+        if !lower.contains("vethernet") && !lower.contains("wsl") && !lower.contains("loopback") {
+            return Some((name, false));
+        }
+    }
+    None
+}
+
+fn query_winrt_ethernet() -> Option<(String, bool)> {
+    if let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() {
+        if let Some(res) = extract_winrt_ethernet_profile(&profile, true) {
+            return Some(res);
+        }
+    }
+    let mut local_fallback: Option<(String, bool)> = None;
+    if let Ok(profiles) = NetworkInformation::GetConnectionProfiles() {
+        let count = profiles.Size().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(p) = profiles.GetAt(i) {
+                if let Some((name, is_primary)) = extract_winrt_ethernet_profile(&p, false) {
+                    if is_primary {
+                        return Some((name, true));
+                    }
+                    if local_fallback.is_none() {
+                        local_fallback = Some((name, false));
+                    }
+                }
+            }
+        }
+    }
+    local_fallback
 }
 
 fn query_winrt_connected_wifi() -> Option<(String, u8)> {
@@ -632,6 +807,11 @@ pub fn query_wifi() -> WifiStatus {
                 status.signal_quality = sig;
             }
         }
+    }
+    if let Some((eth_name, is_primary)) = query_winrt_ethernet() {
+        status.ethernet_connected = true;
+        status.ethernet_primary = is_primary;
+        status.ethernet_name = eth_name;
     }
     status
 }
@@ -1734,6 +1914,14 @@ pub fn open_location_settings() {
 
 pub fn open_wifi_settings() {
     shell_open("ms-settings:network-wifi", "");
+}
+
+pub fn open_ethernet_settings() {
+    shell_open("ms-settings:network-ethernet", "");
+}
+
+pub fn open_native_available_networks() {
+    shell_open("ms-availablenetworks:", "");
 }
 
 pub fn open_bluetooth_settings() {

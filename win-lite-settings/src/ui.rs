@@ -1,8 +1,10 @@
 //! Standalone native Win32 + software Direct2D Settings UI for Win-Lite.
 
 use crate::sys::{
-    clear_quicksearch_cache, is_run_entry_enabled, launch_sibling_exe, open_path, query_suite_ram,
-    quit_quicksearch, reset_explorer_quick_access, restart_sibling_exe, set_run_entry, AppRamRow,
+    clear_quicksearch_cache, is_run_entry_enabled, launch_sibling_exe, open_path,
+    pick_backup_open_path, pick_backup_save_path, query_suite_ram, quit_quicksearch,
+    reset_explorer_quick_access, restart_sibling_exe, set_run_entry, shell_open,
+    spawn_update_check, AppRamRow, UpdateCheckResult, WM_APP_UPDATE_CHECK,
 };
 use parking_lot::Mutex;
 use rust_taskbar::config::{AppAlignment, TaskbarPosition};
@@ -20,10 +22,10 @@ use win_lite_core::win_util::{
 };
 use win_lite_settings::palette::SettingsPalette;
 use win_lite_settings::state::{
-    clamp_explorer_zoom, cycle_hotkey, cycle_tray_mode, step_custom_opacity, step_explorer_zoom,
-    step_quicksearch_depth, step_quicksearch_results, step_taskbar_height,
-    toggle_taskbar_alignment, toggle_taskbar_position, tray_mode_label, SettingsTab, SuiteSettings,
-    CUSTOM_ACCENT_SWATCHES, CUSTOM_BASE_SWATCHES,
+    clamp_explorer_zoom, cycle_hotkey, cycle_tray_mode, is_newer_version, step_custom_opacity,
+    step_explorer_zoom, step_quicksearch_depth, step_quicksearch_results, step_taskbar_height,
+    toggle_taskbar_alignment, toggle_taskbar_position, tray_mode_label, SettingsTab, SuiteBackup,
+    SuiteSettings, CUSTOM_ACCENT_SWATCHES, CUSTOM_BASE_SWATCHES, RELEASES_PAGE_URL, SUITE_VERSION,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -109,6 +111,7 @@ enum Action {
     ToggleTbSmoothAnim,
     ToggleTbTooltips,
     ToggleTbHideNative,
+    ToggleTbAutoHide,
     ToggleTbAutoHideFs,
     ToggleTbMultiMon,
     ToggleTbFreezeWidgets,
@@ -134,6 +137,10 @@ enum Action {
     LaunchTb,
     LaunchExplorer,
     OpenDataDir,
+    CheckUpdates,
+    OpenUpdateRelease,
+    ExportBackup,
+    ImportBackup,
 }
 
 #[derive(Clone)]
@@ -155,6 +162,8 @@ struct AppState {
     ram_rows: Vec<AppRamRow>,
     startup_qs: bool,
     startup_tb: bool,
+    update_checking: bool,
+    update_result: Option<(String, String, bool)>,
     status_note: String,
 }
 
@@ -234,6 +243,8 @@ pub fn run(initial_tab: SettingsTab) -> Result<(), String> {
         ram_rows,
         startup_qs,
         startup_tb,
+        update_checking: false,
+        update_result: None,
         status_note: String::new(),
     });
 
@@ -447,7 +458,7 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
             Action::CycleQsHotkey => {
                 s.settings.quicksearch.hotkey = cycle_hotkey(&s.settings.quicksearch.hotkey);
                 save_qs = true;
-                s.status_note = format!("Hotkey set to {} (restart QuickSearch to re-register)", s.settings.quicksearch.hotkey);
+                s.status_note = format!("Hotkey set to {} (applied live)", s.settings.quicksearch.hotkey);
             }
             Action::ToggleQsWinKey => {
                 s.settings.quicksearch.intercept_win_key = !s.settings.quicksearch.intercept_win_key;
@@ -549,6 +560,10 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
             }
             Action::ToggleTbHideNative => {
                 s.settings.taskbar.hide_native_taskbar = !s.settings.taskbar.hide_native_taskbar;
+                save_tb = true;
+            }
+            Action::ToggleTbAutoHide => {
+                s.settings.taskbar.auto_hide = !s.settings.taskbar.auto_hide;
                 save_tb = true;
             }
             Action::ToggleTbAutoHideFs => {
@@ -747,6 +762,93 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
                 }
                 return;
             }
+            Action::CheckUpdates => {
+                if s.update_checking {
+                    return;
+                }
+                s.update_checking = true;
+                s.status_note = "Checking GitHub Releases for updates...".to_string();
+                drop(guard);
+                spawn_update_check(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
+            Action::OpenUpdateRelease => {
+                let url = s
+                    .update_result
+                    .as_ref()
+                    .map(|(_, u, _)| u.clone())
+                    .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
+                drop(guard);
+                shell_open(hwnd, &url, None);
+                return;
+            }
+            Action::ExportBackup => {
+                drop(guard);
+                let Some(dest) = pick_backup_save_path(hwnd) else {
+                    return;
+                };
+                let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+                    if let Some(st) = STATE.lock().as_mut() {
+                        st.status_note = "LOCALAPPDATA is not set".to_string();
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                };
+                let backup = SuiteBackup::export_from_root(&local_appdata);
+                let note = match serde_json::to_string_pretty(&backup)
+                    .map_err(|e| e.to_string())
+                    .and_then(|json| std::fs::write(&dest, json).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => format!(
+                        "Exported {} settings files to {}",
+                        backup.files.len(),
+                        dest.file_name().and_then(|n| n.to_str()).unwrap_or("backup.json")
+                    ),
+                    Err(e) => format!("Backup export failed: {e}"),
+                };
+                if let Some(st) = STATE.lock().as_mut() {
+                    st.status_note = note;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
+            Action::ImportBackup => {
+                drop(guard);
+                let Some(src) = pick_backup_open_path(hwnd) else {
+                    return;
+                };
+                let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+                    if let Some(st) = STATE.lock().as_mut() {
+                        st.status_note = "LOCALAPPDATA is not set".to_string();
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                };
+                let imported = std::fs::read_to_string(&src)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| serde_json::from_str::<SuiteBackup>(&raw).map_err(|e| e.to_string()))
+                    .and_then(|bk| bk.import_to_root(&local_appdata));
+                match imported {
+                    Ok(count) => {
+                        let reloaded = SuiteSettings::load();
+                        if let Some(st) = STATE.lock().as_mut() {
+                            st.settings = reloaded;
+                            st.status_note = format!("Restored {count} settings files — synced live");
+                        }
+                        sync_window_theme(hwnd, None);
+                        theme_win::broadcast_theme_changed();
+                        theme_win::broadcast_config_changed();
+                    }
+                    Err(e) => {
+                        if let Some(st) = STATE.lock().as_mut() {
+                            st.status_note = format!("Backup import failed: {e}");
+                        }
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
         }
     }
 
@@ -938,6 +1040,27 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_UPDATE_CHECK => {
+            if lparam.0 != 0 {
+                let res = Box::from_raw(lparam.0 as *mut UpdateCheckResult);
+                if let Some(s) = STATE.lock().as_mut() {
+                    s.update_checking = false;
+                    if let Some(err) = res.error {
+                        s.status_note = format!("Update check: {err}");
+                    } else {
+                        let newer = is_newer_version(SUITE_VERSION, &res.tag);
+                        s.status_note = if newer {
+                            format!("Update available: {} (current v{SUITE_VERSION})", res.tag)
+                        } else {
+                            format!("Win-Lite is up to date (v{SUITE_VERSION}, latest {})", res.tag)
+                        };
+                        s.update_result = Some((res.tag, res.html_url, newer));
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
@@ -982,6 +1105,8 @@ struct Snap {
     ram_rows: Vec<AppRamRow>,
     startup_qs: bool,
     startup_tb: bool,
+    update_checking: bool,
+    update_result: Option<(String, String, bool)>,
     status_note: String,
 }
 
@@ -1203,6 +1328,8 @@ unsafe fn paint(hwnd: HWND) {
             ram_rows: s.ram_rows.clone(),
             startup_qs: s.startup_qs,
             startup_tb: s.startup_tb,
+            update_checking: s.update_checking,
+            update_result: s.update_result.clone(),
             status_note: s.status_note.clone(),
         }
     };
@@ -1884,7 +2011,7 @@ unsafe fn paint(hwnd: HWND) {
                         pal.rim_bot,
                     );
                     r.draw_text("Spotlight Hotkey", RectF::new(cx + pxf(16.0, scale), y + pxf(10.0, scale), cw - pxf(140.0, scale), pxf(20.0, scale)), pxf(13.0, scale), FontKind::Medium, Align::Left, pal.text, false);
-                    r.draw_text("Click to cycle Alt+Space / Ctrl+Space / Win+Q", RectF::new(cx + pxf(16.0, scale), y + pxf(30.0, scale), cw - pxf(140.0, scale), pxf(16.0, scale)), pxf(11.0, scale), FontKind::Regular, Align::Left, pal.muted, true);
+                    r.draw_text("Click to cycle Alt+Space / Ctrl+Space / Win+Q (applied live)", RectF::new(cx + pxf(16.0, scale), y + pxf(30.0, scale), cw - pxf(140.0, scale), pxf(16.0, scale)), pxf(11.0, scale), FontKind::Regular, Align::Left, pal.muted, true);
                     let pill = RectF::new(cx + cw - pxf(116.0, scale), y + pxf(14.0, scale), pxf(100.0, scale), pxf(28.0, scale));
                     r.fill_rounded_rect(pill, pxf(8.0, scale), pal.accent);
                     r.draw_text(&qs.hotkey, pill, pxf(12.0, scale), FontKind::SemiBold, Align::Center, pal.accent_text, false);
@@ -1957,6 +2084,7 @@ unsafe fn paint(hwnd: HWND) {
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Volume & Brightness OSD", "Show pill overlay when scrolling over Quick Settings", tb.enable_osd, clip_top, clip_bot, Action::ToggleTbOsd);
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Smooth animations", "Animate hover, focus indicators, flyouts & transitions", tb.smooth_animations, clip_top, clip_bot, Action::ToggleTbSmoothAnim);
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Hover tooltips", "Show tooltips when hovering taskbar buttons & tray icons", tb.show_tooltips, clip_top, clip_bot, Action::ToggleTbTooltips);
+                y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Auto-hide Taskbar", "Hide to screen edge; hover the edge to reveal (also in bar menu)", tb.auto_hide, clip_top, clip_bot, Action::ToggleTbAutoHide);
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Auto-Hide on Fullscreen", "Drop behind fullscreen games & videos", tb.auto_hide_on_fullscreen, clip_top, clip_bot, Action::ToggleTbAutoHideFs);
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Multi-Monitor", "Mirror taskbar onto secondary monitors", tb.multi_monitor, clip_top, clip_bot, Action::ToggleTbMultiMon);
                 y = draw_toggle_row(r, &mut hitboxes, snap.prev_hover, &pal, scale, cx, y, cw, "Replace native Task View", "Intercept Win+Tab keyboard shortcut (Taskbar button always active)", tb.replace_task_view, clip_top, clip_bot, Action::ToggleTbReplaceTaskView);
@@ -2046,7 +2174,40 @@ unsafe fn paint(hwnd: HWND) {
                 draw_action_button(r, &mut hitboxes, snap.prev_hover, &pal, scale, RectF::new(cx + bw + pxf(8.0, scale), y, bw, bh), "Launch Taskbar", false, clip_top, clip_bot, Action::LaunchTb);
                 draw_action_button(r, &mut hitboxes, snap.prev_hover, &pal, scale, RectF::new(cx + (bw + pxf(8.0, scale)) * 2.0, y, bw, bh), "Launch Explorer", false, clip_top, clip_bot, Action::LaunchExplorer);
                 draw_action_button(r, &mut hitboxes, snap.prev_hover, &pal, scale, RectF::new(cx + (bw + pxf(8.0, scale)) * 3.0, y, bw, bh), "Open Data Dir", false, clip_top, clip_bot, Action::OpenDataDir);
-                y += bh + pxf(12.0, scale);
+                y += bh + pxf(16.0, scale);
+
+                // Updates & Portable Backup card
+                let upd_rc = RectF::new(cx, y, cw, pxf(104.0, scale));
+                if y + upd_rc.h >= clip_top && y <= clip_bot {
+                    r.draw_liquid_glass_panel(upd_rc, pxf(12.0, scale), pal.card_top, pal.card_bot, pal.sheen_top, pal.rim_top, pal.rim_mid, pal.rim_bot);
+                    r.draw_text(&format!("Updates & Backup  ·  v{SUITE_VERSION}"), RectF::new(cx + pxf(16.0, scale), y + pxf(12.0, scale), cw - pxf(32.0, scale), pxf(20.0, scale)), pxf(13.5, scale), FontKind::SemiBold, Align::Left, pal.text, false);
+                    let upd_sub = if snap.update_checking {
+                        "Checking GitHub Releases...".to_string()
+                    } else if let Some((tag, _, true)) = &snap.update_result {
+                        format!("New release available: {tag}")
+                    } else if let Some((tag, _, false)) = &snap.update_result {
+                        format!("Up to date (latest: {tag})")
+                    } else {
+                        "Check GitHub Releases or export/import allowlisted Win-Lite configs".to_string()
+                    };
+                    let upd_col = match &snap.update_result {
+                        Some((_, _, true)) => pal.accent,
+                        _ => pal.muted,
+                    };
+                    r.draw_text(&upd_sub, RectF::new(cx + pxf(16.0, scale), y + pxf(34.0, scale), cw - pxf(32.0, scale), pxf(18.0, scale)), pxf(11.5, scale), FontKind::Regular, Align::Left, upd_col, true);
+                }
+                let ubw = (cw - pxf(48.0, scale)) / 3.0;
+                let ubh = pxf(34.0, scale);
+                let uby = y + pxf(58.0, scale);
+                if let Some((tag, _, true)) = &snap.update_result {
+                    draw_action_button(r, &mut hitboxes, snap.prev_hover, &pal, scale, RectF::new(cx + pxf(16.0, scale), uby, ubw, ubh), &format!("Open {tag}"), true, clip_top, clip_bot, Action::OpenUpdateRelease);
+                } else {
+                    let lbl = if snap.update_checking { "Checking..." } else { "Check for Updates" };
+                    draw_action_button(r, &mut hitboxes, snap.prev_hover, &pal, scale, RectF::new(cx + pxf(16.0, scale), uby, ubw, ubh), lbl, false, clip_top, clip_bot, Action::CheckUpdates);
+                }
+                draw_action_button(r, &mut hitboxes, snap.prev_hover, &pal, scale, RectF::new(cx + pxf(16.0, scale) + ubw + pxf(8.0, scale), uby, ubw, ubh), "Export Backup", false, clip_top, clip_bot, Action::ExportBackup);
+                draw_action_button(r, &mut hitboxes, snap.prev_hover, &pal, scale, RectF::new(cx + pxf(16.0, scale) + (ubw + pxf(8.0, scale)) * 2.0, uby, ubw, ubh), "Import Backup", false, clip_top, clip_bot, Action::ImportBackup);
+                y += upd_rc.h + pxf(12.0, scale);
             }
         }
 

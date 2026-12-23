@@ -4,10 +4,31 @@ use rust_explorer::window_state::{
     MIN_ZOOM,
 };
 use rust_taskbar::config::{AppAlignment, Config as TaskbarConfig, TaskbarPosition, TrayMode};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
 use win_lite_core::theme::{
     load_shared_theme_preset, reload_custom_theme, save_custom_theme, save_shared_theme_preset,
     CustomThemeConfig, ThemePreset,
 };
+
+pub const SUITE_VERSION: &str = "0.4.4";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/Watchdogitsme/Win-lite/releases/latest";
+
+/// Strict relative-path allowlist under `%LOCALAPPDATA%` for suite backup/restore.
+pub const BACKUP_ALLOWLIST: &[&str] = &[
+    "win-lite/theme.json",
+    "win-lite/custom_theme.json",
+    "quicksearch/config.toml",
+    "quicksearch/pinned.json",
+    "quicksearch/app_folders.json",
+    "quicksearch/clipboard_pins.json",
+    "rust-taskbar/config.toml",
+    "rust-taskbar/pinned.json",
+    "rust-taskbar/radio_favorites.json",
+    "rust-explorer/window_state.json",
+    "rust-explorer/quick_access.json",
+];
 
 pub const CUSTOM_BASE_SWATCHES: &[(&str, u32, bool)] = &[
     ("Midnight", 0x0E1320, false),
@@ -247,6 +268,69 @@ pub fn step_custom_opacity(current: u8, delta: i32) -> u8 {
     (current as i32 + delta * 5).clamp(10, 100) as u8
 }
 
+/// Parses a `vX.Y.Z` or `X.Y.Z[-pre]` tag into `(major, minor, patch)`.
+pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns `true` when `latest_tag` represents a strictly newer semver than `current`.
+pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest_tag)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+/// Portable JSON backup containing only allowlisted Win-Lite config and theme files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuiteBackup {
+    pub version: u32,
+    pub suite_version: String,
+    pub files: BTreeMap<String, String>,
+}
+
+impl SuiteBackup {
+    pub fn export_from_root(local_appdata: &Path) -> Self {
+        let mut files = BTreeMap::new();
+        for &rel in BACKUP_ALLOWLIST {
+            let full = local_appdata.join(rel);
+            if let Ok(contents) = std::fs::read_to_string(&full) {
+                files.insert(rel.to_string(), contents);
+            }
+        }
+        Self {
+            version: 1,
+            suite_version: SUITE_VERSION.to_string(),
+            files,
+        }
+    }
+
+    pub fn import_to_root(&self, local_appdata: &Path) -> Result<usize, String> {
+        let mut written = 0usize;
+        for (rel, contents) in &self.files {
+            let normalized = rel.replace('\\', "/");
+            if !BACKUP_ALLOWLIST.contains(&normalized.as_str()) || normalized.contains("..") {
+                continue;
+            }
+            let full = local_appdata.join(&normalized);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&full, contents)
+                .map_err(|e| format!("Failed writing {normalized}: {e}"))?;
+            written += 1;
+        }
+        Ok(written)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +407,58 @@ mod tests {
         assert_eq!(tray_mode_label(TrayMode::Hybrid), "Hybrid");
         assert_eq!(tray_mode_label(TrayMode::NativeOverflow), "Native Overflow");
         assert_eq!(tray_mode_label(TrayMode::Server), "Standalone Server");
+    }
+
+    #[test]
+    fn semver_comparison_handles_tags_and_prereleases() {
+        assert!(is_newer_version("0.4.3", "v0.4.4"));
+        assert!(is_newer_version("0.4.3", "v0.5.0"));
+        assert!(is_newer_version("0.4.3", "1.0.0"));
+        assert!(!is_newer_version("0.4.4", "v0.4.4"));
+        assert!(!is_newer_version("0.4.4", "v0.4.3"));
+        assert!(!is_newer_version("0.4.4", "v0.4.4-rc1"));
+        assert!(!is_newer_version("0.4.4", "invalid"));
+    }
+
+    #[test]
+    fn suite_backup_roundtrips_and_enforces_allowlist() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let src = std::env::temp_dir().join(format!("wl_bk_src_{stamp}"));
+        let dst = std::env::temp_dir().join(format!("wl_bk_dst_{stamp}"));
+
+        std::fs::create_dir_all(src.join("quicksearch")).unwrap();
+        std::fs::create_dir_all(src.join("rust-taskbar")).unwrap();
+        std::fs::write(src.join("quicksearch/config.toml"), "hotkey = \"Alt+Space\"\n").unwrap();
+        std::fs::write(src.join("rust-taskbar/config.toml"), "auto_hide = true\n").unwrap();
+        std::fs::write(src.join("secret.txt"), "must not export").unwrap();
+
+        let mut backup = SuiteBackup::export_from_root(&src);
+        assert_eq!(backup.files.len(), 2);
+        assert!(!backup.files.contains_key("secret.txt"));
+
+        // Inject a malicious path; import must ignore it
+        backup
+            .files
+            .insert("../escape.txt".to_string(), "nope".to_string());
+        backup
+            .files
+            .insert("win-lite/evil.json".to_string(), "nope".to_string());
+
+        let json = serde_json::to_string_pretty(&backup).unwrap();
+        let decoded: SuiteBackup = serde_json::from_str(&json).unwrap();
+        let count = decoded.import_to_root(&dst).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("quicksearch/config.toml")).unwrap(),
+            "hotkey = \"Alt+Space\"\n"
+        );
+        assert!(!dst.join("win-lite/evil.json").exists());
+        assert!(!dst.parent().unwrap().join("escape.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
     }
 }

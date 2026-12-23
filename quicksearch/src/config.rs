@@ -131,6 +131,10 @@ impl Config {
         Self::data_dir().join("app_folders.json")
     }
 
+    pub fn clipboard_pins_path() -> PathBuf {
+        Self::data_dir().join("clipboard_pins.json")
+    }
+
     pub fn index_cache_path() -> PathBuf {
         Self::data_dir().join("index_cache.json")
     }
@@ -361,6 +365,23 @@ pub fn save_app_folders(folders: &[AppFolder]) {
     let _ = fs::create_dir_all(&dir);
     if let Ok(json) = serde_json::to_string_pretty(folders) {
         let _ = fs::write(Config::app_folders_path(), json);
+    }
+}
+
+/// Loads persisted pinned clipboard entries.
+pub fn load_clipboard_pins() -> Vec<String> {
+    fs::read_to_string(Config::clipboard_pins_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persists pinned clipboard entries to disk.
+pub fn save_clipboard_pins(pins: &[String]) {
+    let dir = Config::data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(json) = serde_json::to_string_pretty(pins) {
+        let _ = fs::write(Config::clipboard_pins_path(), json);
     }
 }
 
@@ -705,6 +726,129 @@ impl RecentlyInstalledStore {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartMenuAlign {
+    Center,
+    Left,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartMenuEdge {
+    Bottom,
+    Top,
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskbarAnchorToml {
+    alignment: Option<String>,
+    position: Option<String>,
+    height_px: Option<i32>,
+}
+
+/// Parses `alignment`, `position`, and `height_px` fields from `rust-taskbar/config.toml`.
+pub fn parse_taskbar_anchor_toml(
+    raw: &str,
+) -> (Option<StartMenuAlign>, Option<StartMenuEdge>, Option<i32>) {
+    let Ok(parsed) = toml::from_str::<TaskbarAnchorToml>(raw) else {
+        return (None, None, None);
+    };
+    let align = parsed.alignment.as_deref().and_then(|s| {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(StartMenuAlign::Left),
+            "center" => Some(StartMenuAlign::Center),
+            _ => None,
+        }
+    });
+    let edge = parsed.position.as_deref().and_then(|s| {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top" => Some(StartMenuEdge::Top),
+            "bottom" => Some(StartMenuEdge::Bottom),
+            _ => None,
+        }
+    });
+    let height_px = parsed.height_px.map(|h| h.clamp(24, 120));
+    (align, edge, height_px)
+}
+
+/// Path to `rust-taskbar`'s `config.toml` under `%LocalAppData%\rust-taskbar`.
+pub fn taskbar_config_path() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("rust-taskbar").join("config.toml");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("rust-taskbar")
+            .join("config.toml");
+    }
+    std::env::temp_dir().join("rust-taskbar").join("config.toml")
+}
+
+/// Computes the screen-space `(x, y, w, h)` rect for the Start Menu panel inside the safe
+/// work area `[work_left..work_right, work_top..work_bottom]`, clamping height so it never
+/// overlaps a top- or bottom-docked taskbar.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_start_menu_rect(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    desired_w: i32,
+    desired_h: i32,
+    min_h: i32,
+    margin: i32,
+    align: StartMenuAlign,
+    edge: StartMenuEdge,
+) -> (i32, i32, i32, i32) {
+    let total_w = (work_right - work_left).max(1);
+    let total_h = (work_bottom - work_top).max(1);
+    let max_w = (total_w - margin * 2).max(320.min(total_w));
+    let w = desired_w.min(max_w);
+    let avail_h = (total_h - margin * 2).max(min_h.min(total_h));
+    let h = desired_h.min(avail_h);
+
+    let max_x = (work_right - w - margin).max(work_left);
+    let x = match align {
+        StartMenuAlign::Left => (work_left + margin).min(max_x),
+        StartMenuAlign::Center => {
+            (work_left + (total_w - w) / 2).clamp((work_left + margin).min(max_x), max_x)
+        }
+    };
+    let y = match edge {
+        StartMenuEdge::Top => (work_top + margin).max(work_top),
+        StartMenuEdge::Bottom => (work_bottom - h - margin).max(work_top + margin),
+    };
+    (x, y, w, h)
+}
+
+/// Computes the screen-space `(x, y)` origin for the Start Menu panel inside `work`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_start_menu_anchor(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    win_w: i32,
+    win_h: i32,
+    margin: i32,
+    align: StartMenuAlign,
+    edge: StartMenuEdge,
+) -> (i32, i32) {
+    let (x, y, _, _) = compute_start_menu_rect(
+        work_left,
+        work_top,
+        work_right,
+        work_bottom,
+        win_w,
+        win_h,
+        win_h,
+        margin,
+        align,
+        edge,
+    );
+    (x, y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,5 +1016,48 @@ mod tests {
         assert!(delete_app_folder(&mut folders, &f1));
         assert!(!delete_app_folder(&mut folders, "nonexistent"));
         assert_eq!(folders.len(), 1);
+    }
+
+    #[test]
+    fn taskbar_anchor_parsing_and_positioning_work() {
+        assert_eq!(
+            parse_taskbar_anchor_toml("alignment = \"left\"\nposition = \"top\"\nheight_px = 48\n"),
+            (Some(StartMenuAlign::Left), Some(StartMenuEdge::Top), Some(48))
+        );
+        assert_eq!(
+            parse_taskbar_anchor_toml("alignment = \"Center\"\nposition = \"bottom\"\nheight_px = 500\n"),
+            (Some(StartMenuAlign::Center), Some(StartMenuEdge::Bottom), Some(120))
+        );
+        assert_eq!(parse_taskbar_anchor_toml(""), (None, None, None));
+        assert_eq!(parse_taskbar_anchor_toml("= invalid ="), (None, None, None));
+
+        // 1920x1032 work area, 660x740 panel, 12px margin
+        assert_eq!(
+            compute_start_menu_rect(0, 0, 1920, 1032, 660, 740, 360, 12, StartMenuAlign::Left, StartMenuEdge::Bottom),
+            (12, 280, 660, 740)
+        );
+        assert_eq!(
+            compute_start_menu_rect(0, 0, 1920, 1032, 660, 740, 360, 12, StartMenuAlign::Center, StartMenuEdge::Bottom),
+            (630, 280, 660, 740)
+        );
+        assert_eq!(
+            compute_start_menu_rect(0, 48, 1920, 1080, 660, 740, 360, 12, StartMenuAlign::Left, StartMenuEdge::Top),
+            (12, 60, 660, 740)
+        );
+        assert_eq!(
+            compute_start_menu_rect(0, 48, 1920, 1080, 660, 740, 360, 12, StartMenuAlign::Center, StartMenuEdge::Top),
+            (630, 60, 660, 740)
+        );
+        // Top taskbar on shorter screen (1440x900 with 65px top bar, 870px desired panel height)
+        // must never push y above work_top + margin and must clamp height to fit safely.
+        assert_eq!(
+            compute_start_menu_rect(0, 65, 1440, 900, 664, 870, 360, 12, StartMenuAlign::Center, StartMenuEdge::Top),
+            (388, 77, 664, 811)
+        );
+        // Small monitor clamping
+        assert_eq!(
+            compute_start_menu_rect(0, 0, 640, 480, 660, 740, 360, 12, StartMenuAlign::Left, StartMenuEdge::Bottom),
+            (12, 12, 616, 456)
+        );
     }
 }

@@ -4,21 +4,22 @@ use crate::indexer;
 use crate::win_util::{
     apply_acrylic_glass, apply_window_shape, copy_to_clipboard, ensure_persistent_settings,
     force_foreground, format_pwstr_buffer, is_startup_enabled, launch_entry_async,
-    load_embedded_app_icon, module_handle, parse_hotkey, paste_from_clipboard, query_memory_status,
-    run_power_action, set_startup_enabled, shell_execute, to_wide, trim_working_set,
-    AsyncIconStore, IconPixels, WindowShape,
+    launch_entry_elevated_async, load_embedded_app_icon, module_handle, parse_hotkey,
+    paste_from_clipboard, query_memory_status, run_power_action, set_startup_enabled,
+    shell_execute, to_wide, trim_working_set, AsyncIconStore, IconPixels, WindowShape,
 };
 use parking_lot::Mutex;
 use quicksearch::cache::save_default_cache;
 use quicksearch::cache::win::RootWatcherGroup;
 use quicksearch::clipboard::{win as clip_win, ClipboardHistory};
 use quicksearch::config::{
-    add_app_to_folder, create_app_folder, current_unix_secs, delete_app_folder, folder_of_app,
-    load_app_folders, load_pinned, move_pin_to_front, pin_matches, remove_app_from_folder,
-    remove_pin, rename_app_folder, reorder_pins, save_app_folders, save_mru, save_pinned,
-    AppFolder, Config, RecentlyInstalledStore,
+    add_app_to_folder, compute_start_menu_rect, create_app_folder, current_unix_secs,
+    delete_app_folder, folder_of_app, load_app_folders, load_clipboard_pins, load_pinned,
+    move_pin_to_front, parse_taskbar_anchor_toml, pin_matches, remove_app_from_folder, remove_pin,
+    rename_app_folder, reorder_pins, save_app_folders, save_clipboard_pins, save_mru, save_pinned,
+    taskbar_config_path, AppFolder, Config, RecentlyInstalledStore, StartMenuAlign, StartMenuEdge,
 };
-use quicksearch::model::{is_secondary_app, EntryKind, IndexEntry, SearchResult};
+use quicksearch::model::{can_run_as_admin, is_secondary_app, EntryKind, IndexEntry, SearchResult};
 use quicksearch::palette::{
     parse_palette_mode, query_commands, query_settings, query_windows, win as palette_win,
     PaletteMode, WindowInfo,
@@ -39,8 +40,8 @@ use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, ValidateRect, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ValidateRect,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -50,7 +51,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
     VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN,
-    VK_TAB, VK_UP,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
@@ -125,10 +126,15 @@ const CTX_PIN_TOGGLE: usize = 4003;
 const CTX_COPY_PATH: usize = 4004;
 const CTX_MOVE_FRONT: usize = 4005;
 const CTX_CLEAR_RECENTLY_INSTALLED: usize = 4006;
+const CTX_RUN_AS_ADMIN: usize = 4007;
 const CTX_FOLDER_NEW: usize = 4010;
 const CTX_FOLDER_REMOVE_APP: usize = 4011;
 const CTX_FOLDER_RENAME: usize = 4012;
 const CTX_FOLDER_DELETE: usize = 4013;
+const CTX_CLIP_PASTE: usize = 4020;
+const CTX_CLIP_COPY: usize = 4021;
+const CTX_CLIP_PIN_TOGGLE: usize = 4022;
+const CTX_CLIP_DELETE: usize = 4023;
 const CTX_FOLDER_MOVE_BASE: usize = 4100;
 
 const PANEL_W: i32 = 664;
@@ -218,6 +224,7 @@ enum HitAction {
     LaunchEntry(IndexEntry),
     SelectSearchRow(usize),
     PreviewOpen,
+    PreviewRunAsAdmin,
     PreviewOpenFolder,
     PreviewCopyPath,
     PreviewPinToggle,
@@ -507,6 +514,7 @@ pub fn run_gui(
 
         let _ = clip_win::register_clipboard_listener(hwnd);
         let mut initial_clipboard = ClipboardHistory::default();
+        initial_clipboard.load_pinned_texts(load_clipboard_pins());
         if let Some(clip_txt) = paste_from_clipboard(hwnd) {
             initial_clipboard.push(clip_txt, current_unix_secs());
         }
@@ -1019,20 +1027,137 @@ fn maybe_refresh_open_windows_unlocked(hwnd: HWND) {
     }
 }
 
-unsafe fn anchor_above_taskbar(win_w: i32, win_h: i32, scale: f32) -> (i32, i32) {
+fn read_windows_taskbar_alignment() -> Option<StartMenuAlign> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    };
+    let subkey_w = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+    let val_w = to_wide("TaskbarAl");
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut ty = REG_DWORD;
+        let mut data: u32 = 0;
+        let mut sz: u32 = size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut sz),
+        )
+        .is_ok()
+            && ty == REG_DWORD
+            && sz == size_of::<u32>() as u32;
+        let _ = RegCloseKey(hkey);
+        if !ok {
+            return None;
+        }
+        match data {
+            0 => Some(StartMenuAlign::Left),
+            1 => Some(StartMenuAlign::Center),
+            _ => None,
+        }
+    }
+}
+
+fn resolve_start_menu_anchor() -> (StartMenuAlign, StartMenuEdge, i32) {
+    let (cfg_align, cfg_edge, cfg_h) = std::fs::read_to_string(taskbar_config_path())
+        .map(|raw| parse_taskbar_anchor_toml(&raw))
+        .unwrap_or((None, None, None));
+    let align = cfg_align
+        .or_else(read_windows_taskbar_alignment)
+        .unwrap_or(StartMenuAlign::Center);
+    let edge = cfg_edge.unwrap_or(StartMenuEdge::Bottom);
+    let bar_h_dip = cfg_h.unwrap_or(48);
+    (align, edge, bar_h_dip)
+}
+
+unsafe fn find_visible_taskbar_on_monitor(monitor: HMONITOR) -> Option<RECT> {
+    for cls in ["RustTaskbarClass", "RustTaskbarSecondaryClass"] {
+        let cls_w = to_wide(cls);
+        let mut prev = HWND::default();
+        for _ in 0..16 {
+            match FindWindowExW(None, prev, PCWSTR(cls_w.as_ptr()), PCWSTR::null()) {
+                Ok(h) if !h.0.is_null() => {
+                    prev = h;
+                    if !IsWindowVisible(h).as_bool() {
+                        continue;
+                    }
+                    if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != monitor {
+                        continue;
+                    }
+                    let mut rc = RECT::default();
+                    if GetWindowRect(h, &mut rc).is_ok()
+                        && rc.right > rc.left
+                        && rc.bottom > rc.top
+                    {
+                        return Some(rc);
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
+unsafe fn anchor_above_taskbar(win_w: i32, win_h: i32, scale: f32) -> (i32, i32, i32, i32) {
     let mut pt = POINT { x: 0, y: 0 };
     let _ = GetCursorPos(&mut pt);
     let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+        let mon = mi.rcMonitor;
         let work = mi.rcWork;
-        let mw = work.right - work.left;
-        let x = work.left + (mw - win_w) / 2;
-        let y = (work.bottom - win_h - px(12, scale)).max(work.top + px(12, scale));
-        return (x, y);
+        let (align, mut edge, bar_h_dip) = resolve_start_menu_anchor();
+        let mut safe_top = work.top;
+        let mut safe_bottom = work.bottom;
+
+        if let Some(tb_rc) = find_visible_taskbar_on_monitor(monitor) {
+            let mon_mid = (mon.top + mon.bottom) / 2;
+            if tb_rc.bottom <= mon_mid {
+                edge = StartMenuEdge::Top;
+                safe_top = safe_top.max(tb_rc.bottom);
+            } else if tb_rc.top >= mon_mid {
+                edge = StartMenuEdge::Bottom;
+                safe_bottom = safe_bottom.min(tb_rc.top);
+            }
+        } else {
+            let fallback_bar_h = px(bar_h_dip, scale);
+            if edge == StartMenuEdge::Top && safe_top <= mon.top {
+                safe_top = mon.top + fallback_bar_h;
+            } else if edge == StartMenuEdge::Bottom && safe_bottom >= mon.bottom {
+                safe_bottom = mon.bottom - fallback_bar_h;
+            }
+        }
+
+        return compute_start_menu_rect(
+            work.left,
+            safe_top,
+            work.right,
+            safe_bottom,
+            win_w,
+            win_h,
+            px(360, scale),
+            px(12, scale),
+            align,
+            edge,
+        );
     }
-    (260, 120)
+    (260, 120, win_w, win_h)
 }
 
 fn spotlight_logical_height(query_empty: bool, result_count: usize) -> i32 {
@@ -1153,9 +1278,9 @@ fn show_panel_unlocked(mode: PanelMode, preserve_scope: bool, from_start: bool) 
         }
         (w, h, x, y)
     } else {
-        let w = px(PANEL_W, scale);
-        let h = px(PANEL_H, scale);
-        let (x, y) = unsafe { anchor_above_taskbar(w, h, scale) };
+        let desired_w = px(PANEL_W, scale);
+        let desired_h = px(PANEL_H, scale);
+        let (x, y, w, h) = unsafe { anchor_above_taskbar(desired_w, desired_h, scale) };
         let mut guard = APP_STATE.lock();
         if let Some(state) = guard.as_mut() {
             state.spotlight_anchor = None;
@@ -1236,6 +1361,10 @@ fn ctrl_down() -> bool {
     unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
 }
 
+fn shift_down() -> bool {
+    unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
+}
+
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
@@ -1266,6 +1395,31 @@ fn launch_and_hide_unlocked(entry: &IndexEntry, open_containing_folder: bool) {
     };
     hide_panel_unlocked();
     launch_entry_async(hwnd, entry.clone(), open_containing_folder, custom_explorer);
+}
+
+fn launch_entry_elevated_and_hide_unlocked(entry: &IndexEntry) {
+    let hwnd = {
+        let mut guard = APP_STATE.lock();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if !entry.mru_key.is_empty()
+            && !matches!(
+                entry.kind,
+                EntryKind::Calc | EntryKind::Window | EntryKind::Clipboard
+            )
+        {
+            let snapshot = {
+                let mut idx = state.index.lock();
+                idx.record_launch(&entry.mru_key);
+                idx.mru_snapshot()
+            };
+            std::thread::spawn(move || save_mru(&snapshot));
+        }
+        state.hwnd()
+    };
+    hide_panel_unlocked();
+    launch_entry_elevated_async(hwnd, entry.clone());
 }
 
 fn is_pinned(pinned_names: &[String], name: &str) -> bool {
@@ -1954,12 +2108,15 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let is_ctrl = ctrl_down();
+            let is_shift = shift_down();
             let scale = dpi_scale(hwnd);
             let mut should_hide = false;
             let mut should_repaint = false;
             let mut sync_spotlight = false;
             let mut launch_target: Option<IndexEntry> = None;
+            let mut launch_elevated = false;
             let mut copy_target: Option<String> = None;
+            let mut save_clip_pins: Option<Vec<String>> = None;
             let mut pasted_text: Option<String> = None;
 
             if is_ctrl && vk == b'V' as u16 {
@@ -2011,8 +2168,13 @@ unsafe extern "system" fn wnd_proc(
                         }
                         x if x == VK_RETURN.0 => {
                             if is_search_like(state.mode) {
-                                launch_target =
-                                    state.results.get(state.selected_idx).map(|r| r.entry.clone());
+                                if let Some(entry) =
+                                    state.results.get(state.selected_idx).map(|r| r.entry.clone())
+                                {
+                                    launch_elevated =
+                                        is_ctrl && is_shift && can_run_as_admin(&entry);
+                                    launch_target = Some(entry);
+                                }
                             }
                         }
                         x if x == VK_TAB.0 => {
@@ -2046,7 +2208,25 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                         x if x == VK_UP.0 || (is_ctrl && x == b'P' as u16) => {
-                            if is_search_like(state.mode) && !state.results.is_empty() {
+                            if is_ctrl
+                                && x == b'P' as u16
+                                && is_search_like(state.mode)
+                                && state
+                                    .results
+                                    .get(state.selected_idx)
+                                    .map(|r| r.entry.kind == EntryKind::Clipboard)
+                                    .unwrap_or(false)
+                            {
+                                let target = state.results[state.selected_idx]
+                                    .entry
+                                    .launch_target
+                                    .clone();
+                                if state.clipboard.toggle_pin(&target).is_some() {
+                                    save_clip_pins = Some(state.clipboard.pinned_texts());
+                                    refresh_search_results(state);
+                                    should_repaint = true;
+                                }
+                            } else if is_search_like(state.mode) && !state.results.is_empty() {
                                 state.selected_idx = if state.selected_idx == 0 {
                                     state.results.len() - 1
                                 } else {
@@ -2077,8 +2257,24 @@ unsafe extern "system" fn wnd_proc(
                             should_repaint = true;
                         }
                         x if x == VK_DELETE.0 && is_search_like(state.mode) => {
+                            let selected_clip = state
+                                .results
+                                .get(state.selected_idx)
+                                .filter(|r| r.entry.kind == EntryKind::Clipboard)
+                                .map(|r| r.entry.launch_target.clone());
                             let total = state.query.chars().count();
-                            if state.cursor_chars < total {
+                            let in_clip_mode =
+                                matches!(parse_palette_mode(&state.query), Some(PaletteMode::Clipboard(_)));
+                            if let (Some(clip_text), true) =
+                                (selected_clip, in_clip_mode && state.cursor_chars == total)
+                            {
+                                if state.clipboard.remove(&clip_text) {
+                                    save_clip_pins = Some(state.clipboard.pinned_texts());
+                                    refresh_search_results(state);
+                                    sync_spotlight = state.mode == PanelMode::Spotlight;
+                                    should_repaint = true;
+                                }
+                            } else if state.cursor_chars < total {
                                 let start = char_to_byte_idx(&state.query, state.cursor_chars);
                                 let end = char_to_byte_idx(&state.query, state.cursor_chars + 1);
                                 state.query.replace_range(start..end, "");
@@ -2150,8 +2346,15 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
 
+            if let Some(pins) = save_clip_pins {
+                std::thread::spawn(move || save_clipboard_pins(&pins));
+            }
             if let Some(entry) = launch_target {
-                launch_and_hide_unlocked(&entry, is_ctrl);
+                if launch_elevated {
+                    launch_entry_elevated_and_hide_unlocked(&entry);
+                } else {
+                    launch_and_hide_unlocked(&entry, is_ctrl);
+                }
             } else if let Some(txt) = copy_target {
                 copy_to_clipboard(hwnd, &txt);
                 hide_panel_unlocked();
@@ -2475,6 +2678,7 @@ unsafe extern "system" fn wnd_proc(
             let mut should_hide = false;
             let mut set_cap = false;
             let mut launch_item: Option<(IndexEntry, bool)> = None;
+            let mut launch_elevated_item: Option<IndexEntry> = None;
             let mut copy_str: Option<String> = None;
 
             {
@@ -2581,6 +2785,11 @@ unsafe extern "system" fn wnd_proc(
                                     launch_item = Some((sel.entry.clone(), false));
                                 }
                             }
+                            HitAction::PreviewRunAsAdmin => {
+                                if let Some(sel) = state.results.get(state.selected_idx) {
+                                    launch_elevated_item = Some(sel.entry.clone());
+                                }
+                            }
                             HitAction::PreviewOpenFolder => {
                                 if let Some(sel) = state.results.get(state.selected_idx) {
                                     launch_item = Some((sel.entry.clone(), true));
@@ -2673,7 +2882,9 @@ unsafe extern "system" fn wnd_proc(
             if set_cap {
                 let _ = SetCapture(hwnd);
             }
-            if let Some((entry, open_dir)) = launch_item {
+            if let Some(entry) = launch_elevated_item {
+                launch_entry_elevated_and_hide_unlocked(&entry);
+            } else if let Some((entry, open_dir)) = launch_item {
                 launch_and_hide_unlocked(&entry, open_dir);
             } else if let Some(txt) = copy_str {
                 copy_to_clipboard(hwnd, &txt);
@@ -2709,6 +2920,10 @@ unsafe extern "system" fn wnd_proc(
                             state.context_folder_id = Some(fid);
                             (None, false, true)
                         } else if let Some(entry) = hb.context_entry.clone() {
+                            let is_clip = entry.kind == EntryKind::Clipboard;
+                            let clip_pinned =
+                                is_clip && state.clipboard.is_pinned(&entry.launch_target);
+                            let can_run_admin = can_run_as_admin(&entry);
                             let pinned = is_pinned(&state.pinned_names, &entry.name);
                             let in_recent = hb.in_recently_installed;
                             let folder_opts = if matches!(entry.kind, EntryKind::App | EntryKind::UwpApp) {
@@ -2728,7 +2943,11 @@ unsafe extern "system" fn wnd_proc(
                                 None
                             };
                             state.context_target = Some(entry);
-                            (Some((pinned, in_recent, folder_opts)), false, false)
+                            (
+                                Some((pinned, in_recent, folder_opts, is_clip, clip_pinned, can_run_admin)),
+                                false,
+                                false,
+                            )
                         } else if matches!(hb.action, HitAction::RecentlyInstalledArea) {
                             (None, true, false)
                         } else {
@@ -2743,8 +2962,18 @@ unsafe extern "system" fn wnd_proc(
             };
             if folder_menu {
                 show_folder_context_menu(hwnd);
-            } else if let Some((pinned, in_recent, folder_opts)) = target_info {
-                show_item_context_menu(hwnd, pinned, in_recent, folder_opts);
+            } else if let Some((pinned, in_recent, folder_opts, is_clip, clip_pinned, can_run_admin)) =
+                target_info
+            {
+                show_item_context_menu(
+                    hwnd,
+                    pinned,
+                    in_recent,
+                    folder_opts,
+                    is_clip,
+                    clip_pinned,
+                    can_run_admin,
+                );
             } else if recent_area {
                 show_recently_installed_menu(hwnd);
             }
@@ -2988,6 +3217,84 @@ unsafe extern "system" fn wnd_proc(
                     };
                     if let Some(e) = entry {
                         launch_and_hide_unlocked(&e, false);
+                    }
+                }
+                CTX_RUN_AS_ADMIN => {
+                    let entry = {
+                        let mut guard = APP_STATE.lock();
+                        guard.as_mut().and_then(|s| s.context_target.take())
+                    };
+                    if let Some(e) = entry {
+                        launch_entry_elevated_and_hide_unlocked(&e);
+                    }
+                }
+                CTX_CLIP_PASTE => {
+                    let entry = {
+                        let mut guard = APP_STATE.lock();
+                        guard.as_mut().and_then(|s| s.context_target.take())
+                    };
+                    if let Some(e) = entry {
+                        launch_and_hide_unlocked(&e, false);
+                    }
+                }
+                CTX_CLIP_COPY => {
+                    let text = {
+                        let mut guard = APP_STATE.lock();
+                        guard
+                            .as_mut()
+                            .and_then(|s| s.context_target.take())
+                            .map(|e| e.launch_target)
+                    };
+                    if let Some(t) = text {
+                        copy_to_clipboard(hwnd, &t);
+                        hide_panel_unlocked();
+                    }
+                }
+                CTX_CLIP_PIN_TOGGLE => {
+                    let pins_to_save = {
+                        let mut guard = APP_STATE.lock();
+                        guard.as_mut().and_then(|state| {
+                            let entry = state.context_target.take()?;
+                            if state.clipboard.toggle_pin(&entry.launch_target).is_some() {
+                                refresh_search_results(state);
+                                Some(state.clipboard.pinned_texts())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(pins) = pins_to_save {
+                        std::thread::spawn(move || save_clipboard_pins(&pins));
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    }
+                }
+                CTX_CLIP_DELETE => {
+                    let (pins_to_save, sync_spot) = {
+                        let mut guard = APP_STATE.lock();
+                        if let Some(state) = guard.as_mut() {
+                            if let Some(entry) = state.context_target.take() {
+                                if state.clipboard.remove(&entry.launch_target) {
+                                    refresh_search_results(state);
+                                    (
+                                        Some(state.clipboard.pinned_texts()),
+                                        state.mode == PanelMode::Spotlight,
+                                    )
+                                } else {
+                                    (None, false)
+                                }
+                            } else {
+                                (None, false)
+                            }
+                        } else {
+                            (None, false)
+                        }
+                    };
+                    if let Some(pins) = pins_to_save {
+                        std::thread::spawn(move || save_clipboard_pins(&pins));
+                        if sync_spot {
+                            sync_spotlight_height_unlocked(hwnd);
+                        }
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
                     }
                 }
                 CTX_OPEN_FOLDER => {
@@ -3270,16 +3577,40 @@ unsafe extern "system" fn wnd_proc(
             let cm = WINLITE_CONFIG_MSG.load(Ordering::Relaxed);
             if cm != 0 && msg == cm {
                 let new_cfg = Config::load_or_create();
-                let resume_guardian = {
+                let (resume_guardian, hotkey_changed, tray_info) = {
                     let mut guard = APP_STATE.lock();
                     if let Some(state) = guard.as_mut() {
                         let was_frozen = state.config.freeze_windows_search;
+                        let hk_changed = state.config.hotkey != new_cfg.hotkey;
                         state.config = new_cfg.clone();
-                        was_frozen && !new_cfg.freeze_windows_search
+                        (
+                            was_frozen && !new_cfg.freeze_windows_search,
+                            hk_changed,
+                            (state.tray_added, state.indexed_count),
+                        )
                     } else {
-                        false
+                        (false, false, (false, 0))
                     }
                 };
+                if hotkey_changed {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+                    let (mods, vk) = parse_hotkey(&new_cfg.hotkey);
+                    if RegisterHotKey(hwnd, HOTKEY_ID, mods, vk).is_err() {
+                        let (fb_mods, fb_vk) = parse_hotkey("Alt+Space");
+                        if RegisterHotKey(hwnd, HOTKEY_ID, fb_mods, fb_vk).is_err() {
+                            let (fb2_mods, fb2_vk) = parse_hotkey("Ctrl+Space");
+                            let _ = RegisterHotKey(hwnd, HOTKEY_ID, fb2_mods, fb2_vk);
+                        }
+                    }
+                    if tray_info.0 {
+                        let tip = if tray_info.1 > 0 {
+                            format!("QuickSearch ({}) - {} items", new_cfg.hotkey, tray_info.1)
+                        } else {
+                            format!("QuickSearch ({})", new_cfg.hotkey)
+                        };
+                        update_tray_tooltip(hwnd, &tip);
+                    }
+                }
                 sync_hook_flags(&new_cfg);
                 if resume_guardian {
                     guardian::resume_all();
@@ -3420,35 +3751,56 @@ unsafe fn show_item_context_menu(
     currently_pinned: bool,
     in_recently_installed: bool,
     folder_opts: Option<(Vec<(usize, String)>, Option<String>)>,
+    is_clipboard: bool,
+    clip_pinned: bool,
+    can_run_admin: bool,
 ) {
-    let mut items = vec![
-        MenuItem::action(CTX_OPEN, "Open").with_glyph("\u{E8E5}"),
-        MenuItem::action(CTX_OPEN_FOLDER, "Open location").with_glyph("\u{E8B7}"),
-        MenuItem::separator(),
-    ];
-    if currently_pinned {
-        items.push(MenuItem::action(CTX_MOVE_FRONT, "Move to front").with_glyph("\u{E74A}"));
-        items.push(MenuItem::action(CTX_PIN_TOGGLE, "Unpin").with_glyph("\u{E77A}"));
+    let items = if is_clipboard {
+        vec![
+            MenuItem::action(CTX_CLIP_PASTE, "Paste").with_glyph("\u{E77F}"),
+            MenuItem::action(CTX_CLIP_COPY, "Copy").with_glyph("\u{E8C8}"),
+            MenuItem::separator(),
+            if clip_pinned {
+                MenuItem::action(CTX_CLIP_PIN_TOGGLE, "Unpin").with_glyph("\u{E77A}")
+            } else {
+                MenuItem::action(CTX_CLIP_PIN_TOGGLE, "Pin").with_glyph("\u{E718}")
+            },
+            MenuItem::action(CTX_CLIP_DELETE, "Delete")
+                .with_glyph("\u{E74D}")
+                .with_danger(true),
+        ]
     } else {
-        items.push(MenuItem::action(CTX_PIN_TOGGLE, "Pin to Start").with_glyph("\u{E718}"));
-    }
-    items.push(MenuItem::action(CTX_COPY_PATH, "Copy path").with_glyph("\u{E8C8}"));
-    if let Some((other_folders, cur_folder_name)) = folder_opts {
-        items.push(MenuItem::separator());
-        items.push(MenuItem::action(CTX_FOLDER_NEW, "Move to new folder...").with_glyph("\u{E8F4}"));
-        for (idx, fname) in other_folders {
-            let label = format!("Move to '{fname}'");
-            items.push(MenuItem::action(CTX_FOLDER_MOVE_BASE + idx, &label).with_glyph("\u{E8B7}"));
+        let mut v = vec![MenuItem::action(CTX_OPEN, "Open").with_glyph("\u{E8E5}")];
+        if can_run_admin {
+            v.push(MenuItem::action(CTX_RUN_AS_ADMIN, "Run as administrator").with_glyph("\u{E7EF}"));
         }
-        if let Some(cur_name) = cur_folder_name {
-            let label = format!("Remove from '{cur_name}'");
-            items.push(MenuItem::action(CTX_FOLDER_REMOVE_APP, &label).with_glyph("\u{E711}"));
+        v.push(MenuItem::action(CTX_OPEN_FOLDER, "Open location").with_glyph("\u{E8B7}"));
+        v.push(MenuItem::separator());
+        if currently_pinned {
+            v.push(MenuItem::action(CTX_MOVE_FRONT, "Move to front").with_glyph("\u{E74A}"));
+            v.push(MenuItem::action(CTX_PIN_TOGGLE, "Unpin").with_glyph("\u{E77A}"));
+        } else {
+            v.push(MenuItem::action(CTX_PIN_TOGGLE, "Pin to Start").with_glyph("\u{E718}"));
         }
-    }
-    if in_recently_installed {
-        items.push(MenuItem::separator());
-        items.push(MenuItem::action(CTX_CLEAR_RECENTLY_INSTALLED, "Clear list").with_glyph("\u{E74D}"));
-    }
+        v.push(MenuItem::action(CTX_COPY_PATH, "Copy path").with_glyph("\u{E8C8}"));
+        if let Some((other_folders, cur_folder_name)) = folder_opts {
+            v.push(MenuItem::separator());
+            v.push(MenuItem::action(CTX_FOLDER_NEW, "Move to new folder...").with_glyph("\u{E8F4}"));
+            for (idx, fname) in other_folders {
+                let label = format!("Move to '{fname}'");
+                v.push(MenuItem::action(CTX_FOLDER_MOVE_BASE + idx, &label).with_glyph("\u{E8B7}"));
+            }
+            if let Some(cur_name) = cur_folder_name {
+                let label = format!("Remove from '{cur_name}'");
+                v.push(MenuItem::action(CTX_FOLDER_REMOVE_APP, &label).with_glyph("\u{E711}"));
+            }
+        }
+        if in_recently_installed {
+            v.push(MenuItem::separator());
+            v.push(MenuItem::action(CTX_CLEAR_RECENTLY_INSTALLED, "Clear list").with_glyph("\u{E74D}"));
+        }
+        v
+    };
 
     let mut pt = POINT { x: 0, y: 0 };
     let _ = GetCursorPos(&mut pt);
@@ -5671,6 +6023,9 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
                             _ => "Open",
                         };
                         let mut actions = vec![("\u{E8E5}", open_lbl, HitAction::PreviewOpen)];
+                        if can_run_as_admin(entry) {
+                            actions.push(("\u{E7EF}", "Run as administrator", HitAction::PreviewRunAsAdmin));
+                        }
                         if matches!(
                             entry.kind,
                             EntryKind::App | EntryKind::File | EntryKind::Dir | EntryKind::Recent

@@ -86,7 +86,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
     WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
     WM_DRAWITEM, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_INITMENUPOPUP,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MEASUREITEM,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
     WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WPF_RESTORETOMAXIMIZED,
     WS_OVERLAPPEDWINDOW,
@@ -263,6 +263,7 @@ enum HitAction {
     CmdUndo,
     CmdSortMenu,
     CmdViewMode,
+    CmdPreview,
     CmdDualPane,
     CmdToggleHidden,
     CmdSessionToggle,
@@ -369,6 +370,7 @@ struct ExplorerState {
     ephemeral_session: bool,
     icons: Arc<AsyncIconStore>,
     undo_stack: UndoStack,
+    closed_tabs: Vec<Location>,
     preview: PreviewOverlayState,
     focus: TextFocus,
     edit_buf: String,
@@ -655,6 +657,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 ephemeral_session,
                 icons,
                 undo_stack: UndoStack::default(),
+                closed_tabs: Vec::new(),
                 preview: PreviewOverlayState::default(),
                 focus: TextFocus::None,
                 edit_buf: String::new(),
@@ -1315,6 +1318,12 @@ fn resolve_drop_target(
 
 fn open_new_tab(state: &mut ExplorerState, loc: Location, select_path: Option<&str>) {
     let show_hidden = state.show_hidden;
+    if loc == Location::ThisPc {
+        state.drives = enumerate_drives();
+        state.wsl_distros = enumerate_wsl_distros();
+    } else if matches!(&loc, Location::Dir(p) if is_wsl_root(p)) {
+        state.wsl_distros = enumerate_wsl_distros();
+    }
     let mut tab = TabState::new(loc);
     apply_folder_view(&mut tab, &state.folder_views);
     load_tab_contents(&mut tab, show_hidden);
@@ -1344,7 +1353,12 @@ fn close_tab(state: &mut ExplorerState, idx: usize) -> bool {
         }
         return true;
     }
-    pane.tabs.remove(idx);
+    let closed = pane.tabs.remove(idx);
+    state.closed_tabs.push(closed.location);
+    if state.closed_tabs.len() > 16 {
+        let drop_n = state.closed_tabs.len() - 16;
+        state.closed_tabs.drain(0..drop_n);
+    }
     if pane.active_tab >= pane.tabs.len() {
         pane.active_tab = pane.tabs.len() - 1;
     }
@@ -2491,9 +2505,17 @@ unsafe extern "system" fn wnd_proc(
                                     state.status_note = Some("Nothing to undo".to_string());
                                 }
                             }
+                            x if is_ctrl && is_shift && x == b'T' as u16 => {
+                                if let Some(loc) = state.closed_tabs.pop() {
+                                    open_new_tab(state, loc, None);
+                                    state.status_note = Some("Reopened closed tab".to_string());
+                                    need_watcher_sync = true;
+                                } else {
+                                    state.status_note = Some("No closed tabs to reopen".to_string());
+                                }
+                            }
                             x if is_ctrl && x == b'T' as u16 => {
-                                let loc = state.tab().location.clone();
-                                open_new_tab(state, loc, None);
+                                open_new_tab(state, Location::ThisPc, None);
                                 need_watcher_sync = true;
                             }
                             x if is_ctrl && x == b'W' as u16 => {
@@ -2955,6 +2977,7 @@ unsafe extern "system" fn wnd_proc(
             let mut deferred_new_folder: Option<String> = None;
             let mut deferred_extract: Option<(Vec<String>, bool)> = None;
             let mut deferred_undo: Option<UndoRecord> = None;
+            let mut deferred_preview: Option<(u64, FileEntry)> = None;
             let mut open_term_dir: Option<String> = None;
             let mut open_qs_dir: Option<Option<String>> = None;
             let mut open_settings_exe = false;
@@ -3023,8 +3046,7 @@ unsafe extern "system" fn wnd_proc(
                                 need_watcher_sync = true;
                             }
                             HitAction::TabNew => {
-                                let loc = state.tab().location.clone();
-                                open_new_tab(state, loc, None);
+                                open_new_tab(state, Location::ThisPc, None);
                                 need_watcher_sync = true;
                             }
                             HitAction::NavBack => {
@@ -3134,6 +3156,17 @@ unsafe extern "system" fn wnd_proc(
                                     ViewMode::Details => "View: Details".to_string(),
                                     ViewMode::ThumbnailGrid => "View: Thumbnail Grid".to_string(),
                                 });
+                            }
+                            HitAction::CmdPreview => {
+                                if state.preview.open {
+                                    state.preview.open = false;
+                                } else {
+                                    deferred_preview = queue_preview_for_selection(state);
+                                    if deferred_preview.is_none() {
+                                        state.status_note =
+                                            Some("Select a file to preview (Space)".to_string());
+                                    }
+                                }
                             }
                             HitAction::CmdDualPane => {
                                 toggle_dual_pane_in_state(state);
@@ -3358,6 +3391,9 @@ unsafe extern "system" fn wnd_proc(
             if let Some(rec) = deferred_undo {
                 spawn_undo_action(hwnd, rec);
             }
+            if let Some((req_id, entry)) = deferred_preview {
+                spawn_preview_load(hwnd, req_id, entry);
+            }
             if let Some((paths, is_cut)) = clip_copy {
                 let res = clipboard_set_files(hwnd, &paths, is_cut);
                 let mut guard = STATE.lock();
@@ -3470,48 +3506,6 @@ unsafe extern "system" fn wnd_proc(
                 shell_open_async(f, None);
             }
             if repaint {
-                let _ = InvalidateRect(hwnd, None, false);
-            }
-            LRESULT(0)
-        }
-        WM_MBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut destroy_win = false;
-            let mut need_watcher_sync = false;
-            {
-                let mut guard = STATE.lock();
-                if let Some(state) = guard.as_mut() {
-                    if state.preview.open || state.theme_picker_open {
-                        return LRESULT(0);
-                    }
-                    if let Some(idx) = hit_test(&state.hitboxes, x, y) {
-                        match state.hitboxes[idx].action.clone() {
-                            HitAction::TabSelect(i) => {
-                                destroy_win = close_tab(state, i);
-                                need_watcher_sync = true;
-                            }
-                            HitAction::ListRow(pane, row) => {
-                                state.panes.set_active_pane(pane);
-                                if let Some(&ei) = state.tab().filtered_indices.get(row) {
-                                    if state.tab().entries[ei].is_dir {
-                                        let path = state.tab().entries[ei].path.clone();
-                                        open_new_tab(state, Location::Dir(path), None);
-                                        need_watcher_sync = true;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            if need_watcher_sync {
-                sync_watcher();
-            }
-            if destroy_win {
-                let _ = DestroyWindow(hwnd);
-            } else {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -6611,6 +6605,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 false,
                 false,
             ),
+            ("\u{E890}", "Preview".to_string(), HitAction::CmdPreview, snap.preview.open, false, true),
             ("\u{E89F}", "Split".to_string(), HitAction::CmdDualPane, snap.dual_pane, false, false),
             ("\u{E7B3}", "Hidden".to_string(), HitAction::CmdToggleHidden, snap.show_hidden, false, false),
             ("\u{E74E}", "Session".to_string(), HitAction::CmdSessionToggle, snap.restore_session, false, false),

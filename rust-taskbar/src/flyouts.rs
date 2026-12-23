@@ -17,11 +17,11 @@ use rust_taskbar::calendar::{
 use rust_taskbar::config::{load_tray_prefs, save_tray_prefs, Config, TaskbarPosition, TrayPrefs};
 use rust_taskbar::layout::RectF;
 use rust_taskbar::model::{
-    battery_summary, bt_device_glyph, effective_media_status, filter_wifi_networks_for_tab,
-    friendly_app_name, volume_glyph, wifi_glyph, AppAudioSession, BatteryStatus,
-    BluetoothDeviceEntry, DisplayTopology, KeyboardLayoutInfo, NotificationEntry,
-    NotificationSource, PowerMode, SystemStatusSnapshot, TaskbarItem, TrayAppEntry,
-    VirtualDesktopSnapshot, WifiNetworkEntry, WindowEntry, LOFI_STATIONS,
+    audio_device_glyph, battery_summary, bt_device_glyph, effective_media_status,
+    filter_wifi_networks_for_tab, friendly_app_name, volume_glyph, wifi_glyph, AppAudioSession,
+    AudioDeviceInfo, BatteryStatus, BluetoothDeviceEntry, DisplayTopology, KeyboardLayoutInfo,
+    NotificationEntry, NotificationSource, PowerMode, SystemStatusSnapshot, TaskbarItem,
+    TrayAppEntry, VirtualDesktopSnapshot, WifiNetworkEntry, WindowEntry, LOFI_STATIONS,
 };
 use rust_taskbar::theme::{
     load_shared_theme_preset, save_shared_theme_preset, Rgba, TaskbarPalette, ThemeMode,
@@ -51,9 +51,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, KillTimer, LoadCursorW, PostMessageW,
     RegisterClassW, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST, IDC_ARROW, MSLLHOOKSTRUCT,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WH_MOUSE_LL,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WA_INACTIVE, WH_MOUSE_LL,
     WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+    WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -248,7 +250,9 @@ enum FlyoutAction {
     SelectWifiTab(WifiTab),
     RefreshWifiNetworks,
     OpenLocationSettings,
+    OpenNativeAvailableNetworks,
     OpenWifiSettings,
+    OpenEthernetSettings,
     ConnectWifi(String),
     DisconnectWifi,
     ToggleBluetoothRadio,
@@ -269,6 +273,9 @@ enum FlyoutAction {
     OpenProjectPage,
     ApplyDisplayTopology(DisplayTopology),
     OpenAudioPage,
+    RefreshAudioPage,
+    SelectAudioDevice(String),
+    OpenSoundSettings,
     ToggleAppSessionMute(u32),
     AppSessionSlider(u32),
     OpenSettingsApp,
@@ -329,6 +336,7 @@ struct FlyoutState {
     worker: Option<Arc<SysWorkerHandle>>,
     tray: Option<Arc<TrayManager>>,
     visible: bool,
+    hover_preview: bool,
     in_context_menu: bool,
     tray_menu_owner_pid: Option<u32>,
     tray_menu_started: Option<Instant>,
@@ -353,6 +361,7 @@ struct FlyoutState {
     wifi_location_blocked: bool,
     wifi_tab: WifiTab,
     bluetooth_devices: Vec<BluetoothDeviceEntry>,
+    audio_devices: Vec<AudioDeviceInfo>,
     audio_sessions: Vec<AppAudioSession>,
     notifications: Vec<NotificationEntry>,
     dnd_enabled: bool,
@@ -415,6 +424,7 @@ fn flyout_lock() -> &'static Mutex<FlyoutState> {
             worker: None,
             tray: None,
             visible: false,
+            hover_preview: false,
             in_context_menu: false,
             tray_menu_owner_pid: None,
             tray_menu_started: None,
@@ -442,6 +452,7 @@ fn flyout_lock() -> &'static Mutex<FlyoutState> {
             wifi_location_blocked: false,
             wifi_tab: WifiTab::Available,
             bluetooth_devices: Vec::new(),
+            audio_devices: Vec::new(),
             audio_sessions: Vec::new(),
             notifications: Vec::new(),
             dnd_enabled: false,
@@ -854,8 +865,8 @@ fn update_alt_tab_thumbnail(flyout_hwnd: HWND, src_hwnd: isize, slot: RectF) -> 
     let Some(thumb) = hthumb else {
         return false;
     };
-    let dest = if let Ok(src_sz) = unsafe { DwmQueryThumbnailSourceSize(thumb) } {
-        if src_sz.cx > 0 && src_sz.cy > 0 {
+    let dest = match unsafe { DwmQueryThumbnailSourceSize(thumb) } {
+        Ok(src_sz) if src_sz.cx > 1 && src_sz.cy > 1 => {
             let sw = src_sz.cx as f32;
             let sh = src_sz.cy as f32;
             let scale_fit = (slot.w / sw).min(slot.h / sh).min(1.0);
@@ -869,20 +880,21 @@ fn update_alt_tab_thumbnail(flyout_hwnd: HWND, src_hwnd: isize, slot: RectF) -> 
                 right: (dx + dw) as i32,
                 bottom: (dy + dh) as i32,
             }
-        } else {
-            RECT {
-                left: slot.x.round() as i32,
-                top: slot.y.round() as i32,
-                right: (slot.x + slot.w).round() as i32,
-                bottom: (slot.y + slot.h).round() as i32,
-            }
         }
-    } else {
-        RECT {
-            left: slot.x.round() as i32,
-            top: slot.y.round() as i32,
-            right: (slot.x + slot.w).round() as i32,
-            bottom: (slot.y + slot.h).round() as i32,
+        _ => {
+            ALT_TAB_THUMBS.with(|cell| {
+                cell.borrow_mut().retain(|(h, t)| {
+                    if *t == thumb {
+                        unsafe {
+                            let _ = DwmUnregisterThumbnail(*t);
+                        }
+                        false
+                    } else {
+                        *h != src_hwnd
+                    }
+                });
+            });
+            return false;
         }
     };
     let props = DWM_THUMBNAIL_PROPERTIES {
@@ -996,6 +1008,7 @@ pub fn alt_tab_step(
     {
         let mut g = flyout_lock().lock();
         g.visible = true;
+        g.hover_preview = false;
         g.in_context_menu = false;
         g.kind = FlyoutKind::AltTab;
         g.active_preset = preset;
@@ -1092,6 +1105,7 @@ pub fn hide_flyout() {
             return;
         }
         g.visible = false;
+        g.hover_preview = false;
         g.in_context_menu = false;
         g.tray_menu_owner_pid = None;
         g.tray_menu_started = None;
@@ -1122,6 +1136,211 @@ pub fn hide_flyout() {
         unsafe {
             let _ = InvalidateRect(bar_hwnd, None, false);
         }
+    }
+}
+
+pub fn is_hover_preview_visible() -> bool {
+    let g = flyout_lock().lock();
+    g.visible && g.hover_preview && matches!(g.kind, FlyoutKind::WindowGroup { .. })
+}
+
+pub fn promote_hover_preview_to_sticky(item_key: &str) -> bool {
+    let mut g = flyout_lock().lock();
+    if g.visible
+        && g.hover_preview
+        && matches!(&g.kind, FlyoutKind::WindowGroup { item_key: k } if k == item_key)
+    {
+        g.hover_preview = false;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn is_cursor_in_flyout_or_bridge(
+    pt: POINT,
+    anchor_x: i32,
+    bar_rc: RECT,
+    pos: TaskbarPosition,
+) -> bool {
+    let fl = FLYOUT_RECT_L.load(Ordering::Acquire);
+    let ft = FLYOUT_RECT_T.load(Ordering::Acquire);
+    let fr = FLYOUT_RECT_R.load(Ordering::Acquire);
+    let fb = FLYOUT_RECT_B.load(Ordering::Acquire);
+    if fr <= fl || fb <= ft {
+        return false;
+    }
+    if pt.x >= fl && pt.x <= fr && pt.y >= ft && pt.y <= fb {
+        return true;
+    }
+    let bridge_l = fl.min(anchor_x.saturating_sub(32));
+    let bridge_r = fr.max(anchor_x.saturating_add(32));
+    let (bridge_t, bridge_b) = match pos {
+        TaskbarPosition::Bottom => (fb - 2, bar_rc.top + 4),
+        TaskbarPosition::Top => (bar_rc.bottom - 4, ft + 2),
+    };
+    pt.x >= bridge_l && pt.x <= bridge_r && pt.y >= bridge_t && pt.y <= bridge_b
+}
+
+fn window_group_size_dip(win_count: usize) -> (f32, f32) {
+    let count = win_count.clamp(1, 8);
+    let cols = count.clamp(1, 4);
+    let rows = ((count + cols - 1) / cols).clamp(1, 2);
+    let pad_d = 14.0;
+    let gap_d = 10.0;
+    let hdr_d = 30.0;
+    let card_w_d = 196.0;
+    let card_h_d = 136.0;
+    (
+        pad_d * 2.0 + cols as f32 * card_w_d + cols.saturating_sub(1) as f32 * gap_d,
+        pad_d * 2.0 + hdr_d + rows as f32 * card_h_d + rows.saturating_sub(1) as f32 * gap_d,
+    )
+}
+
+/// Shows a non-activating live DWM thumbnail hover preview above/below a taskbar app button.
+#[allow(clippy::too_many_arguments)]
+pub fn show_hover_preview(
+    item_key: String,
+    anchor_bar_rect: RECT,
+    anchor_x: i32,
+    position: TaskbarPosition,
+    scale: f32,
+    cfg: Config,
+    _palette: TaskbarPalette,
+    items: Vec<TaskbarItem>,
+) {
+    let win_count = match items.iter().find(|i| i.key == item_key) {
+        Some(it) if !it.windows.is_empty() => it.windows.len(),
+        _ => return,
+    };
+
+    let (hwnd, switching_from_hover, same_key) = {
+        let mut g = flyout_lock().lock();
+        if g.hwnd.0.is_null() {
+            return;
+        }
+        if g.visible && !g.hover_preview {
+            return;
+        }
+        let same = g.visible
+            && g.hover_preview
+            && matches!(&g.kind, FlyoutKind::WindowGroup { item_key: k } if k == &item_key);
+        if same {
+            g.items = items.clone();
+            (g.hwnd, true, true)
+        } else {
+            (g.hwnd, g.visible && g.hover_preview, false)
+        }
+    };
+    if same_key {
+        invalidate_flyout(hwnd);
+        return;
+    }
+
+    clear_alt_tab_thumbnails();
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
+        let _ = KillTimer(hwnd, TIMER_FLYOUT_TICK);
+    }
+
+    let preset = load_shared_theme_preset().unwrap_or_default();
+    let (sys_mode, accent_rgb) = crate::win_util::read_system_theme_and_accent();
+    let palette = TaskbarPalette::from_preset(preset, sys_mode, accent_rgb);
+    let s = scale.max(0.75);
+
+    let (mon_left, mon_right) = unsafe {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let hmon = MonitorFromRect(&anchor_bar_rect, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            (mi.rcMonitor.left, mi.rcMonitor.right)
+        } else {
+            (0, 1920)
+        }
+    };
+
+    let (w_dip, h_dip) = window_group_size_dip(win_count);
+    let w_px = (w_dip * s).round() as i32;
+    let h_px = (h_dip * s).round() as i32;
+    let x = (anchor_x - w_px / 2).clamp(mon_left + 8, (mon_right - w_px - 8).max(mon_left + 8));
+    let target_y = compute_flyout_y(anchor_bar_rect, position, h_px, s);
+    let smooth = cfg.smooth_animations && !switching_from_hover;
+    let slide_offset = if smooth {
+        let dir = if position == TaskbarPosition::Bottom { 1 } else { -1 };
+        dir * (10.0 * s).round() as i32
+    } else {
+        0
+    };
+    let initial_y = target_y + slide_offset;
+
+    {
+        let mut g = flyout_lock().lock();
+        g.visible = true;
+        g.hover_preview = true;
+        g.in_context_menu = false;
+        g.kind = FlyoutKind::WindowGroup { item_key };
+        g.active_preset = preset;
+        g.palette = palette;
+        g.scale = s;
+        g.width = w_px as f32;
+        g.height = h_px as f32;
+        g.anchor_bar_rect = anchor_bar_rect;
+        g.position = position;
+        g.target_x = x;
+        g.target_y = target_y;
+        g.last_applied_y = initial_y;
+        g.cfg = cfg;
+        g.items = items;
+        g.hover_idx = None;
+        g.hover_slider = DragSlider::None;
+        g.dragging = DragSlider::None;
+        g.scroll_viewport = RectF::default();
+        g.scroll_content_h = 0.0;
+        g.scroll_max = 0.0;
+        g.recreate_retry_pending = false;
+        g.tiles_animating = false;
+        if smooth {
+            g.anim.open_progress.snap_to(0.0);
+            g.anim.open_progress.animate_to(1.0, 150.0);
+            g.last_anim_tick = Some(Instant::now());
+        } else {
+            g.anim.open_progress.snap_to(1.0);
+            g.last_anim_tick = None;
+        }
+    }
+    FLYOUT_OPEN_GEN.fetch_add(1, Ordering::AcqRel);
+    update_cached_flyout_rect(x, initial_y, w_px, h_px);
+    update_cached_bar_rect(anchor_bar_rect);
+    set_flyout_in_menu(false);
+    FLYOUT_VISIBLE.store(true, Ordering::Release);
+    install_flyout_mouse_hook();
+    resize_flyout_renderer(w_px.max(1) as u32, h_px.max(1) as u32);
+    apply_acrylic_backdrop(
+        hwnd,
+        palette.mode,
+        palette.backdrop,
+        true,
+        palette.dwm_border_colorref,
+    );
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            initial_y,
+            w_px,
+            h_px,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if smooth {
+            let _ = SetTimer(hwnd, TIMER_ANIM, ANIM_FRAME_MS, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+        }
+        let _ = InvalidateRect(hwnd, None, false);
     }
 }
 
@@ -1242,9 +1461,8 @@ pub fn toggle_flyout(
                 .iter()
                 .find(|i| &i.key == item_key)
                 .map(|i| i.windows.len())
-                .unwrap_or(1)
-                .clamp(1, 6);
-            (320.0, 62.0 + count as f32 * 44.0)
+                .unwrap_or(1);
+            window_group_size_dip(count)
         }
         FlyoutKind::KeyboardLayouts => {
             let count = layouts.len().clamp(1, 6);
@@ -1289,6 +1507,7 @@ pub fn toggle_flyout(
     {
         let mut g = flyout_lock().lock();
         g.visible = true;
+        g.hover_preview = false;
         g.in_context_menu = false;
         g.kind = kind;
         g.qs_page = QuickSettingsPage::Main;
@@ -1309,6 +1528,7 @@ pub fn toggle_flyout(
         g.wifi_networks = cache.wifi_networks;
         g.wifi_location_blocked = cache.wifi_location_blocked;
         g.bluetooth_devices = cache.bluetooth_devices;
+        g.audio_devices = cache.audio_devices;
         g.audio_sessions = cache.audio_sessions;
         g.notifications = cache.notifications;
         g.dnd_enabled = cache.dnd_enabled;
@@ -1491,6 +1711,7 @@ pub fn on_flyout_sys_updated() {
         g.wifi_networks = cache.wifi_networks;
         g.wifi_location_blocked = cache.wifi_location_blocked;
         g.bluetooth_devices = cache.bluetooth_devices;
+        g.audio_devices = cache.audio_devices;
         g.loading_wifi = cache.loading_wifi;
         g.loading_bluetooth = cache.loading_bluetooth;
         g.busy_bt_address = cache.busy_bt_address;
@@ -1719,7 +1940,9 @@ fn step_animations(hwnd: HWND) {
         // Step per-tile hover/active smoothing for Quick Settings Main page.
         if matches!(g.kind, FlyoutKind::QuickSettings) && g.qs_page == QuickSettingsPage::Main {
             let active_flags = [
-                g.snapshot.wifi.connected || g.snapshot.wifi.radio_on,
+                g.snapshot.wifi.connected
+                    || g.snapshot.wifi.radio_on
+                    || (!g.snapshot.wifi.available && g.snapshot.wifi.ethernet_connected),
                 g.snapshot.bluetooth_on,
                 g.snapshot.airplane_mode,
                 matches!(g.snapshot.power_mode, Some(PowerMode::HighPerformance)),
@@ -1731,7 +1954,9 @@ fn step_animations(hwnd: HWND) {
             ];
             let hovered_tile = g.hover_idx.and_then(|idx| {
                 g.zones.get(idx).and_then(|z| match z.action {
-                    FlyoutAction::ToggleWifiRadio | FlyoutAction::OpenWifiPage => Some(0),
+                    FlyoutAction::ToggleWifiRadio
+                    | FlyoutAction::OpenWifiPage
+                    | FlyoutAction::OpenEthernetSettings => Some(0),
                     FlyoutAction::ToggleBluetoothRadio | FlyoutAction::OpenBluetoothPage => Some(1),
                     FlyoutAction::ToggleAirplaneInPlace => Some(2),
                     FlyoutAction::CyclePowerMode => Some(3),
@@ -1834,6 +2059,7 @@ fn paint_flyout(hwnd: HWND) {
         wifi_location_blocked,
         wifi_tab,
         bluetooth_devices,
+        audio_devices,
         audio_sessions,
         notifications,
         dnd_enabled,
@@ -1888,6 +2114,7 @@ fn paint_flyout(hwnd: HWND) {
             g.wifi_location_blocked,
             g.wifi_tab,
             g.bluetooth_devices.clone(),
+            g.audio_devices.clone(),
             g.audio_sessions.clone(),
             g.notifications.clone(),
             g.dnd_enabled,
@@ -2021,14 +2248,31 @@ fn paint_flyout(hwnd: HWND) {
                             chevron: Option<FlyoutAction>,
                         }
 
-                        let tiles = [
+                        let net_tile = if !snapshot.wifi.available && snapshot.wifi.ethernet_connected
+                        {
+                            TileSpec {
+                                glyph: "\u{E839}",
+                                label: if snapshot.wifi.ethernet_name.is_empty() {
+                                    "Ethernet".to_string()
+                                } else {
+                                    snapshot.wifi.ethernet_name.clone()
+                                },
+                                active: true,
+                                primary: FlyoutAction::OpenEthernetSettings,
+                                chevron: None,
+                            }
+                        } else {
                             TileSpec {
                                 glyph: wifi_glyph(&snapshot.wifi),
                                 label: wifi_label,
                                 active: snapshot.wifi.connected || snapshot.wifi.radio_on,
                                 primary: FlyoutAction::ToggleWifiRadio,
                                 chevron: Some(FlyoutAction::OpenWifiPage),
-                            },
+                            }
+                        };
+
+                        let tiles = [
+                            net_tile,
                             TileSpec {
                                 glyph: "\u{E702}",
                                 label: bt_label,
@@ -2693,17 +2937,17 @@ fn paint_flyout(hwnd: HWND) {
                                         pal.muted,
                                         false,
                                     );
-                                    let btn_gap = 8.0 * s;
-                                    let btn_w = ((card_r.w - 24.0 * s - btn_gap) * 0.5).floor();
+                                    let btn_gap = 6.0 * s;
+                                    let btn_w = ((card_r.w - 24.0 * s - btn_gap * 2.0) / 3.0).floor();
                                     let btn_y = card_r.y + card_r.h - 32.0 * s;
                                     let btn_h = 24.0 * s;
                                     let loc_r = RectF::new(card_r.x + 12.0 * s, btn_y, btn_w, btn_h);
                                     let lhov = hover_idx == Some(zones.len());
                                     draw_glass_card(&renderer, loc_r, 7.0 * s, lhov, true, &pal);
                                     renderer.draw_text(
-                                        "Enable Location",
+                                        "Location",
                                         loc_r,
-                                        10.5 * s,
+                                        10.0 * s,
                                         FontKind::SemiBold,
                                         Align::Center,
                                         pal.text,
@@ -2716,8 +2960,32 @@ fn paint_flyout(hwnd: HWND) {
                                         FlyoutAction::OpenLocationSettings,
                                     );
 
-                                    let sav_r = RectF::new(
+                                    let nat_r = RectF::new(
                                         loc_r.x + btn_w + btn_gap,
+                                        btn_y,
+                                        btn_w,
+                                        btn_h,
+                                    );
+                                    let nhov = hover_idx == Some(zones.len());
+                                    draw_glass_card(&renderer, nat_r, 7.0 * s, nhov, false, &pal);
+                                    renderer.draw_text(
+                                        "Native Wi-Fi",
+                                        nat_r,
+                                        10.0 * s,
+                                        FontKind::Medium,
+                                        Align::Center,
+                                        pal.text,
+                                        false,
+                                    );
+                                    push_clipped_zone(
+                                        &mut zones,
+                                        vp,
+                                        nat_r,
+                                        FlyoutAction::OpenNativeAvailableNetworks,
+                                    );
+
+                                    let sav_r = RectF::new(
+                                        nat_r.x + btn_w + btn_gap,
                                         btn_y,
                                         btn_w,
                                         btn_h,
@@ -2727,7 +2995,7 @@ fn paint_flyout(hwnd: HWND) {
                                     renderer.draw_text(
                                         "Saved tab",
                                         sav_r,
-                                        10.5 * s,
+                                        10.0 * s,
                                         FontKind::Medium,
                                         Align::Center,
                                         pal.muted,
@@ -3190,7 +3458,7 @@ fn paint_flyout(hwnd: HWND) {
                     QuickSettingsPage::Audio => {
                         draw_subpage_header(
                             &renderer,
-                            "App Volume Mixer",
+                            "Audio & Mixer",
                             pad + slide_dx,
                             w,
                             s,
@@ -3198,52 +3466,232 @@ fn paint_flyout(hwnd: HWND) {
                             hover_idx,
                             &mut zones,
                         );
+                        let ref_r = RectF::new(
+                            w - pad - 26.0 * s + slide_dx,
+                            pad - 4.0,
+                            26.0 * s,
+                            26.0 * s,
+                        );
+                        let rhov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, ref_r, 8.0 * s, rhov, false, &pal);
+                        renderer.draw_text(
+                            "\u{E72C}",
+                            ref_r,
+                            12.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            if loading_audio { pal.accent } else { pal.text },
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: ref_r,
+                            action: FlyoutAction::RefreshAudioPage,
+                        });
+
+                        let footer_h = 30.0 * s;
                         let vp = RectF::new(
                             pad,
-                            pad + 36.0 * s,
+                            pad + 34.0 * s,
                             w - pad * 2.0,
-                            (h - pad * 2.0 - 36.0 * s).max(24.0),
+                            (h - pad * 2.0 - 34.0 * s - footer_h - 6.0 * s).max(24.0),
                         );
                         scroll_viewport = vp;
+
+                        let hdr_h = 18.0 * s;
+                        let dev_h = 38.0 * s;
+                        let dev_gap = 6.0 * s;
                         let row_h = 56.0 * s;
                         let gap = 8.0 * s;
-                        let content_h = if audio_sessions.is_empty() {
-                            0.0
+
+                        let dev_list_h = if audio_devices.is_empty() {
+                            28.0 * s
+                        } else {
+                            audio_devices.len() as f32 * (dev_h + dev_gap) - dev_gap
+                        };
+                        let sess_list_h = if audio_sessions.is_empty() {
+                            28.0 * s
                         } else {
                             audio_sessions.len() as f32 * (row_h + gap) - gap
                         };
+                        let content_h = hdr_h + 4.0 * s + dev_list_h + 12.0 * s + hdr_h + 4.0 * s + sess_list_h;
                         scroll_content_h = content_h;
                         scroll_max = (content_h - vp.h).max(0.0);
                         let eff_scroll = anim_scroll_y.clamp(0.0, scroll_max);
+                        let card_w = if scroll_max > 0.0 {
+                            vp.w - 8.0 * s
+                        } else {
+                            vp.w
+                        };
 
                         renderer.push_clip(vp);
-                        if loading_audio && audio_sessions.is_empty() {
+                        let mut ry = vp.y - eff_scroll;
+
+                        // Section 1: Output Device
+                        if ry + hdr_h >= vp.y && ry <= vp.y + vp.h {
                             renderer.draw_text(
-                                "Loading audio sessions…",
-                                RectF::new(vp.x + slide_dx, vp.y + 20.0 * s, vp.w, 40.0 * s),
-                                12.0 * s,
-                                FontKind::Regular,
-                                Align::Center,
+                                "Output Device",
+                                RectF::new(vp.x + slide_dx, ry, card_w, hdr_h),
+                                11.0 * s,
+                                FontKind::SemiBold,
+                                Align::Left,
                                 pal.muted,
                                 false,
                             );
-                        } else if audio_sessions.is_empty() {
-                            renderer.draw_text(
-                                "No active per-app audio streams right now",
-                                RectF::new(vp.x + slide_dx, vp.y + 20.0 * s, vp.w, 40.0 * s),
-                                12.0 * s,
-                                FontKind::Regular,
-                                Align::Center,
-                                pal.muted,
-                                false,
-                            );
+                        }
+                        ry += hdr_h + 4.0 * s;
+
+                        if loading_audio && audio_devices.is_empty() {
+                            if ry + 28.0 * s >= vp.y && ry <= vp.y + vp.h {
+                                renderer.draw_text(
+                                    "Loading audio devices…",
+                                    RectF::new(vp.x + slide_dx, ry, card_w, 28.0 * s),
+                                    11.5 * s,
+                                    FontKind::Regular,
+                                    Align::Left,
+                                    pal.muted,
+                                    false,
+                                );
+                            }
+                            ry += 28.0 * s;
+                        } else if audio_devices.is_empty() {
+                            if ry + 28.0 * s >= vp.y && ry <= vp.y + vp.h {
+                                renderer.draw_text(
+                                    "No active audio output devices",
+                                    RectF::new(vp.x + slide_dx, ry, card_w, 28.0 * s),
+                                    11.5 * s,
+                                    FontKind::Regular,
+                                    Align::Left,
+                                    pal.muted,
+                                    false,
+                                );
+                            }
+                            ry += 28.0 * s;
                         } else {
-                            let card_w = if scroll_max > 0.0 {
-                                vp.w - 8.0 * s
-                            } else {
-                                vp.w
-                            };
-                            let mut ry = vp.y - eff_scroll;
+                            for (idx, dev) in audio_devices.iter().enumerate() {
+                                let dev_r = RectF::new(vp.x + slide_dx, ry, card_w, dev_h);
+                                if ry + dev_h >= vp.y && ry <= vp.y + vp.h {
+                                    let hov = hover_idx == Some(zones.len());
+                                    draw_glass_card(
+                                        &renderer,
+                                        dev_r,
+                                        9.0 * s,
+                                        hov,
+                                        dev.is_default,
+                                        &pal,
+                                    );
+                                    renderer.draw_text(
+                                        audio_device_glyph(&dev.name),
+                                        RectF::new(dev_r.x + 8.0 * s, ry, 24.0 * s, dev_h),
+                                        14.0 * s,
+                                        FontKind::Glyph,
+                                        Align::Center,
+                                        if dev.is_default { pal.accent } else { pal.text },
+                                        false,
+                                    );
+                                    renderer.draw_text(
+                                        &dev.name,
+                                        RectF::new(
+                                            dev_r.x + 36.0 * s,
+                                            ry,
+                                            dev_r.w - 72.0 * s,
+                                            dev_h,
+                                        ),
+                                        11.5 * s,
+                                        if dev.is_default {
+                                            FontKind::SemiBold
+                                        } else {
+                                            FontKind::Medium
+                                        },
+                                        Align::Left,
+                                        pal.text,
+                                        true,
+                                    );
+                                    if dev.is_default {
+                                        renderer.draw_text(
+                                            "\u{E73E}",
+                                            RectF::new(
+                                                dev_r.x + dev_r.w - 30.0 * s,
+                                                ry,
+                                                22.0 * s,
+                                                dev_h,
+                                            ),
+                                            12.0 * s,
+                                            FontKind::Glyph,
+                                            Align::Center,
+                                            pal.accent,
+                                            false,
+                                        );
+                                    } else if hov {
+                                        renderer.draw_text(
+                                            "Use",
+                                            RectF::new(
+                                                dev_r.x + dev_r.w - 36.0 * s,
+                                                ry,
+                                                28.0 * s,
+                                                dev_h,
+                                            ),
+                                            10.5 * s,
+                                            FontKind::Medium,
+                                            Align::Right,
+                                            pal.muted,
+                                            false,
+                                        );
+                                    }
+                                    push_clipped_zone(
+                                        &mut zones,
+                                        vp,
+                                        dev_r,
+                                        FlyoutAction::SelectAudioDevice(dev.id.clone()),
+                                    );
+                                }
+                                ry += dev_h;
+                                if idx + 1 < audio_devices.len() {
+                                    ry += dev_gap;
+                                }
+                            }
+                        }
+
+                        ry += 12.0 * s;
+
+                        // Section 2: App Volume
+                        if ry + hdr_h >= vp.y && ry <= vp.y + vp.h {
+                            renderer.draw_text(
+                                "App Volume",
+                                RectF::new(vp.x + slide_dx, ry, card_w, hdr_h),
+                                11.0 * s,
+                                FontKind::SemiBold,
+                                Align::Left,
+                                pal.muted,
+                                false,
+                            );
+                        }
+                        ry += hdr_h + 4.0 * s;
+
+                        if loading_audio && audio_sessions.is_empty() {
+                            if ry + 28.0 * s >= vp.y && ry <= vp.y + vp.h {
+                                renderer.draw_text(
+                                    "Loading audio sessions…",
+                                    RectF::new(vp.x + slide_dx, ry, card_w, 28.0 * s),
+                                    11.5 * s,
+                                    FontKind::Regular,
+                                    Align::Left,
+                                    pal.muted,
+                                    false,
+                                );
+                            }
+                        } else if audio_sessions.is_empty() {
+                            if ry + 28.0 * s >= vp.y && ry <= vp.y + vp.h {
+                                renderer.draw_text(
+                                    "No active per-app audio streams",
+                                    RectF::new(vp.x + slide_dx, ry, card_w, 28.0 * s),
+                                    11.5 * s,
+                                    FontKind::Regular,
+                                    Align::Left,
+                                    pal.muted,
+                                    false,
+                                );
+                            }
+                        } else {
                             for sess in &audio_sessions {
                                 let card_r = RectF::new(vp.x + slide_dx, ry, card_w, row_h);
                                 if ry + row_h >= vp.y && ry <= vp.y + vp.h {
@@ -3342,6 +3790,37 @@ fn paint_flyout(hwnd: HWND) {
                         }
                         draw_scrollbar(&renderer, vp, content_h, eff_scroll, &pal, s);
                         renderer.pop_clip();
+
+                        let foot_r = RectF::new(
+                            pad + slide_dx,
+                            h - pad - footer_h,
+                            w - pad * 2.0,
+                            footer_h,
+                        );
+                        let fhov = hover_idx == Some(zones.len());
+                        draw_glass_card(&renderer, foot_r, 8.0 * s, fhov, false, &pal);
+                        renderer.draw_text(
+                            "More sound settings",
+                            RectF::new(foot_r.x + 10.0 * s, foot_r.y, foot_r.w - 34.0 * s, foot_r.h),
+                            11.0 * s,
+                            FontKind::Medium,
+                            Align::Left,
+                            pal.muted,
+                            true,
+                        );
+                        renderer.draw_text(
+                            "\u{E8A7}",
+                            RectF::new(foot_r.x + foot_r.w - 26.0 * s, foot_r.y, 18.0 * s, foot_r.h),
+                            11.0 * s,
+                            FontKind::Glyph,
+                            Align::Center,
+                            pal.muted,
+                            false,
+                        );
+                        zones.push(HitZone {
+                            rect: foot_r,
+                            action: FlyoutAction::OpenSoundSettings,
+                        });
                     }
                 }
                 renderer.pop_clip();
@@ -4598,58 +5077,122 @@ fn paint_flyout(hwnd: HWND) {
                     action: FlyoutAction::LaunchGroupNew(item_key.clone()),
                 });
 
-                let mut ry = pad + 30.0 * s;
+                let mut active_thumbs = Vec::new();
                 if let Some(it) = item {
-                    for win in it.windows.iter().take(6) {
-                        let row_r = RectF::new(pad, ry, w - pad * 2.0, 38.0 * s);
-                        let hov = hover_idx == Some(zones.len());
-                        draw_glass_card(&renderer, row_r, 9.0 * s, hov, win.is_active, &pal);
-                        if win.is_active {
-                            renderer.fill_rounded_rect(
-                                RectF::new(pad + 2.0 * s, ry + 9.0 * s, 3.0 * s, 20.0 * s),
-                                1.5 * s,
-                                pal.accent,
-                            );
-                        }
-                        renderer.draw_text(
-                            &win.title,
-                            RectF::new(pad + 12.0 * s, ry, row_r.w - 42.0 * s, 38.0 * s),
-                            12.0 * s,
-                            FontKind::Regular,
-                            Align::Left,
-                            pal.text,
-                            true,
-                        );
+                    let count = it.windows.len().clamp(1, 8);
+                    let cols = count.clamp(1, 4);
+                    let gap = 10.0 * s;
+                    let card_w = 196.0 * s;
+                    let card_h = 136.0 * s;
+                    let top_y = pad + 30.0 * s;
+                    for (idx, win) in it.windows.iter().take(8).enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let cx = pad + col as f32 * (card_w + gap);
+                        let cy = top_y + row as f32 * (card_h + gap);
+                        let card_r = RectF::new(cx, cy, card_w, card_h);
                         let cls_r = RectF::new(
-                            row_r.x + row_r.w - 28.0 * s,
-                            ry + 8.0 * s,
-                            22.0 * s,
-                            22.0 * s,
+                            cx + card_w - 25.0 * s,
+                            cy + 4.0 * s,
+                            20.0 * s,
+                            20.0 * s,
                         );
-                        let cls_hov = hover_idx == Some(zones.len() + 1);
-                        if cls_hov {
-                            renderer.fill_rounded_rect(cls_r, 6.0 * s, pal.danger);
-                        }
-                        renderer.draw_text(
-                            "×",
-                            cls_r,
-                            13.0 * s,
-                            FontKind::SemiBold,
-                            Align::Center,
-                            pal.muted,
-                            false,
-                        );
+                        let card_z = zones.len();
                         zones.push(HitZone {
-                            rect: row_r,
+                            rect: card_r,
                             action: FlyoutAction::FocusWindow(win.hwnd),
                         });
+                        let cls_z = zones.len();
                         zones.push(HitZone {
                             rect: cls_r,
                             action: FlyoutAction::CloseWindow(win.hwnd),
                         });
-                        ry += 44.0 * s;
+                        let card_hov = hover_idx == Some(card_z);
+                        let cls_hov = hover_idx == Some(cls_z);
+
+                        draw_glass_card(&renderer, card_r, 10.0 * s, card_hov, win.is_active, &pal);
+                        if win.is_active {
+                            renderer.stroke_rounded_rect(card_r, 10.0 * s, pal.accent, 1.5 * s);
+                        }
+                        renderer.draw_text(
+                            &win.title,
+                            RectF::new(cx + 8.0 * s, cy + 4.0 * s, card_w - 36.0 * s, 20.0 * s),
+                            10.5 * s,
+                            if win.is_active { FontKind::SemiBold } else { FontKind::Regular },
+                            Align::Left,
+                            pal.text,
+                            true,
+                        );
+                        if cls_hov {
+                            renderer.fill_rounded_rect(cls_r, 5.0 * s, pal.danger);
+                        }
+                        renderer.draw_text(
+                            "×",
+                            cls_r,
+                            12.0 * s,
+                            FontKind::SemiBold,
+                            Align::Center,
+                            if cls_hov { Rgba::rgb_u8(255, 255, 255, 1.0) } else { pal.muted },
+                            false,
+                        );
+
+                        let prev_r = RectF::new(
+                            cx + 6.0 * s,
+                            cy + 27.0 * s,
+                            card_w - 12.0 * s,
+                            card_h - 33.0 * s,
+                        );
+                        let inset_col = if base_pal.mode == ThemeMode::Dark {
+                            Rgba::rgb_u8(0, 0, 0, 0.22)
+                        } else {
+                            Rgba::rgb_u8(255, 255, 255, 0.35)
+                        };
+                        renderer.fill_rounded_rect(prev_r, 7.0 * s, inset_col);
+                        let thumb_ok = if !win.is_minimized {
+                            let ok = update_alt_tab_thumbnail(hwnd, win.hwnd, prev_r);
+                            if ok {
+                                active_thumbs.push(win.hwnd);
+                            }
+                            ok
+                        } else {
+                            false
+                        };
+                        if !thumb_ok {
+                            let big_sz = 34.0 * s;
+                            let big_r = RectF::new(
+                                prev_r.x + (prev_r.w - big_sz) * 0.5,
+                                prev_r.y + (prev_r.h - big_sz) * 0.5 - if win.is_minimized { 7.0 * s } else { 0.0 },
+                                big_sz,
+                                big_sz,
+                            );
+                            if let Some(store) = &icons {
+                                if let Some((ckey, px)) = store.get_or_queue(
+                                    &win.app_key,
+                                    &win.exe_path,
+                                    win.aumid.as_deref(),
+                                    Some(win.hwnd),
+                                    48,
+                                ) {
+                                    if let Some(bmp) = renderer.get_or_upload_icon(&ckey, &px) {
+                                        renderer.draw_bitmap(&bmp, big_r, 1.0);
+                                    }
+                                }
+                            }
+                            if win.is_minimized {
+                                renderer.draw_text(
+                                    "Minimized",
+                                    RectF::new(prev_r.x, big_r.y + big_sz + 2.0 * s, prev_r.w, 15.0 * s),
+                                    9.5 * s,
+                                    FontKind::Regular,
+                                    Align::Center,
+                                    pal.muted,
+                                    false,
+                                );
+                            }
+                        }
                     }
                 }
+                retain_alt_tab_thumbnails(&active_thumbs);
             }
             FlyoutKind::KeyboardLayouts => {
                 renderer.draw_text(
@@ -5699,9 +6242,17 @@ fn execute_flyout_action(action: FlyoutAction) {
             hide_flyout();
             sys_info::open_location_settings();
         }
+        FlyoutAction::OpenNativeAvailableNetworks => {
+            hide_flyout();
+            sys_info::open_native_available_networks();
+        }
         FlyoutAction::OpenWifiSettings => {
             hide_flyout();
             sys_info::open_wifi_settings();
+        }
+        FlyoutAction::OpenEthernetSettings => {
+            hide_flyout();
+            sys_info::open_ethernet_settings();
         }
         FlyoutAction::ConnectWifi(ssid) => {
             if let Some(w) = worker {
@@ -5864,10 +6415,42 @@ fn execute_flyout_action(action: FlyoutAction) {
             }
         }
         FlyoutAction::OpenAudioPage => {
+            {
+                let mut g = flyout_lock().lock();
+                g.anim.scroll_y.snap_to(0.0);
+            }
             switch_qs_page(hwnd, QuickSettingsPage::Audio, true);
             if let Some(w) = worker {
                 w.send(SysCmd::LoadAudioSessions);
             }
+        }
+        FlyoutAction::RefreshAudioPage => {
+            if let Some(w) = worker {
+                w.send(SysCmd::LoadAudioSessions);
+            }
+        }
+        FlyoutAction::SelectAudioDevice(device_id) => {
+            {
+                let mut g = flyout_lock().lock();
+                let mut picked_name: Option<String> = None;
+                for d in &mut g.audio_devices {
+                    d.is_default = d.id == device_id;
+                    if d.is_default {
+                        picked_name = Some(d.name.clone());
+                    }
+                }
+                if let Some(name) = picked_name {
+                    g.snapshot.audio.device_name = name;
+                }
+            }
+            if let Some(w) = worker {
+                w.send(SysCmd::SetDefaultAudioDevice(device_id));
+            }
+            invalidate_flyout(hwnd);
+        }
+        FlyoutAction::OpenSoundSettings => {
+            hide_flyout();
+            sys_info::open_sound_settings();
         }
         FlyoutAction::ToggleAppSessionMute(pid) => {
             {
@@ -7001,6 +7584,25 @@ unsafe extern "system" fn flyout_wnd_proc(
                     start_anim_timer(hwnd);
                 }
                 invalidate_flyout(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let close_target = {
+                let g = flyout_lock().lock();
+                g.zones
+                    .iter()
+                    .rev()
+                    .find(|z| z.rect.contains(x, y))
+                    .and_then(|z| match z.action {
+                        FlyoutAction::FocusWindow(wh) | FlyoutAction::CloseWindow(wh) => Some(wh),
+                        _ => None,
+                    })
+            };
+            if let Some(wh) = close_target {
+                execute_flyout_action(FlyoutAction::CloseWindow(wh));
             }
             LRESULT(0)
         }
