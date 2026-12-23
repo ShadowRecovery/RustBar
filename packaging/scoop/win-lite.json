@@ -6,17 +6,17 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.4/WinLite-v0.4.4-win64-portable.zip",
-      "hash": "1eed5d3f8e25b853e5ace7ccd84b866cb82ff743518bf237aea0c0f86dc6f328",
+      "hash": "02d5c295d31b1434dc8b076b7ea3b582e6114e5beecf5943bc9f8f78a793f18f",
       "extract_dir": "win-lite"
     },
     "32bit": {
       "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.4/WinLite-v0.4.4-win32-portable.zip",
-      "hash": "d3c8ff214dadcc887202e33b45158c218d075fbf7abcde98f7ff021c0efccdf3",
+      "hash": "ff3c1cc61609357862561cd3911ca4b5cf8908ab3ddbc23e8aa76732e5b2f747",
       "extract_dir": "win-lite"
     },
     "arm64": {
       "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.4/WinLite-v0.4.4-arm64-portable.zip",
-      "hash": "6ed733d33a121a8ffd73eeaa194594f7d2480f17124b7ec8e217401260fb7d8c",
+      "hash": "2a6886e6688069f5d5cefc98eeced9cf96ea6e6534150c4d46fff63af1f63b88",
       "extract_dir": "win-lite"
     }
   },

@@ -17,12 +17,12 @@ AppsAndFeaturesEntries:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.4/WinLite-Setup-v0.4.4-x64.exe
-    InstallerSha256: EF6E37A5C713DF9DE7D7667BE0482D4D7020283BCAEBE3D8D159EEE7DC5EDE9F
+    InstallerSha256: 54D546B508BC652530BC78E3E74FF839E598C7533FC7995C91FBD51DC40CBD2C
   - Architecture: x86
     InstallerUrl: https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.4/WinLite-Setup-v0.4.4-x86.exe
-    InstallerSha256: 617B31491D688B3C09AEF55E39419442C1305F307E945BAF4070AC87A66044B5
+    InstallerSha256: F87AB3285671EC204EEB1FE352F5421BA122859ED543419A62CB1C5BC0B21F72
   - Architecture: arm64
     InstallerUrl: https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.4/WinLite-Setup-v0.4.4-arm64.exe
-    InstallerSha256: 3D808C4F981CB29F2C681B193F0F88467690E17BB610697453ADDEB6D06FC7CA
+    InstallerSha256: 2BC9E715BB0B673533574FD32ED94D6DC1A518FEDE2EBFC62788298605D74683
 ManifestType: installer
 ManifestVersion: 1.9.0
