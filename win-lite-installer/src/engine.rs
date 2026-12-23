@@ -2,6 +2,7 @@
 
 use crate::bundle::{unpack_bundle, BundledFile, SUITE_BINARIES};
 use crate::plan::InstallOptions;
+use crate::reg_safety::{is_winlite_explorer_command, reg_file_is_poisoned};
 use std::fs;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
@@ -17,8 +18,9 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
-    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup, IShellLinkW, SHChangeNotify,
@@ -35,8 +37,16 @@ const ADV_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Ad
 const EXPLORER_POLICY_SUBKEY: &str = r"Software\Policies\Microsoft\Windows\Explorer";
 const DIR_QS_SUBKEY: &str = r"Software\Classes\Directory\shell\QuickSearch";
 const BG_QS_SUBKEY: &str = r"Software\Classes\Directory\Background\shell\QuickSearch";
+// Legacy `Folder` keys are referenced ONLY for cleanup/removal — never write to them because
+// `Folder` covers virtual shell namespaces like Control Panel (`::{26EE0668-...}`).
+const FOLDER_SUBKEY: &str = r"Software\Classes\Folder";
+const FOLDER_SHELL_SUBKEY: &str = r"Software\Classes\Folder\shell";
 const FOLDER_OPEN_SUBKEY: &str = r"Software\Classes\Folder\shell\open";
+const DIR_SHELL_SUBKEY: &str = r"Software\Classes\Directory\shell";
 const DIR_OPEN_SUBKEY: &str = r"Software\Classes\Directory\shell\open";
+const DRIVE_SUBKEY: &str = r"Software\Classes\Drive";
+const DRIVE_SHELL_SUBKEY: &str = r"Software\Classes\Drive\shell";
+const DRIVE_OPEN_SUBKEY: &str = r"Software\Classes\Drive\shell\open";
 const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinLite";
 
 const USER_CONFIG_FILES: &[&str] = &[
@@ -127,15 +137,33 @@ fn load_payload_files() -> Result<Vec<BundledFile>, String> {
 }
 
 fn stop_winlite_processes() {
-    for p in snapshot_processes() {
-        if SUITE_BINARIES
-            .iter()
-            .any(|&b| b.eq_ignore_ascii_case(&p.exe_lower))
-        {
-            let _ = terminate_pid(p.pid);
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    loop {
+        let mut found = false;
+        for p in snapshot_processes() {
+            if SUITE_BINARIES
+                .iter()
+                .any(|&b| b.eq_ignore_ascii_case(&p.exe_lower))
+            {
+                found = true;
+                let _ = terminate_pid(p.pid);
+            }
         }
+        if !found || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    std::thread::sleep(Duration::from_millis(450));
+}
+
+fn delete_scheduled_task(task_name: &str) {
+    let _ = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", task_name, "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 
 fn reg_set_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
@@ -210,6 +238,70 @@ fn reg_set_dword(subkey: &str, value_name: &str, value: u32) -> Result<(), Strin
     Ok(())
 }
 
+fn reg_read_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let subkey_w = to_wide(subkey);
+    let name_w = value_name.map(to_wide);
+    let name_ptr = name_w
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut bytes_sz = 0u32;
+        let mut rtype = REG_SZ;
+        if RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut rtype),
+            None,
+            Some(&mut bytes_sz),
+        )
+        .is_err()
+            || (rtype != REG_SZ && rtype != REG_EXPAND_SZ)
+        {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        if bytes_sz == 0 {
+            let _ = RegCloseKey(hkey);
+            return Some(String::new());
+        }
+        let u16_cap = (bytes_sz as usize + 1) / size_of::<u16>();
+        let mut buf = vec![0u16; u16_cap];
+        let ok = RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut rtype),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut bytes_sz),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok || (rtype != REG_SZ && rtype != REG_EXPAND_SZ) {
+            return None;
+        }
+        let u16_len = (bytes_sz as usize / size_of::<u16>()).min(buf.len());
+        let nul = buf[..u16_len]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(u16_len);
+        Some(String::from_utf16_lossy(&buf[..nul]))
+    }
+}
+
 fn reg_delete_value(subkey: &str, value_name: &str) {
     let subkey_w = to_wide(subkey);
     let name_w = to_wide(value_name);
@@ -230,6 +322,25 @@ fn reg_delete_value(subkey: &str, value_name: &str) {
     }
 }
 
+fn reg_delete_default_value(subkey: &str) {
+    let subkey_w = to_wide(subkey);
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, PCWSTR::null());
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 fn reg_delete_tree(subkey: &str) {
     let subkey_w = to_wide(subkey);
     unsafe {
@@ -237,22 +348,144 @@ fn reg_delete_tree(subkey: &str) {
     }
 }
 
-fn backup_hkcu_key(subkey: &str, dest_file: &Path) {
-    if dest_file.exists() {
-        return;
+fn reg_delete_empty_key(subkey: &str) {
+    let subkey_w = to_wide(subkey);
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let mut subkeys = 0u32;
+        let mut values = 0u32;
+        let ok = RegQueryInfoKeyW(
+            hkey,
+            PWSTR::null(),
+            None,
+            None,
+            Some(&mut subkeys),
+            None,
+            None,
+            Some(&mut values),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if ok && subkeys == 0 && values == 0 {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()));
+        }
     }
+}
+
+fn extract_cmd_executable(cmd: &str) -> &str {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    }
+}
+
+/// Removes legacy Win-Lite (or broken empty-`DelegateExecute`) hijacks under
+/// `HKCU\Software\Classes\Folder\shell\open`, restoring Control Panel & virtual shell folders.
+fn cleanup_legacy_folder_assoc() {
+    let cmd_key = format!(r"{FOLDER_OPEN_SUBKEY}\command");
+    let default_cmd = reg_read_sz(&cmd_key, None);
+    let delegate = reg_read_sz(&cmd_key, Some("DelegateExecute"));
+
+    let is_winlite = default_cmd
+        .as_deref()
+        .is_some_and(is_winlite_explorer_command);
+    let is_broken_empty_delegate = delegate.as_deref() == Some("")
+        && match default_cmd.as_deref().map(str::trim) {
+            None | Some("") => true,
+            Some(cmd) => {
+                let exe = extract_cmd_executable(cmd);
+                !exe.is_empty() && !exe.contains('%') && !Path::new(exe).exists()
+            }
+        };
+
+    if is_winlite || is_broken_empty_delegate {
+        reg_delete_tree(FOLDER_OPEN_SUBKEY);
+        reg_delete_empty_key(FOLDER_SHELL_SUBKEY);
+        reg_delete_empty_key(FOLDER_SUBKEY);
+    }
+}
+
+fn remove_explorer_shell_assoc(force_cleanup: bool) {
+    cleanup_legacy_folder_assoc();
+    for (shell_sub, open_sub, root_sub_opt) in [
+        (DIR_SHELL_SUBKEY, DIR_OPEN_SUBKEY, None),
+        (DRIVE_SHELL_SUBKEY, DRIVE_OPEN_SUBKEY, Some(DRIVE_SUBKEY)),
+    ] {
+        let cmd = reg_read_sz(&format!(r"{open_sub}\command"), None);
+        if force_cleanup || cmd.as_deref().is_some_and(is_winlite_explorer_command) {
+            reg_delete_tree(open_sub);
+            if reg_read_sz(shell_sub, None).is_some_and(|v| v.eq_ignore_ascii_case("open")) {
+                reg_delete_default_value(shell_sub);
+            }
+            if let Some(root_sub) = root_sub_opt {
+                reg_delete_empty_key(shell_sub);
+                reg_delete_empty_key(root_sub);
+            }
+        }
+    }
+}
+
+fn backup_hkcu_key_if_clean(subkey: &str, dest_file: &Path) {
+    if dest_file.exists() {
+        if let Ok(bytes) = fs::read(dest_file) {
+            if reg_file_is_poisoned(&bytes) {
+                let _ = fs::remove_file(dest_file);
+            } else {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+    let tmp_file = dest_file.with_extension("reg.tmp");
+    let _ = fs::remove_file(&tmp_file);
     let full = format!(r"HKCU\{subkey}");
-    let _ = Command::new("reg.exe")
-        .args(["export", &full, &dest_file.to_string_lossy(), "/y"])
+    let status = Command::new("reg.exe")
+        .args(["export", &full, &tmp_file.to_string_lossy(), "/y"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .status();
+    if status.is_ok_and(|s| s.success()) && tmp_file.is_file() {
+        let clean = fs::read(&tmp_file)
+            .map(|bytes| !reg_file_is_poisoned(&bytes))
+            .unwrap_or(false);
+        if clean {
+            let _ = fs::rename(&tmp_file, dest_file);
+        } else {
+            let _ = fs::remove_file(&tmp_file);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_file);
+    }
 }
 
-fn restore_hkcu_backup(src_file: &Path) {
+fn restore_hkcu_backup_if_clean(src_file: &Path) {
     if !src_file.exists() {
+        return;
+    }
+    let Ok(bytes) = fs::read(src_file) else {
+        return;
+    };
+    if reg_file_is_poisoned(&bytes) {
         return;
     }
     let _ = Command::new("reg.exe")
@@ -382,11 +615,24 @@ pub fn run_install(
         .map_err(|e| format!("failed creating {}: {e}", bin_dir.display()))?;
     fs::create_dir_all(&backup_dir)
         .map_err(|e| format!("failed creating {}: {e}", backup_dir.display()))?;
-    backup_hkcu_key(SEARCH_SUBKEY, &backup_dir.join("hkcu_search.reg"));
-    backup_hkcu_key(r"Software\Classes\Folder", &backup_dir.join("hkcu_folder.reg"));
-    backup_hkcu_key(
+    cleanup_legacy_folder_assoc();
+    let legacy_folder_bak = backup_dir.join("hkcu_folder.reg");
+    if legacy_folder_bak.exists() {
+        if fs::read(&legacy_folder_bak)
+            .map(|b| reg_file_is_poisoned(&b))
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&legacy_folder_bak);
+        }
+    }
+    backup_hkcu_key_if_clean(SEARCH_SUBKEY, &backup_dir.join("hkcu_search.reg"));
+    backup_hkcu_key_if_clean(
         r"Software\Classes\Directory",
         &backup_dir.join("hkcu_directory.reg"),
+    );
+    backup_hkcu_key_if_clean(
+        r"Software\Classes\Drive",
+        &backup_dir.join("hkcu_drive.reg"),
     );
 
     on_progress(0.45, "Extracting Win-Lite executables...");
@@ -444,13 +690,20 @@ pub fn run_install(
 
     if opts.install_explorer {
         let re_str = re_exe.to_string_lossy();
-        for key in [
-            format!(r"{FOLDER_OPEN_SUBKEY}\command"),
-            format!(r"{DIR_OPEN_SUBKEY}\command"),
-        ] {
-            reg_set_sz(&key, None, &format!("\"{re_str}\" \"%1\""))?;
-            reg_set_sz(&key, Some("DelegateExecute"), "")?;
-        }
+        let cmd = format!("\"{re_str}\" \"%1\"");
+        // Scope to physical `Directory` and `Drive` only — never hijack `Folder`, which also
+        // handles virtual shell namespaces like Control Panel (`::{26EE0668-...}`).
+        reg_set_sz(DIR_SHELL_SUBKEY, None, "open")?;
+        let dir_cmd_key = format!(r"{DIR_OPEN_SUBKEY}\command");
+        reg_set_sz(&dir_cmd_key, None, &cmd)?;
+        reg_delete_value(&dir_cmd_key, "DelegateExecute");
+
+        reg_set_sz(DRIVE_SHELL_SUBKEY, None, "open")?;
+        let drive_cmd_key = format!(r"{DRIVE_OPEN_SUBKEY}\command");
+        reg_set_sz(&drive_cmd_key, None, &cmd)?;
+        reg_delete_value(&drive_cmd_key, "DelegateExecute");
+    } else {
+        remove_explorer_shell_assoc(false);
     }
 
     if opts.install_taskbar && opts.start_with_windows {
@@ -503,10 +756,13 @@ pub fn run_install(
             &st_exe,
         );
         if uninstaller_path.is_file() {
+            let dir_str = opts.install_dir.to_string_lossy();
+            let dir_arg = dir_str.trim_end_matches('\\');
+            let uninst_args = format!("--uninstall --dir=\"{dir_arg}\"");
             let _ = create_shortcut(
                 &sm_dir.join("Uninstall Win-Lite.lnk"),
                 &uninstaller_path,
-                Some("--uninstall"),
+                Some(&uninst_args),
                 &opts.install_dir,
                 "Uninstall Win-Lite and restore Windows defaults",
                 &uninstaller_path,
@@ -569,6 +825,8 @@ pub fn run_install(
     on_progress(0.92, "Registering in Installed Apps...");
     let version = env!("CARGO_PKG_VERSION");
     let uninst_str = uninstaller_path.to_string_lossy();
+    let dir_str = opts.install_dir.to_string_lossy();
+    let dir_arg = dir_str.trim_end_matches('\\');
     let est_kb = (total_bytes / 1024).max(1) as u32;
     reg_set_sz(UNINSTALL_SUBKEY, Some("DisplayName"), "Win-Lite")?;
     reg_set_sz(UNINSTALL_SUBKEY, Some("DisplayVersion"), version)?;
@@ -576,7 +834,7 @@ pub fn run_install(
     reg_set_sz(
         UNINSTALL_SUBKEY,
         Some("InstallLocation"),
-        &opts.install_dir.to_string_lossy(),
+        &dir_str,
     )?;
     reg_set_sz(
         UNINSTALL_SUBKEY,
@@ -586,12 +844,12 @@ pub fn run_install(
     reg_set_sz(
         UNINSTALL_SUBKEY,
         Some("UninstallString"),
-        &format!("\"{uninst_str}\" --uninstall"),
+        &format!("\"{uninst_str}\" --uninstall --dir=\"{dir_arg}\""),
     )?;
     reg_set_sz(
         UNINSTALL_SUBKEY,
         Some("QuietUninstallString"),
-        &format!("\"{uninst_str}\" --uninstall --silent"),
+        &format!("\"{uninst_str}\" --uninstall --silent --dir=\"{dir_arg}\""),
     )?;
     let _ = reg_set_dword(UNINSTALL_SUBKEY, "NoModify", 1);
     let _ = reg_set_dword(UNINSTALL_SUBKEY, "NoRepair", 1);
@@ -626,6 +884,7 @@ pub fn run_uninstall(
     let backup_dir = opts.install_dir.join("backup");
 
     on_progress(0.10, "Stopping Win-Lite processes...");
+    delete_scheduled_task("QuickSearchAutoStart");
     stop_winlite_processes();
 
     on_progress(0.25, "Restoring native Windows taskbar...");
@@ -655,16 +914,18 @@ pub fn run_uninstall(
     reg_delete_value(RUN_SUBKEY, "RustTaskbar");
     reg_delete_tree(DIR_QS_SUBKEY);
     reg_delete_tree(BG_QS_SUBKEY);
-    reg_delete_tree(FOLDER_OPEN_SUBKEY);
-    reg_delete_tree(DIR_OPEN_SUBKEY);
+    remove_explorer_shell_assoc(true);
     reg_delete_value(EXPLORER_POLICY_SUBKEY, "DisableSearchBoxSuggestions");
     reg_delete_value(SEARCH_SUBKEY, "IsDynamicSearchBoxEnabled");
     reg_delete_value(SEARCH_SUBKEY, "SearchboxTaskbarMode");
     reg_delete_value(SEARCH_SUBKEY, "SearchboxTaskbarModeCache");
 
-    restore_hkcu_backup(&backup_dir.join("hkcu_search.reg"));
-    restore_hkcu_backup(&backup_dir.join("hkcu_folder.reg"));
-    restore_hkcu_backup(&backup_dir.join("hkcu_directory.reg"));
+    restore_hkcu_backup_if_clean(&backup_dir.join("hkcu_search.reg"));
+    restore_hkcu_backup_if_clean(&backup_dir.join("hkcu_directory.reg"));
+    restore_hkcu_backup_if_clean(&backup_dir.join("hkcu_drive.reg"));
+    // Safety belt: never leave any `rust-explorer` or poisoned `Folder\shell\open` entry behind
+    // even if a backup existed on disk.
+    remove_explorer_shell_assoc(false);
     notify_shell_assoc_changed();
 
     on_progress(0.65, "Removing Start Menu & Desktop shortcuts...");

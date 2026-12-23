@@ -8,7 +8,7 @@ use std::ptr::copy_nonoverlapping;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
@@ -19,9 +19,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{
@@ -620,6 +620,157 @@ fn ensure_hkcu_sz(subkey: &str, name: Option<&str>, desired: &str) -> bool {
     }
 }
 
+fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let subkey_w = to_wide(subkey);
+    let name_w = value_name.map(to_wide);
+    let name_ptr = name_w
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut bytes_sz = 0u32;
+        let mut rtype = REG_SZ;
+        if RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut rtype),
+            None,
+            Some(&mut bytes_sz),
+        )
+        .is_err()
+            || (rtype != REG_SZ && rtype != REG_EXPAND_SZ)
+        {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        if bytes_sz == 0 {
+            let _ = RegCloseKey(hkey);
+            return Some(String::new());
+        }
+        let u16_cap = (bytes_sz as usize + 1) / size_of::<u16>();
+        let mut buf = vec![0u16; u16_cap];
+        let ok = RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut rtype),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut bytes_sz),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok || (rtype != REG_SZ && rtype != REG_EXPAND_SZ) {
+            return None;
+        }
+        let u16_len = (bytes_sz as usize / size_of::<u16>()).min(buf.len());
+        let nul = buf[..u16_len]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(u16_len);
+        Some(String::from_utf16_lossy(&buf[..nul]))
+    }
+}
+
+fn delete_hkcu_value(subkey: &str, value_name: &str) -> bool {
+    let subkey_w = to_wide(subkey);
+    let name_w = to_wide(value_name);
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let deleted = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr())).is_ok();
+        let _ = RegCloseKey(hkey);
+        deleted
+    }
+}
+
+fn delete_empty_hkcu_key(subkey: &str) {
+    let subkey_w = to_wide(subkey);
+    unsafe {
+        let mut hkey = zeroed();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let mut subkeys = 0u32;
+        let mut values = 0u32;
+        let ok = RegQueryInfoKeyW(
+            hkey,
+            PWSTR::null(),
+            None,
+            None,
+            Some(&mut subkeys),
+            None,
+            None,
+            Some(&mut values),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if ok && subkeys == 0 && values == 0 {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()));
+        }
+    }
+}
+
+fn is_winlite_explorer_cmd(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("rust-explorer.exe") || lower.contains("rust-explorer")
+}
+
+/// Auto-heals the legacy v0.4.4 `HKCU\Software\Classes\Folder\shell\open` hijack that broke
+/// Control Panel (`::{26EE0668-A00A-44D7-9371-BEB064C98683}`) and other virtual shell folders.
+fn cleanup_legacy_folder_hijack() -> bool {
+    let cmd_key = "Software\\Classes\\Folder\\shell\\open\\command";
+    let default_cmd = read_hkcu_sz(cmd_key, None);
+    let delegate = read_hkcu_sz(cmd_key, Some("DelegateExecute"));
+
+    let is_winlite = default_cmd.as_deref().is_some_and(is_winlite_explorer_cmd);
+    let is_empty_delegate_broken =
+        delegate.as_deref() == Some("") && default_cmd.as_deref().is_none_or(|s| s.trim().is_empty());
+
+    if is_winlite || is_empty_delegate_broken {
+        let open_w = to_wide("Software\\Classes\\Folder\\shell\\open");
+        let deleted = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(open_w.as_ptr())).is_ok() };
+        delete_empty_hkcu_key("Software\\Classes\\Folder\\shell");
+        delete_empty_hkcu_key("Software\\Classes\\Folder");
+        return deleted;
+    }
+    false
+}
+
 /// Ensures taskbar search, widgets, and default file explorer settings remain intact across
 /// restarts and Windows Updates. Only writes values that have drifted; safe to call on a worker thread.
 pub fn ensure_persistent_settings(keep_default_explorer: bool, custom_explorer: Option<&str>) {
@@ -656,24 +807,58 @@ pub fn ensure_persistent_settings(keep_default_explorer: bool, custom_explorer: 
         }
     }
 
+    // Always clean up legacy `Folder\shell\open` hijacks — never write to `Folder` again.
+    let legacy_cleaned = cleanup_legacy_folder_hijack();
+    let mut assoc_changed = legacy_cleaned;
+
     if keep_default_explorer {
         if let Some(exp) = custom_explorer {
             if Path::new(exp).is_file() {
-                let cmd = format!("\"{exp}\" \"%1\"");
-                let mut assoc_changed = false;
-                for sub in [
-                    "Software\\Classes\\Folder\\shell\\open\\command",
+                let dir_registered = read_hkcu_sz(
                     "Software\\Classes\\Directory\\shell\\open\\command",
-                ] {
-                    assoc_changed |= ensure_hkcu_sz(sub, None, &cmd);
-                    assoc_changed |= ensure_hkcu_sz(sub, Some("DelegateExecute"), "");
-                }
-                if assoc_changed {
-                    unsafe {
-                        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
-                    }
+                    None,
+                )
+                .as_deref()
+                .is_some_and(is_winlite_explorer_cmd);
+                let drive_registered =
+                    read_hkcu_sz("Software\\Classes\\Drive\\shell\\open\\command", None)
+                        .as_deref()
+                        .is_some_and(is_winlite_explorer_cmd);
+
+                // Only maintain `Directory` and `Drive` if the user already opted in (or is
+                // migrating off the legacy `Folder` hijack). Portable/Scoop/restored users are
+                // never silently hijacked.
+                if legacy_cleaned || dir_registered || drive_registered {
+                    let cmd = format!("\"{exp}\" \"%1\"");
+                    assoc_changed |= ensure_hkcu_sz("Software\\Classes\\Directory\\shell", None, "open");
+                    assoc_changed |= ensure_hkcu_sz(
+                        "Software\\Classes\\Directory\\shell\\open\\command",
+                        None,
+                        &cmd,
+                    );
+                    assoc_changed |= delete_hkcu_value(
+                        "Software\\Classes\\Directory\\shell\\open\\command",
+                        "DelegateExecute",
+                    );
+
+                    assoc_changed |= ensure_hkcu_sz("Software\\Classes\\Drive\\shell", None, "open");
+                    assoc_changed |= ensure_hkcu_sz(
+                        "Software\\Classes\\Drive\\shell\\open\\command",
+                        None,
+                        &cmd,
+                    );
+                    assoc_changed |= delete_hkcu_value(
+                        "Software\\Classes\\Drive\\shell\\open\\command",
+                        "DelegateExecute",
+                    );
                 }
             }
+        }
+    }
+
+    if assoc_changed {
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
         }
     }
 }

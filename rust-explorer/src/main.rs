@@ -97,6 +97,15 @@ fn main() {
         }
     }
 
+    if let Some(target) = initial_dir.as_deref() {
+        if rust_explorer::model::is_virtual_shell_path(target) {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(target)
+                .spawn();
+            return;
+        }
+    }
+
     if !new_window {
         let mutex_name = fs_win::to_wide("Local\\RustExplorerSingleInstanceMutex");
         let _mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) };

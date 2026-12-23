@@ -2153,6 +2153,14 @@ unsafe extern "system" fn wnd_proc(
                 let target = String::from_utf8_lossy(slice)
                     .trim_end_matches('\0')
                     .to_string();
+                if cds.dwData == COPYDATA_OPEN_PATH
+                    && rust_explorer::model::is_virtual_shell_path(&target)
+                {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&target)
+                        .spawn();
+                    return LRESULT(1);
+                }
                 let handled = {
                     let mut guard = STATE.lock();
                     if let Some(state) = guard.as_mut() {

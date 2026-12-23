@@ -1,6 +1,6 @@
 //! CLI argument parsing and installation options for `WinLite-Setup.exe`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMode {
@@ -49,6 +49,34 @@ pub fn default_install_dir() -> PathBuf {
         .map(PathBuf::from)
         .map(|base| base.join("WinLite"))
         .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\WinLite"))
+}
+
+/// Infers the install directory during uninstall when `--dir` is not explicitly supplied.
+/// If the running executable is `WinLite-Uninstall.exe` or resides next to a `bin/` folder,
+/// its parent directory is used instead of `default_dir`.
+pub fn infer_uninstall_dir(
+    args: &[String],
+    current_exe: Option<&Path>,
+    default_dir: PathBuf,
+) -> PathBuf {
+    let has_explicit_dir = args
+        .iter()
+        .any(|a| a == "--dir" || a.starts_with("--dir="));
+    if has_explicit_dir {
+        return default_dir;
+    }
+    if let Some(exe) = current_exe {
+        if let Some(parent) = exe.parent() {
+            let is_uninstaller_name = exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("WinLite-Uninstall.exe"));
+            if is_uninstaller_name || parent.join("bin").is_dir() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    default_dir
 }
 
 pub fn parse_cli_args(args: &[String], default_dir: PathBuf) -> InstallOptions {
@@ -169,5 +197,37 @@ mod tests {
         let vb = parse_cli_args(&s(&["--verify-bundle", "--dir", r"C:\Custom"]), def);
         assert_eq!(vb.mode, InstallMode::VerifyBundle);
         assert_eq!(vb.install_dir, PathBuf::from(r"C:\Custom"));
+    }
+
+    #[test]
+    fn infer_uninstall_dir_respects_explicit_dir_and_uninstaller_location() {
+        let def = PathBuf::from("/default/WinLite");
+        let custom_uninst = Path::new("/custom/WinLite/WinLite-Uninstall.exe");
+        let inferred = infer_uninstall_dir(&s(&["--uninstall"]), Some(custom_uninst), def.clone());
+        assert_eq!(inferred, PathBuf::from("/custom/WinLite"));
+
+        // Explicit --dir wins (parse_cli_args will override default_dir)
+        let explicit = infer_uninstall_dir(
+            &s(&["--uninstall", "--dir=/override/WinLite"]),
+            Some(custom_uninst),
+            def.clone(),
+        );
+        assert_eq!(explicit, def);
+
+        // Setup exe in Downloads without a bin/ dir falls back to default_dir
+        let downloads_setup = Path::new("/home/alice/Downloads/WinLite-Setup.exe");
+        let fallback =
+            infer_uninstall_dir(&s(&["--uninstall"]), Some(downloads_setup), def.clone());
+        assert_eq!(fallback, def);
+
+        // Executable next to an actual bin/ directory infers its parent
+        let tmp = std::env::temp_dir().join(format!("winlite-infer-test-{}", std::process::id()));
+        let bin = tmp.join("bin");
+        let _ = std::fs::create_dir_all(&bin);
+        let setup_in_install = tmp.join("setup.exe");
+        let inferred_bin =
+            infer_uninstall_dir(&s(&["--uninstall"]), Some(&setup_in_install), def.clone());
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(inferred_bin, tmp);
     }
 }

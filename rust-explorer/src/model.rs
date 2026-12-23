@@ -895,6 +895,21 @@ pub fn friendly_type_label(is_dir: bool, ext_lower: &str) -> String {
     }
 }
 
+/// Returns `true` for Windows virtual shell namespace targets that native `explorer.exe`
+/// must handle (CLSID paths like Control Panel `::{26EE0668-A00A-44D7-9371-BEB064C98683}`,
+/// `shell:` URIs, `ms-settings:` URIs, or Control Panel `.cpl` applets).
+pub fn is_virtual_shell_path(path: &str) -> bool {
+    let trimmed = path.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("::{")
+        || lower.starts_with("shell:")
+        || lower.starts_with("ms-settings:")
+        || lower.ends_with(".cpl")
+}
+
 pub fn normalize_quick_access_path(path: &str) -> String {
     let norm = path.trim().replace('/', "\\");
     let trimmed = norm.trim_end_matches('\\');
@@ -1151,5 +1166,22 @@ mod tests {
             items.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
             vec!["B", "C", "D", "A"]
         );
+    }
+
+    #[test]
+    fn virtual_shell_path_detection_handles_clsid_shell_settings_and_cpl() {
+        assert!(is_virtual_shell_path("::{26EE0668-A00A-44D7-9371-BEB064C98683}"));
+        assert!(is_virtual_shell_path("  \"::{645FF040-5081-101B-9F08-00AA002F954E}\"  "));
+        assert!(is_virtual_shell_path("shell:RecycleBinFolder"));
+        assert!(is_virtual_shell_path("SHELL:ControlPanelFolder"));
+        assert!(is_virtual_shell_path("ms-settings:display"));
+        assert!(is_virtual_shell_path("appwiz.cpl"));
+        assert!(is_virtual_shell_path(r"C:\Windows\System32\SYSDM.CPL"));
+
+        assert!(!is_virtual_shell_path(""));
+        assert!(!is_virtual_shell_path(r"C:\"));
+        assert!(!is_virtual_shell_path(r"C:\Users\alice\Downloads"));
+        assert!(!is_virtual_shell_path(r"\\wsl.localhost\Ubuntu\home\alice"));
+        assert!(!is_virtual_shell_path("This PC"));
     }
 }

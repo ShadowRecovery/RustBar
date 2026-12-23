@@ -1,7 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use win_lite_installer::{bundle, plan};
-use win_lite_installer::plan::{default_install_dir, parse_cli_args, InstallMode};
+use win_lite_installer::{bundle, plan, reg_safety};
+use win_lite_installer::plan::{
+    default_install_dir, infer_uninstall_dir, parse_cli_args, InstallMode,
+};
 
 #[cfg(windows)]
 mod engine;
@@ -11,7 +13,17 @@ mod ui;
 #[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let opts = parse_cli_args(&args, default_install_dir());
+    let is_uninstall = args.iter().any(|a| a == "--uninstall" || a == "/uninstall");
+    let default_dir = if is_uninstall {
+        infer_uninstall_dir(
+            &args,
+            std::env::current_exe().ok().as_deref(),
+            default_install_dir(),
+        )
+    } else {
+        default_install_dir()
+    };
+    let opts = parse_cli_args(&args, default_dir);
 
     match opts.mode {
         InstallMode::VerifyBundle => match engine::verify_embedded_bundle() {
