@@ -15,8 +15,8 @@ Lightweight native Rust replacements for the heaviest Windows 11 shell surfaces 
 <summary>Silent CLI install & uninstall flags</summary>
 
 ```powershell
-.\WinLite-Setup-v0.4.3-x64.exe --silent [--dir <path>] [--no-taskbar] [--no-explorer] [--no-quicksearch] [--no-autostart] [--desktop-shortcut] [--no-launch]
-.\WinLite-Setup-v0.4.3-x64.exe --uninstall --silent [--remove-data]
+.\WinLite-Setup-v0.4.4-x64.exe --silent [--dir <path>] [--no-taskbar] [--no-explorer] [--no-quicksearch] [--no-autostart] [--desktop-shortcut] [--no-launch]
+.\WinLite-Setup-v0.4.4-x64.exe --uninstall --silent [--remove-data]
 ```
 
 </details>
@@ -83,7 +83,7 @@ bash scripts/build_all.sh
 
 Package installer, portable ZIP, and SHA-256 checksums:
 ```bash
-bash scripts/package_release.sh 0.4.3
+bash scripts/package_release.sh 0.4.4
 ```
 
 Or integrate/restore local builds directly with the reversible PowerShell script (`HKCU`-only):
