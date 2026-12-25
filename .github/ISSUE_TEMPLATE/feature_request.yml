@@ -1,36 +1,12 @@
 name: Feature request
-description: Suggest an improvement or new feature for Win-Lite
-labels: ["enhancement"]
+description: An idea for RustBar
+labels: [enhancement]
 body:
-  - type: dropdown
-    id: component
+  - type: textarea
     attributes:
-      label: Component
-      options:
-        - rust-taskbar
-        - quicksearch
-        - rust-explorer
-        - win-lite-settings
-        - win-lite-installer
-        - win-lite-core
+      label: What would you like
     validations:
       required: true
   - type: textarea
-    id: problem
     attributes:
-      label: Problem or use case
-      description: What limitation or workflow problem are you trying to solve?
-    validations:
-      required: true
-  - type: textarea
-    id: proposal
-    attributes:
-      label: Proposed behavior
-      description: Describe how you would like this feature to work.
-    validations:
-      required: true
-  - type: textarea
-    id: alternatives
-    attributes:
-      label: Alternatives considered
-      description: Optional notes on workarounds or other approaches.
+      label: What problem does it solve

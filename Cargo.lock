@@ -120,19 +120,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quicksearch"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde",
- "serde_json",
- "toml",
- "win-lite-core",
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -151,26 +138,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-explorer"
+name = "rustbar"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
- "win-lite-core",
+ "rustbar-core",
+ "serde",
+ "serde_json",
+ "toml",
  "windows",
  "windows-core",
 ]
 
 [[package]]
-name = "rust-taskbar"
+name = "rustbar-core"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
- "serde",
- "serde_json",
- "toml",
- "win-lite-core",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "rustbar-setup"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+ "parking_lot",
+ "rustbar-core",
+ "windows",
 ]
 
 [[package]]
@@ -305,41 +302,6 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "win-lite-core"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "windows",
- "windows-core",
-]
-
-[[package]]
-name = "win-lite-installer"
-version = "0.4.5"
-dependencies = [
- "crc32fast",
- "miniz_oxide",
- "parking_lot",
- "win-lite-core",
- "windows",
-]
-
-[[package]]
-name = "win-lite-settings"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "quicksearch",
- "rust-explorer",
- "rust-taskbar",
- "serde",
- "serde_json",
- "win-lite-core",
- "windows",
- "windows-core",
-]
 
 [[package]]
 name = "windows"

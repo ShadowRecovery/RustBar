@@ -1,5 +1,6 @@
-[target.i686-pc-windows-gnullvm]
-rustflags = ["-C", "link-arg=-lunwind"]
+# Link the C runtime into the programs, so they run without the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
 
-[target.aarch64-pc-windows-gnullvm]
-rustflags = ["-C", "link-arg=-lunwind"]
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

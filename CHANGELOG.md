@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org).
+
+## [0.1.0] - 2026-12-25
+
+First release. Built on [Win-Lite](https://github.com/Watchdogitsme/Win-lite) 0.4.5.
+
+### Added
+
+- Search button next to Start
+- Liquid glass popups and a Gaussian blur on the bar
+- Spring-based motion, drawn on the graphics card, with closing animations
+- Restart after a crash, using Windows Task Scheduler
+- **Quit RustBar** in the taskbar's right-click menu
+- Installer and uninstaller for the taskbar alone
+
+### Changed
+
+- The project is the taskbar only: File Explorer, Start menu, search and settings apps are not included
+- The Task View button is hidden by default
+
+### Fixed
+
+- Windows asking for administrator permission can be opened from the taskbar
+- The taskbar hides for fullscreen windows that Windows still marks as maximized

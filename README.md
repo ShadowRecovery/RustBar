@@ -1,116 +1,118 @@
-# Win-Lite
+# RustBar
 
-Lightweight native Rust replacements for the heaviest **Windows 10 (1809+) and Windows 11** shell surfaces — Start Menu, Search, File Explorer, Taskbar, and flyouts — built with Win32, Direct2D/DirectWrite, and DWM backdrops. Supports **x64 (64-bit), x86 (32-bit), and ARM64**.
+**A lightweight native taskbar for Windows 11, written in Rust, with glass popups, spring animations and a built-in radio.**
 
-![Win-Lite desktop showing Tokyo Night Settings and Rust Taskbar with Lofi Radio](docs/screenshots/desktop-hero.jpg)
+[![CI](https://github.com/ShadowRecovery/RustBar/actions/workflows/ci.yml/badge.svg)](https://github.com/ShadowRecovery/RustBar/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ShadowRecovery/RustBar)](https://github.com/ShadowRecovery/RustBar/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Install (Recommended)
+> RustBar is experimental. It replaces part of the Windows shell, so read [Good to know](#good-to-know) first.
 
-1. Download the installer for your architecture from the [GitHub Releases](https://github.com/Watchdogitsme/Win-lite/releases) page and run it:
-   - **x64 (64-bit):** `WinLite-Setup-vX.Y.Z-x64.exe` (or `WinLite-vX.Y.Z-win64-portable.zip`)
-   - **x86 (32-bit):** `WinLite-Setup-vX.Y.Z-x86.exe` (or `WinLite-vX.Y.Z-win32-portable.zip`)
-   - **ARM64:** `WinLite-Setup-vX.Y.Z-arm64.exe` (or `WinLite-vX.Y.Z-arm64-portable.zip`)
-   - Installs per-user under `%LOCALAPPDATA%\WinLite` (**no admin rights required**).
-2. Pick the components you want, whether to start with Windows, and optional Desktop shortcuts.
-3. Uninstall anytime from **Windows Settings → Installed apps → Win-Lite** or the Start Menu **Uninstall Win-Lite** shortcut to restore stock Windows defaults.
+## Features
 
-> **Windows 10 compatibility:** Automatically falls back to legacy acrylic blur (`SetWindowCompositionAttribute`), `Segoe UI` + `Segoe MDL2 Assets` fonts, `SearchApp.exe`/`SearchUI.exe` guardian targets, and left-aligned default Start Menu placement.
+- **Taskbar:** Start and search buttons, pinned and running apps with window previews, drag to reorder, multiple monitors, hides itself for fullscreen apps, optional auto-hide
+- **Built-in radio:** ten stations in one click, with automatic reconnecting, alongside controls for whatever else is playing
+- **Look:** plain Gaussian blur on the bar, liquid glass popups, content that fades at scroll edges instead of being cut off
+- **Motion:** spring-based opening and closing, gliding icons, drawn on the graphics card
+- **Quick settings:** Wi-Fi, Bluetooth, power mode, themes, audio mixer, volume and monitor brightness
+- **Also:** notification center, calendar with a focus timer, hidden tray icons, volume overlay, `Alt+Tab` and `Win+Tab` replacements
 
-<details>
-<summary>Silent CLI install & uninstall flags</summary>
+## Install
+
+1. Download `RustBar-Setup.exe` from the [latest release](https://github.com/ShadowRecovery/RustBar/releases/latest).
+2. Run it. The installer is not code-signed, so Windows SmartScreen asks you to confirm: **More info**, then **Run anyway**.
+3. Choose whether RustBar starts with Windows and restarts after a crash, then click **Install**.
+
+It installs for your account only, in `%LOCALAPPDATA%\RustBar`. No administrator rights are needed. Each release lists the installer's SHA-256 in `SHA256SUMS.txt`.
+
+**Requirements:** Windows 11, 64-bit.
+
+## Using it
+
+| Do this | To |
+| --- | --- |
+| Click Start or search | Open Windows' Start menu or search |
+| Right-click Start | Terminal, Task Manager, Run, lock, restart, shut down |
+| Right-click an empty part of the bar | Task Manager, show or hide the music player, auto-hide, **Quit RustBar** |
+| Click the music button | Play the radio |
+
+**Quit RustBar** brings the Windows taskbar back. If the taskbar ever stays hidden, run:
 
 ```powershell
-.\WinLite-Setup-v0.4.5-x64.exe --silent [--dir <path>] [--no-taskbar] [--no-explorer] [--no-quicksearch] [--no-autostart] [--desktop-shortcut] [--no-launch]
-.\WinLite-Setup-v0.4.5-x64.exe --uninstall --silent [--remove-data]
+& "$env:LOCALAPPDATA\RustBar\bin\rustbar.exe" --restore-native
+```
+
+## Configuration
+
+RustBar writes `%LOCALAPPDATA%\RustBar\config.toml` on first run. Restart RustBar after editing it.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `position` | `"bottom"` | `"bottom"` or `"top"` |
+| `alignment` | `"center"` | `"center"` or `"left"` |
+| `height_px` | `48` | Height of the bar, 36 to 72 |
+| `show_search` | `true` | Search button |
+| `show_task_view` | `false` | Task View button |
+| `show_media_player` | `true` | Music player and radio |
+| `auto_hide` | `false` | Hide the bar until the pointer reaches the edge |
+| `replace_alt_tab` | `true` | Use RustBar's `Alt+Tab` |
+| `replace_task_view` | `true` | Use RustBar's `Win+Tab` |
+| `freeze_widgets` | `true` | Suspend Windows Widgets while RustBar runs |
+| `custom_explorer` | `""` | Path of a file manager to use instead of Explorer |
+| `custom_launcher` | `""` | Path of a launcher for the Start and search buttons |
+
+To turn the glass effect off, create an empty file at `%LOCALAPPDATA%\RustBar\glass.off`.
+
+## Uninstall
+
+Use **Settings > Apps > Installed apps > RustBar**, or **Uninstall RustBar** in the Start menu. It brings back the Windows taskbar and removes the startup entry, the restart task and the shortcuts. Your settings and pins are kept unless you ask to remove them.
+
+<details>
+<summary>Silent install and uninstall</summary>
+
+```powershell
+.\RustBar-Setup.exe --silent [--dir <folder>] [--no-autostart] [--no-keep-running] [--no-launch] [--lang <code>]
+.\RustBar-Setup.exe --uninstall --silent [--remove-data]
 ```
 
 </details>
 
-## What's Included
+## Build from source
 
-- **QuickSearch & Start Menu** — Instant Spotlight launcher (`Alt+Space`), Start Menu (`Win`), built-in calculator, unit conversions, settings palette, and folder-scoped search.
-- **Rust Explorer** — Tabbed native File Explorer (`Win+E`) with dual-pane mode, Windows 11–style 8 View modes, Undo/Redo, built-in Recycle Bin, native shell context menus, archive extract/compress, WSL browsing, and OLE drag-and-drop.
-- **Rust Taskbar** — Minimal taskbar with smooth Quick Settings, Notification Center, collapsible Calendar & Focus bar, system tray overflow with native app context menus, and multi-monitor support.
-- **Win-Lite Settings** — Central settings and theme studio (Default Windows Light/Dark, OLED Obsidian, Linear Dark, Vision Glass, Catppuccin, Tokyo Night, and Custom themes) synced across all apps.
+You need [Rust](https://rustup.rs) and the Visual Studio Build Tools with the **Desktop development with C++** workload, which includes the Windows SDK.
 
-## Memory Footprint
-
-Measured live on Windows 11 (x64 release build):
-
-| App | Working Set | Private Commit | Notes |
-| --- | ---: | ---: | --- |
-| **QuickSearch** (`quicksearch.exe`) | ~5 MB | ~5 MB | Always running; releases render target on hide |
-| **Rust Taskbar** (`rust-taskbar.exe`) | ~46 MB | ~21 MB | Always visible taskbar, clock & tray |
-| **Rust Explorer** (`rust-explorer.exe`) | ~35–65 MB active / **~2 MB idle** | ~45 MB | On-demand; trims working set when idle, 0 MB closed |
-| **Win-Lite Settings** (`win-lite-settings.exe`) | ~42 MB | ~27 MB | On-demand; 0 MB closed |
-| **Background total** (QuickSearch + Taskbar) | **~51 MB** | **~26 MB** | Steady-state footprint with no Explorer open |
-
-> *Working Set* is physical RAM actively mapped; *Private Commit* includes virtual memory backed by Windows Shell/COM libraries and software Direct2D (`WARP`) buffers. Numbers vary slightly by DPI scaling, open tabs, and thumbnails.
-
-## Screenshots
-
-**Taskbar & Lofi Radio**
-
-![Rust Taskbar with Lofi Radio player](docs/screenshots/taskbar.png)
-
-| Start Menu & App Folders | Spotlight Search (`Alt+Space`) |
-| :---: | :---: |
-| ![Start Menu with pinned apps, All Apps, and folder support](docs/screenshots/start-menu.png) | ![Spotlight search bar](docs/screenshots/spotlight-bar.png)<br><br>![Spotlight search results](docs/screenshots/spotlight-search.png) |
-
-| Rust Explorer (Tabs & WSL) | Settings & Theme Studio |
-| :---: | :---: |
-| ![Rust Explorer with tabs and WSL browsing](docs/screenshots/explorer.png) | ![Win-Lite Settings appearance and theme presets](docs/screenshots/settings-themes.png) |
-
-**Task View & Virtual Desktops**
-
-![Task View overlay with window previews and virtual desktops](docs/screenshots/task-view.png)
-
-## Shortcuts & Quick Usage
-
-- **Start Menu:** Press `Win` or click the taskbar Start button
-- **Search / Spotlight:** Press `Alt+Space` or `Win+S`
-- **File Explorer:** Press `Win+E` or open any folder (`rust-explorer.exe`)
-- **Restore stock taskbar:** Run `rust-taskbar.exe --restore-native` or exit from the tray menu
-- **Settings & Themes:** Click the gear icon in Rust Explorer or launch `win-lite-settings.exe`
-
-## Safe & Reversible
-
-- **100% per-user (`HKCU`):** Requires no administrator privileges.
-- **Non-destructive:** Never modifies Windows system files or `Winlogon\Shell`.
-- **Clean uninstall:** Automatically restores the native Windows taskbar, search box, and folder associations.
-
-## Code Signing & SmartScreen
-
-Release binaries are currently **unsigned** while the project builds community adoption, so Windows Defender SmartScreen may display an *"Unknown publisher"* warning (click **More info → Run anyway** only after verifying your download).
-
-All releases are compiled strictly from this public repository on GitHub-hosted runners and include `SHA256SUMS.txt` plus **GitHub Build Provenance Attestations** (SLSA / Sigstore, starting with the next release after workflow setup). See [CODE_SIGNING.md](CODE_SIGNING.md) for verification commands (`gh attestation verify` and `Get-FileHash`), build provenance details, and our code-signing roadmap.
-
-<details>
-<summary>Building from source (Developers)</summary>
-
-Workspace crates: `win-lite-core`, `quicksearch`, `rust-explorer`, `rust-taskbar`, `win-lite-settings`, `win-lite-installer`.
-
-Run unit tests:
-```bash
-cargo test --workspace --lib
-```
-
-Cross-compile release binaries from WSL/Linux (requires `cargo-zigbuild`):
-```bash
-bash scripts/build_all.sh        # x64 (default)
-bash scripts/build_all.sh all    # x64, x86 (32-bit), and arm64
-```
-
-Package installer, portable ZIP, and SHA-256 checksums:
-```bash
-bash scripts/package_release.sh 0.4.5       # all architectures
-bash scripts/package_release.sh 0.4.5 x64   # single architecture (x64, x86, or arm64)
-```
-
-Or integrate/restore local builds directly with the reversible PowerShell script (`HKCU`-only):
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install_all.ps1
-powershell -ExecutionPolicy Bypass -File .\scripts\install_all.ps1 -Restore
+git clone https://github.com/ShadowRecovery/RustBar
+cd RustBar
+cargo build --release -p rustbar
+cargo build --release -p rustbar-setup
 ```
 
-</details>
+Build in that order: the installer packs the `rustbar.exe` built by the first command. Both land in `target\release`. Run the tests with `cargo test --release`.
+
+| Folder | Holds |
+| --- | --- |
+| `taskbar/` | The taskbar |
+| `core/` | Drawing, glass, motion and Win32 helpers |
+| `setup/` | The installer and uninstaller |
+
+## Good to know
+
+- **What it changes:** RustBar hides the Windows taskbar while it runs, installs a keyboard hook for `Alt+Tab` and `Win+Tab`, and suspends Widgets. Quitting undoes these.
+- **Privacy:** there is no telemetry. It goes online only to play the radio station you choose.
+- **Radio:** the stations belong to their broadcasters and can change or go offline. They are not covered by this project's licence.
+- **Antivirus:** unsigned programs that hook the keyboard and hide the taskbar can be flagged. The full source is here to check, and you can build it yourself.
+- **Languages:** the installer comes in eight languages. The taskbar is mostly English.
+- **Testing:** developed and tested on 64-bit Windows 11. Other versions are untested.
+
+## Contributing
+
+Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
+## Credits
+
+RustBar is built on [Win-Lite](https://github.com/Watchdogitsme/Win-lite) by [Watchdogitsme](https://github.com/Watchdogitsme), who wrote the original taskbar, shared renderer and installer. RustBar redesigns the taskbar's look and motion and packages it on its own. The original commit history is kept.
+
+## License
+
+[MIT](LICENSE). Copyright (c) 2026 ShadowRecovery and Watchdogitsme.
