@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "rustbar"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "parking_lot",
  "rustbar-core",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "rustbar-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "parking_lot",
  "windows",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "rustbar-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crc32fast",
  "miniz_oxide",

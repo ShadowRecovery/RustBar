@@ -2,6 +2,16 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org).
 
+## [0.1.1] - 2026-12-25
+
+### Fixed
+
+- The uninstaller no longer treats characters such as `&` or `%` in its folder name as part of a command
+
+### Changed
+
+- The README explains what RustBar reads from notifications and why it uses keyboard and mouse hooks
+
 ## [0.1.0] - 2026-12-25
 
 First release. Built on [Win-Lite](https://github.com/Watchdogitsme/Win-lite) 0.4.5.

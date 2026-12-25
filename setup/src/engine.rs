@@ -319,14 +319,13 @@ pub fn schedule_self_delete(install_dir: &Path) {
     let Ok(me) = std::env::current_exe() else {
         return;
     };
-    let script = format!(
-        "ping 127.0.0.1 -n 3 >nul & del /F /Q \"{}\" & rmdir /Q \"{}\"",
-        me.display(),
-        install_dir.display()
-    );
-    // Passed raw: cmd does not understand the escaping that `arg` would add around the quotes.
+    // The paths travel as environment variables and are read with delayed expansion, so no
+    // character in them (`&`, `%`, `^`) is ever taken as part of the command.
+    let script = "ping 127.0.0.1 -n 3 >nul & del /F /Q \"!RUSTBAR_SELF!\" & rmdir /Q \"!RUSTBAR_DIR!\"";
     let _ = Command::new("cmd.exe")
-        .raw_arg(format!("/S /C \"{script}\""))
+        .raw_arg(format!("/V:ON /S /C \"{script}\""))
+        .env("RUSTBAR_SELF", &me)
+        .env("RUSTBAR_DIR", install_dir)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::null())

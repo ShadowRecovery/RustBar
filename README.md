@@ -106,6 +106,8 @@ Build in that order: the installer packs the `rustbar.exe` built by the first co
 
 - **What it changes:** RustBar hides the Windows taskbar while it runs, installs a keyboard hook for `Alt+Tab` and `Win+Tab`, and suspends Widgets. Quitting undoes these.
 - **Privacy:** there is no telemetry. It goes online only to play the radio station you choose.
+- **Notifications:** to show them in its notification center, RustBar may read the Windows notification database. It works on a temporary copy, which it deletes straight after reading. Nothing is sent anywhere.
+- **Input hooks:** a keyboard hook provides `Alt+Tab` and `Win+Tab`. A mouse hook, active for popups, closes them when you click elsewhere. Keys and clicks are not recorded.
 - **Radio:** the stations belong to their broadcasters and can change or go offline. They are not covered by this project's licence.
 - **Antivirus:** unsigned programs that hook the keyboard and hide the taskbar can be flagged. The full source is here to check, and you can build it yourself.
 - **Languages:** the installer comes in eight languages. The taskbar is mostly English.
