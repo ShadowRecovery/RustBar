@@ -13,6 +13,8 @@ mod media;
 #[cfg(windows)]
 mod notifications;
 #[cfg(windows)]
+mod recent;
+#[cfg(windows)]
 mod shell_guardian;
 #[cfg(windows)]
 mod sys_info;

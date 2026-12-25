@@ -556,6 +556,20 @@ pub fn shell_open(target: &str, args: &str) {
     }
 }
 
+pub fn run_as_admin(target: &str, args: &str) {
+    let (verb, file, params) = (to_wide("runas"), to_wide(target), to_wide(args));
+    unsafe {
+        let _ = windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+    }
+}
+
 pub fn launch_app(target: &str, args: &str, cfg: &Config) {
     let trimmed = target.trim();
     if trimmed.is_empty() {

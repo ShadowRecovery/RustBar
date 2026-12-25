@@ -2,6 +2,17 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org).
 
+## [0.2.0] - 2026-12-25
+
+### Added
+
+- `Win`+number shortcuts for the first ten apps
+- `Ctrl`+`Shift`+click to run an app as administrator
+- **End task** in the app menu
+- Recent files in the app menu
+- Drop files onto an app to open them in it
+- A RustBar icon of its own
+
 ## [0.1.1] - 2026-12-25
 
 ### Fixed

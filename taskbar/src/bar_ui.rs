@@ -27,7 +27,7 @@ use crate::win_util::{
     apply_acrylic_backdrop, apply_pill_window_region, apply_taskbar_backdrop, enable_dark_win32_menus,
     inject_dummy_mask_key, launch_app, load_embedded_app_icon, module_handle, read_lnk_aumid,
     read_system_theme_and_accent, resolve_lnk_target, shell_open, to_wide,
-    toggle_search, toggle_start_menu, trim_working_set, AsyncIconStore, RUSTBAR_INJECT_TAG,
+    run_as_admin, toggle_search, toggle_start_menu, trim_working_set, AsyncIconStore, RUSTBAR_INJECT_TAG,
 };
 use crate::window_tracker::{
     activate_or_toggle_window, clear_dirty_flag, clear_fullscreen_flag, clear_native_tray_flag,
@@ -59,6 +59,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use rustbar_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -307,6 +309,19 @@ unsafe extern "system" fn taskbar_ll_keyboard_proc(
                 }
             }
 
+            // Win+1..9 and Win+0 open the first ten apps on the bar, as Windows does.
+            if (0x30..=0x39).contains(&kb.vkCode) && is_down && bar_raw != 0 {
+                let held = |vk: u16| GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000 != 0;
+                let win = held(VK_LWIN.0) || held(VK_RWIN.0);
+                if win && !held(VK_CONTROL.0) && !held(VK_MENU.0) && !held(VK_SHIFT.0) {
+                    inject_dummy_mask_key();
+                    let index = (kb.vkCode as usize + 10 - 0x31) % 10;
+                    let bar = HWND(bar_raw as *mut _);
+                    let _ = PostMessageW(bar, WM_APP_APP_NUMBER, WPARAM(index), LPARAM(0));
+                    return LRESULT(1);
+                }
+            }
+
             if kb.vkCode == VK_TAB.0 as u32 {
                 if is_down {
                     let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
@@ -386,6 +401,8 @@ const TIMER_CLOCK_STATUS: usize = 101;
 const TIMER_GUARDIAN: usize = 102;
 const TIMER_FULLSCREEN_CHECK: usize = 103;
 const TIMER_TOOLTIP: usize = 105;
+/// Win+1 to Win+0, posted by the keyboard hook with the app's position.
+const WM_APP_APP_NUMBER: u32 = 0x8000 + 90;
 const TIMER_AUTOHIDE: usize = 106;
 const TIMER_AUTOHIDE_ANIM: usize = 107;
 const TIMER_PREVIEW_LEAVE: usize = 108;
@@ -2370,6 +2387,7 @@ pub fn run_taskbar() {
         let _ = SetTimer(hwnd, TIMER_CLOCK_STATUS, 1000, None);
         let _ = SetTimer(hwnd, TIMER_GUARDIAN, 5000, None);
         let _ = SetTimer(hwnd, TIMER_FULLSCREEN_CHECK, 2000, None);
+        DragAcceptFiles(hwnd, true);
         if cfg.auto_hide {
             let _ = SetTimer(hwnd, TIMER_AUTOHIDE, 50, None);
         }
@@ -3406,6 +3424,79 @@ fn show_bar_context_menu(hwnd: HWND) {
     }
 }
 
+/// Ending Explorer would take the desktop with it, and the frame host holds many apps at once.
+fn can_end_task(item: &TaskbarItem) -> bool {
+    !item.windows.is_empty()
+        && item.windows.iter().all(|w| {
+            let exe = w.exe_path.to_ascii_lowercase();
+            !exe.ends_with("\\explorer.exe") && !exe.ends_with("\\applicationframehost.exe")
+        })
+}
+
+/// The program behind a taskbar button: its open window's, or else what is pinned.
+fn app_program(item: &TaskbarItem) -> Option<String> {
+    item.windows
+        .first()
+        .map(|w| w.exe_path.clone())
+        .or_else(|| item.pinned.as_ref().map(|pin| pin.target.clone()))
+}
+
+/// Files dropped onto an app's button open in that app.
+unsafe fn open_dropped_files(drop: HDROP) {
+    let mut point = POINT::default();
+    let _ = DragQueryPoint(drop, &mut point);
+    let (item, cfg) = {
+        let g = bar_lock().lock();
+        let item = match g.layout.hit_test(point.x as f32, point.y as f32) {
+            BarHitTarget::AppItem(idx) => g.items.get(idx).cloned(),
+            _ => None,
+        };
+        (item, g.cfg.clone())
+    };
+    let count = DragQueryFileW(drop, u32::MAX, None);
+    let files: Vec<String> = (0..count)
+        .map(|i| {
+            let mut path = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+            let length = DragQueryFileW(drop, i, Some(&mut path)) as usize;
+            format!("\"{}\"", String::from_utf16_lossy(&path[..length]))
+        })
+        .collect();
+    DragFinish(drop);
+    let Some(item) = item else {
+        return;
+    };
+    // A pin knows how to start the app; a running app without one is started from its program.
+    let target = item.pinned.as_ref().map(|pin| pin.target.clone()).or_else(|| app_program(&item));
+    if let Some(target) = target.filter(|_| !files.is_empty()) {
+        launch_app(&target, &files.join(" "), &cfg);
+    }
+}
+
+/// What Win+number does: start the app, show or minimise its window, or step through several.
+fn activate_app_number(hwnd: HWND, index: usize) {
+    let (item, cfg) = {
+        let g = bar_lock().lock();
+        (g.items.get(index).cloned(), g.cfg.clone())
+    };
+    let Some(item) = item else {
+        return;
+    };
+    hide_flyout();
+    match item.windows.len() {
+        0 => {
+            if let Some(pin) = &item.pinned {
+                launch_app(&pin.target, &pin.args, &cfg);
+            }
+        }
+        count => {
+            let next = item.windows.iter().position(|w| w.is_active).map_or(0, |i| (i + 1) % count);
+            let window = &item.windows[next];
+            activate_or_toggle_window(window.hwnd, count == 1, window.is_active);
+        }
+    }
+    refresh_windows_and_repaint(hwnd);
+}
+
 fn show_app_context_menu(hwnd: HWND, item_idx: usize) {
     let (item, cfg) = {
         let g = bar_lock().lock();
@@ -3425,6 +3516,15 @@ fn show_app_context_menu(hwnd: HWND, item_idx: usize) {
         )
         .with_glyph(if is_pinned { "\u{E77A}" } else { "\u{E718}" }),
     ];
+    let recent = app_program(&item).map_or_else(Vec::new, |exe| crate::recent::files_for(&exe, 8));
+    if !recent.is_empty() {
+        items.push(MenuItem::separator());
+        items.push(MenuItem::header("Recent".to_string()));
+        for (i, file) in recent.iter().enumerate() {
+            let label = file.name.chars().take(48).collect::<String>();
+            items.push(MenuItem::action(IDM_APP_BASE + 20 + i, label).with_glyph("\u{E8A5}"));
+        }
+    }
     if has_windows {
         items.push(MenuItem::separator());
         let close_lbl = if item.windows.len() > 1 {
@@ -3437,6 +3537,10 @@ fn show_app_context_menu(hwnd: HWND, item_idx: usize) {
                 .with_glyph("\u{E8BB}")
                 .with_danger(true),
         );
+    }
+
+    if can_end_task(&item) {
+        items.push(MenuItem::action(IDM_APP_BASE + 6, "End task").with_danger(true));
     }
 
     let Some(cmd) = show_tb_menu(hwnd, cfg.position, &items) else {
@@ -3534,6 +3638,16 @@ fn show_app_context_menu(hwnd: HWND, item_idx: usize) {
         x if x == IDM_APP_BASE + 5 => {
             for w in &item.windows {
                 close_window(w.hwnd);
+            }
+            refresh_windows_and_repaint(hwnd);
+        }
+        x if (IDM_APP_BASE + 20..IDM_APP_BASE + 20 + recent.len()).contains(&x) => {
+            let shortcut = &recent[x - IDM_APP_BASE - 20].shortcut;
+            shell_open(&shortcut.to_string_lossy(), "");
+        }
+        x if x == IDM_APP_BASE + 6 => {
+            for w in &item.windows {
+                let _ = rustbar_core::guardian::terminate_pid(w.pid);
             }
             refresh_windows_and_repaint(hwnd);
         }
@@ -4004,6 +4118,14 @@ unsafe extern "system" fn bar_wnd_proc(
             if hide_native && !peeking && !standalone && !crate::tray::is_native_hide_suppressed() {
                 ensure_native_taskbars_hidden();
             }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            open_dropped_files(HDROP(wparam.0 as *mut _));
+            LRESULT(0)
+        }
+        WM_APP_APP_NUMBER => {
+            activate_app_number(hwnd, wparam.0);
             LRESULT(0)
         }
         WM_APP_FULLSCREEN_CHECK => {
@@ -4928,6 +5050,25 @@ unsafe extern "system" fn bar_wnd_proc(
             if was_drag_moved {
                 invalidate_hwnd(hwnd);
                 return LRESULT(0);
+            }
+
+            // Ctrl+Shift+click starts the app as administrator.
+            let held = |vk: u16| GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000 != 0;
+            if let BarHitTarget::AppItem(idx) = hit {
+                if held(VK_CONTROL.0) && held(VK_SHIFT.0) {
+                    if let Some(item) = items.get(idx) {
+                        let start = match (&item.pinned, item.windows.first()) {
+                            (Some(pin), _) => Some((pin.target.clone(), pin.args.clone())),
+                            (None, Some(w)) => Some((w.exe_path.clone(), String::new())),
+                            _ => None,
+                        };
+                        if let Some((target, args)) = start {
+                            hide_flyout();
+                            run_as_admin(&target, &args);
+                        }
+                    }
+                    return LRESULT(0);
+                }
             }
 
             match hit {

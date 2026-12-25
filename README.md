@@ -1,3 +1,5 @@
+<img src="assets/icon.png" width="96" alt="RustBar icon">
+
 # RustBar: a lightweight taskbar for Windows 11
 
 **A free, open-source Windows 11 taskbar replacement written in Rust. One small native program with a blurred bar, glass popups, smooth spring animations and a built-in lofi radio.**
@@ -41,6 +43,10 @@ It installs for your account only, in `%LOCALAPPDATA%\RustBar`. No administrator
 | Right-click Start | Terminal, Task Manager, Run, lock, restart, shut down |
 | Right-click an empty part of the bar | Task Manager, show or hide the music player, auto-hide, **Quit RustBar** |
 | Click the music button | Play the radio |
+| `Win`+`1` to `0` | Open or switch to the first ten apps |
+| `Ctrl`+`Shift`+click an app | Run it as administrator |
+| Right-click an app | Recent files, pin, close or **End task** |
+| Drop files onto an app | Open them in it |
 
 **Quit RustBar** brings the Windows taskbar back. If the taskbar ever stays hidden, run:
 
