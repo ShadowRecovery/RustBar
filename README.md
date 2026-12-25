@@ -1,12 +1,18 @@
-# RustBar
+# RustBar: a lightweight taskbar for Windows 11
 
-**A lightweight native taskbar for Windows 11, written in Rust, with glass popups, spring animations and a built-in radio.**
+**A free, open-source Windows 11 taskbar replacement written in Rust. One small native program with a blurred bar, glass popups, smooth spring animations and a built-in lofi radio.**
 
 [![CI](https://github.com/ShadowRecovery/RustBar/actions/workflows/ci.yml/badge.svg)](https://github.com/ShadowRecovery/RustBar/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ShadowRecovery/RustBar)](https://github.com/ShadowRecovery/RustBar/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > RustBar is experimental. It replaces part of the Windows shell, so read [Good to know](#good-to-know) first.
+
+## Why RustBar
+
+- **Lightweight:** about 1.3 MB, native Win32 and Direct2D, no Electron and no web view
+- **A real replacement:** it draws its own taskbar instead of restyling the Windows one, as tools such as TranslucentTB do
+- **Private and free:** MIT licensed, no telemetry, no account, no administrator rights
 
 ## Features
 
@@ -104,6 +110,17 @@ Build in that order: the installer packs the `rustbar.exe` built by the first co
 - **Antivirus:** unsigned programs that hook the keyboard and hide the taskbar can be flagged. The full source is here to check, and you can build it yourself.
 - **Languages:** the installer comes in eight languages. The taskbar is mostly English.
 - **Testing:** developed and tested on 64-bit Windows 11. Other versions are untested.
+
+## FAQ
+
+**Is there a lightweight taskbar for Windows 11?**
+RustBar is one: a single native program of about 1.3 MB that replaces the Windows taskbar.
+
+**Can it make the taskbar blurred or transparent?**
+RustBar draws its own bar with a Gaussian blur. If you only want to restyle the Windows taskbar, a tool such as TranslucentTB suits you better.
+
+**Can I get my Windows taskbar back?**
+Yes. Choose **Quit RustBar** or uninstall it.
 
 ## Contributing
 
