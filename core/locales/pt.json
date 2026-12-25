@@ -26,5 +26,8 @@
   "tb.auto_hide": "Ocultar barra automaticamente",
   "tb.task_manager": "Gerenciador de Tarefas",
   "setup.crash_title": "Reiniciar após uma falha",
-  "setup.crash_desc": "O Windows verifica a cada minuto. Ainda pode fechá-lo"
+  "setup.crash_desc": "O Windows verifica a cada minuto. Ainda pode fechá-lo",
+  "tb.settings": "Configurações RustBar",
+  "qs.footer_hint": "↵ Abrir  •  Ctrl+↵ Pasta  •  Tab Copiar  •  Esc Fechar",
+  "qs.pinned": "Fixados"
 }

@@ -2,6 +2,16 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org).
 
+## [0.3.0] - 2026-12-25
+
+### Added
+
+- RustBar Start: a Start menu and search, opened with the Windows key or the bar's buttons, from Win-Lite's QuickSearch
+
+### Changed
+
+- Start does not pause Windows' own Start and search processes, or change Windows settings, unless you turn that on
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build the taskbar
-        run: cargo build --release -p rustbar
+        run: cargo build --release -p rustbar -p rustbar-start
       - name: Build the installer
         run: cargo build --release -p rustbar-setup
       - name: Check the installer contains the taskbar

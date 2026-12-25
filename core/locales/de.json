@@ -26,5 +26,8 @@
   "tb.auto_hide": "Automatisch ausblenden",
   "tb.task_manager": "Task-Manager",
   "setup.crash_title": "Nach einem Absturz neu starten",
-  "setup.crash_desc": "Windows prüft jede Minute. Beenden funktioniert weiterhin"
+  "setup.crash_desc": "Windows prüft jede Minute. Beenden funktioniert weiterhin",
+  "tb.settings": "RustBar-Einstellungen",
+  "qs.footer_hint": "↵ Öffnen  •  Strg+↵ Ordner  •  Tab Kopieren  •  Esc Schließen",
+  "qs.pinned": "Angeheftet"
 }

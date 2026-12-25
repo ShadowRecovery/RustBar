@@ -3,7 +3,8 @@
 pub const BUNDLE_MAGIC: &[u8; 4] = b"RBAR";
 pub const BUNDLE_VERSION: u32 = 1;
 
-pub const PROGRAM: &str = "rustbar.exe";
+/// The taskbar first; it is what the shortcuts and Installed apps point at.
+pub const PROGRAMS: [&str; 2] = ["rustbar.exe", "rustbar-start.exe"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundledFile {

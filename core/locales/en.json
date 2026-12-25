@@ -26,5 +26,8 @@
   "tb.auto_hide": "Auto-hide taskbar",
   "tb.task_manager": "Task Manager",
   "setup.crash_title": "Restart after a crash",
-  "setup.crash_desc": "Windows checks every minute. Quitting it yourself still works"
+  "setup.crash_desc": "Windows checks every minute. Quitting it yourself still works",
+  "tb.settings": "RustBar Settings",
+  "qs.footer_hint": "↵ Open  •  Ctrl+↵ Folder  •  Tab Copy  •  Esc Close",
+  "qs.pinned": "Pinned"
 }

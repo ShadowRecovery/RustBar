@@ -26,5 +26,8 @@
   "tb.auto_hide": "タスクバーを自動的に隠す",
   "tb.task_manager": "タスクマネージャー",
   "setup.crash_title": "クラッシュ後に再起動",
-  "setup.crash_desc": "Windows が毎分確認します。手動で終了することもできます"
+  "setup.crash_desc": "Windows が毎分確認します。手動で終了することもできます",
+  "tb.settings": "RustBar 設定",
+  "qs.footer_hint": "↵ 開く  •  Ctrl+↵ フォルダ  •  Tab コピー  •  Esc 閉じる",
+  "qs.pinned": "ピン留め"
 }

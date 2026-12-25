@@ -70,11 +70,19 @@ impl App {
     }
 }
 
-/// Starts this program again if it is the taskbar and it crashed.
+pub const START: App = App {
+    note: "start",
+    mutex: "Local\\RustBarStartSingleInstanceMutex",
+};
+
+/// Starts whichever of the two programs crashed, from the folder this one is in.
 pub fn revive() {
-    if TASKBAR.crashed() {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
+    let Ok(me) = std::env::current_exe() else {
+        return;
+    };
+    for (app, exe) in [(TASKBAR, "rustbar.exe"), (START, "rustbar-start.exe")] {
+        if app.crashed() {
+            let _ = std::process::Command::new(me.with_file_name(exe))
                 .creation_flags(NORMAL_PRIORITY_CLASS)
                 .spawn();
         }

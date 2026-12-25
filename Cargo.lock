@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "rustbar"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "parking_lot",
  "rustbar-core",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "rustbar-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "parking_lot",
  "windows",
@@ -161,13 +161,26 @@ dependencies = [
 
 [[package]]
 name = "rustbar-setup"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
  "parking_lot",
  "rustbar-core",
  "windows",
+]
+
+[[package]]
+name = "rustbar-start"
+version = "0.3.0"
+dependencies = [
+ "parking_lot",
+ "rustbar-core",
+ "serde",
+ "serde_json",
+ "toml",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

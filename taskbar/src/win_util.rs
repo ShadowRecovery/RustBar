@@ -57,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_GETICON, WM_SETTINGCHANGE,
 };
 
-pub const WM_APP_TOGGLE_START: u32 = 0x8000 + 4; // what Win-Lite's QuickSearch listens for
+pub const WM_APP_TOGGLE_START: u32 = 0x8000 + 4; // what RustBar Start listens for
 const WM_APP_SHOW_SEARCH: u32 = 0x8000 + 1; // likewise, for search
 pub const RUSTBAR_INJECT_TAG: usize = 0x574C_5442;
 
@@ -605,8 +605,8 @@ pub fn toggle_search(cfg: &Config) {
 }
 
 fn ask_launcher(cfg: &Config, request: u32) {
-    // Win-Lite's QuickSearch, if it is running, opens its own Start and search.
-    let class_w = to_wide("QuickSearchPopupClass");
+    // RustBar Start, if it is running, opens its own menu and search.
+    let class_w = to_wide("RustBarStartClass");
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) {
             if !hwnd.0.is_null() {
@@ -615,8 +615,9 @@ fn ask_launcher(cfg: &Config, request: u32) {
             }
         }
     }
-    if let Some(qs) = cfg.resolved_launcher() {
-        shell_open(&qs, "");
+    let bundled = std::env::current_exe().ok().map(|me| me.with_file_name("rustbar-start.exe")).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned());
+    if let Some(launcher) = cfg.resolved_launcher().or(bundled) {
+        shell_open(&launcher, "");
     } else if request == WM_APP_SHOW_SEARCH {
         send_win_key(b'S');
     } else {

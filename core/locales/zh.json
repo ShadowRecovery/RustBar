@@ -26,5 +26,8 @@
   "tb.auto_hide": "自动隐藏任务栏",
   "tb.task_manager": "任务管理器",
   "setup.crash_title": "崩溃后自动重启",
-  "setup.crash_desc": "Windows 每分钟检查一次。仍可手动退出"
+  "setup.crash_desc": "Windows 每分钟检查一次。仍可手动退出",
+  "tb.settings": "RustBar 设置",
+  "qs.footer_hint": "↵ 打开  •  Ctrl+↵ 文件夹  •  Tab 复制  •  Esc 关闭",
+  "qs.pinned": "已固定"
 }

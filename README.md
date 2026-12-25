@@ -12,12 +12,13 @@
 
 ## Why RustBar
 
-- **Lightweight:** about 1.3 MB, native Win32 and Direct2D, no Electron and no web view
+- **Lightweight:** a 2 MB installer, native Win32 and Direct2D, no Electron and no web view
 - **A real replacement:** it draws its own taskbar instead of restyling the Windows one, as tools such as TranslucentTB do
 - **Private and free:** MIT licensed, no telemetry, no account, no administrator rights
 
 ## Features
 
+- **Start menu and search:** press the Windows key for pinned apps, app folders, file search, a calculator and more
 - **Taskbar:** Start and search buttons, pinned and running apps with window previews, drag to reorder, multiple monitors, hides itself for fullscreen apps, optional auto-hide
 - **Built-in radio:** ten stations in one click, with automatic reconnecting, alongside controls for whatever else is playing
 - **Look:** plain Gaussian blur on the bar, liquid glass popups, content that fades at scroll edges instead of being cut off
@@ -39,7 +40,8 @@ It installs for your account only, in `%LOCALAPPDATA%\RustBar`. No administrator
 
 | Do this | To |
 | --- | --- |
-| Click Start or search | Open Windows' Start menu or search |
+| Press the Windows key, or click Start | Open the RustBar Start menu |
+| Click search, or press `Alt`+`Space` | Search apps, files and settings |
 | Right-click Start | Terminal, Task Manager, Run, lock, restart, shut down |
 | Right-click an empty part of the bar | Task Manager, show or hide the music player, auto-hide, **Quit RustBar** |
 | Click the music button | Play the radio |
@@ -96,7 +98,7 @@ You need [Rust](https://rustup.rs) and the Visual Studio Build Tools with the **
 ```powershell
 git clone https://github.com/ShadowRecovery/RustBar
 cd RustBar
-cargo build --release -p rustbar
+cargo build --release -p rustbar -p rustbar-start
 cargo build --release -p rustbar-setup
 ```
 
@@ -105,6 +107,7 @@ Build in that order: the installer packs the `rustbar.exe` built by the first co
 | Folder | Holds |
 | --- | --- |
 | `taskbar/` | The taskbar |
+| `start/` | The Start menu and search |
 | `core/` | Drawing, glass, motion and Win32 helpers |
 | `setup/` | The installer and uninstaller |
 
@@ -122,7 +125,7 @@ Build in that order: the installer packs the `rustbar.exe` built by the first co
 ## FAQ
 
 **Is there a lightweight taskbar for Windows 11?**
-RustBar is one: a single native program of about 1.3 MB that replaces the Windows taskbar.
+RustBar is one: a native Rust replacement for the taskbar and Start menu, in a 2 MB installer.
 
 **Can it make the taskbar blurred or transparent?**
 RustBar draws its own bar with a Gaussian blur. If you only want to restyle the Windows taskbar, a tool such as TranslucentTB suits you better.
@@ -136,7 +139,7 @@ Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## Credits
 
-RustBar is built on [Win-Lite](https://github.com/Watchdogitsme/Win-lite) by [Watchdogitsme](https://github.com/Watchdogitsme), who wrote the original taskbar, shared renderer and installer. RustBar redesigns the taskbar's look and motion and packages it on its own. The original commit history is kept.
+RustBar is built on [Win-Lite](https://github.com/Watchdogitsme/Win-lite) by [Watchdogitsme](https://github.com/Watchdogitsme), who wrote the original taskbar, Start menu and search, shared renderer and installer. RustBar redesigns the taskbar's look and motion and packages it on its own. The original commit history is kept.
 
 ## License
 

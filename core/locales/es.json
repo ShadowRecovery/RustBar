@@ -26,5 +26,8 @@
   "tb.auto_hide": "Ocultar barra automáticamente",
   "tb.task_manager": "Administrador de tareas",
   "setup.crash_title": "Reiniciar tras un fallo",
-  "setup.crash_desc": "Windows lo comprueba cada minuto. Puedes cerrarlo igualmente"
+  "setup.crash_desc": "Windows lo comprueba cada minuto. Puedes cerrarlo igualmente",
+  "tb.settings": "Configuración de RustBar",
+  "qs.footer_hint": "↵ Abrir  •  Ctrl+↵ Carpeta  •  Tab Copiar  •  Esc Cerrar",
+  "qs.pinned": "Anclados"
 }

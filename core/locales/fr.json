@@ -26,5 +26,8 @@
   "tb.auto_hide": "Masquer automatiquement",
   "tb.task_manager": "Gestionnaire des tâches",
   "setup.crash_title": "Relancer après un plantage",
-  "setup.crash_desc": "Windows vérifie chaque minute. Vous pouvez toujours le quitter"
+  "setup.crash_desc": "Windows vérifie chaque minute. Vous pouvez toujours le quitter",
+  "tb.settings": "Paramètres RustBar",
+  "qs.footer_hint": "↵ Ouvrir  •  Ctrl+↵ Dossier  •  Tab Copier  •  Esc Fermer",
+  "qs.pinned": "Épinglés"
 }

@@ -1,7 +1,7 @@
 //! Per-user install and uninstall. Everything goes in the install folder and `HKCU`, so no
 //! administrator rights are needed and uninstalling leaves nothing behind.
 
-use crate::bundle::{unpack_bundle, BundledFile, PROGRAM};
+use crate::bundle::{unpack_bundle, BundledFile, PROGRAMS};
 use crate::plan::InstallOptions;
 use rustbar_core::guardian::{snapshot_processes, terminate_pid};
 use rustbar_core::win_util::to_wide;
@@ -31,6 +31,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "RustBar";
+const RUN_START: &str = "RustBar Start";
 const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustBar";
 /// Where the taskbar keeps what it needs to undo its changes to Windows.
 const APP_SUBKEY: &str = r"Software\RustBar";
@@ -63,22 +64,26 @@ pub fn embedded_payload() -> Option<&'static [u8]> {
     None
 }
 
-pub fn verify_embedded_bundle() -> Result<BundledFile, String> {
+pub fn verify_embedded_bundle() -> Result<Vec<BundledFile>, String> {
     let blob = embedded_payload().ok_or_else(|| {
-        "this installer was built without the program: build `rustbar` first".to_string()
+        "this installer was built without the programs: build them first".to_string()
     })?;
-    unpack_bundle(blob)?
-        .into_iter()
-        .find(|f| f.name == PROGRAM && !f.data.is_empty())
-        .ok_or_else(|| format!("the installer does not contain {PROGRAM}"))
+    let mut files = unpack_bundle(blob)?;
+    files.retain(|f| PROGRAMS.contains(&f.name.as_str()) && !f.data.is_empty());
+    files.sort_by_key(|f| PROGRAMS.iter().position(|p| *p == f.name));
+    if files.len() == PROGRAMS.len() {
+        Ok(files)
+    } else {
+        Err("the installer does not contain both programs".to_string())
+    }
 }
 
-fn stop_running_taskbar() {
+fn stop_running_programs() {
     let deadline = Instant::now() + Duration::from_millis(2500);
     loop {
         let mut found = false;
         for p in snapshot_processes() {
-            if PROGRAM.eq_ignore_ascii_case(&p.exe_lower) {
+            if PROGRAMS.iter().any(|name| name.eq_ignore_ascii_case(&p.exe_lower)) {
                 found = true;
                 let _ = terminate_pid(p.pid);
             }
@@ -178,17 +183,20 @@ pub fn run_install(
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<InstallSummary, String> {
     on_progress(0.10, "Checking the program...");
-    let program = verify_embedded_bundle()?;
+    let programs = verify_embedded_bundle()?;
 
     on_progress(0.25, "Closing a running RustBar...");
-    stop_running_taskbar();
+    stop_running_programs();
 
     on_progress(0.45, "Copying files...");
     let bin_dir = opts.install_dir.join("bin");
     fs::create_dir_all(&bin_dir)
         .map_err(|e| format!("failed creating {}: {e}", bin_dir.display()))?;
-    let exe = bin_dir.join(PROGRAM);
-    write_atomic(&exe, &program.data)?;
+    for program in &programs {
+        write_atomic(&bin_dir.join(&program.name), &program.data)?;
+    }
+    let exe = bin_dir.join(PROGRAMS[0]);
+    let start = bin_dir.join(PROGRAMS[1]);
 
     let uninstaller = opts.install_dir.join(UNINSTALLER);
     let current = std::env::current_exe().map_err(|e| format!("cannot find setup: {e}"))?;
@@ -200,8 +208,10 @@ pub fn run_install(
     on_progress(0.65, "Setting up startup...");
     if opts.start_with_windows {
         reg_set_sz(RUN_SUBKEY, Some(RUN_VALUE), &format!("\"{}\"", exe.display()))?;
+        reg_set_sz(RUN_SUBKEY, Some(RUN_START), &format!("\"{}\"", start.display()))?;
     } else {
         reg_delete_value(RUN_SUBKEY, RUN_VALUE);
+        reg_delete_value(RUN_SUBKEY, RUN_START);
     }
     set_keep_running(&exe, opts.restart_after_crash)?;
 
@@ -230,7 +240,7 @@ pub fn run_install(
     reg_set_sz(UNINSTALL_SUBKEY, Some("DisplayIcon"), &format!("\"{}\",0", exe.display()))?;
     reg_set_sz(UNINSTALL_SUBKEY, Some("UninstallString"), &command)?;
     reg_set_sz(UNINSTALL_SUBKEY, Some("QuietUninstallString"), &format!("{command} --silent"))?;
-    let size_kb = (program.data.len() / 1024).max(1) as u32;
+    let size_kb = (programs.iter().map(|p| p.data.len()).sum::<usize>() / 1024).max(1) as u32;
     reg_set_dword(UNINSTALL_SUBKEY, "EstimatedSize", size_kb)?;
     reg_set_dword(UNINSTALL_SUBKEY, "NoModify", 1)?;
     reg_set_dword(UNINSTALL_SUBKEY, "NoRepair", 1)?;
@@ -240,6 +250,7 @@ pub fn run_install(
 
     if opts.launch_after_install {
         on_progress(0.97, "Starting RustBar...");
+        shell_launch(&start, None);
         shell_launch(&exe, None);
     }
 
@@ -254,11 +265,11 @@ pub fn run_uninstall(
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<bool, String> {
     let bin_dir = opts.install_dir.join("bin");
-    let exe = bin_dir.join(PROGRAM);
+    let exe = bin_dir.join(PROGRAMS[0]);
 
     on_progress(0.15, "Closing RustBar...");
     set_keep_running(&exe, false)?;
-    stop_running_taskbar();
+    stop_running_programs();
 
     on_progress(0.35, "Restoring the Windows taskbar...");
     if exe.is_file() {
@@ -280,6 +291,7 @@ pub fn run_uninstall(
 
     on_progress(0.60, "Removing shortcuts...");
     reg_delete_value(RUN_SUBKEY, RUN_VALUE);
+    reg_delete_value(RUN_SUBKEY, RUN_START);
     if let Some(menu) = start_menu_folder() {
         let _ = fs::remove_dir_all(menu);
     }

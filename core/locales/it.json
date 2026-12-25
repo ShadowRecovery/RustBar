@@ -26,5 +26,8 @@
   "tb.auto_hide": "Nascondi barra automaticamente",
   "tb.task_manager": "Gestione attività",
   "setup.crash_title": "Riavvia dopo un arresto anomalo",
-  "setup.crash_desc": "Windows controlla ogni minuto. Puoi comunque chiuderlo"
+  "setup.crash_desc": "Windows controlla ogni minuto. Puoi comunque chiuderlo",
+  "tb.settings": "Impostazioni RustBar",
+  "qs.footer_hint": "↵ Apri  •  Ctrl+↵ Cartella  •  Tab Copia  •  Esc Chiudi",
+  "qs.pinned": "Bloccati"
 }
