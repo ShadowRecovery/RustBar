@@ -5004,7 +5004,7 @@ fn paint_flyout(hwnd: HWND) {
                     };
                     renderer.fill_rounded_rect(prev_r, 8.0 * s, inset_col);
 
-                    let thumb_ok = if !win.is_minimized && prev_r.y >= vp.y - 1.0 && prev_r.y + prev_r.h <= vp.y + vp.h + 1.0 {
+                    let thumb_ok = if prev_r.y >= vp.y - 1.0 && prev_r.y + prev_r.h <= vp.y + vp.h + 1.0 {
                         let ok = update_alt_tab_thumbnail(hwnd, win.hwnd, prev_r, renderer.entrance_state());
                         if ok {
                             active_thumbs.push(win.hwnd);
@@ -5162,14 +5162,12 @@ fn paint_flyout(hwnd: HWND) {
                             Rgba::rgb_u8(255, 255, 255, 0.35)
                         };
                         renderer.fill_rounded_rect(prev_r, 7.0 * s, inset_col);
-                        let thumb_ok = if !win.is_minimized {
+                        let thumb_ok = {
                             let ok = update_alt_tab_thumbnail(hwnd, win.hwnd, prev_r, renderer.entrance_state());
                             if ok {
                                 active_thumbs.push(win.hwnd);
                             }
                             ok
-                        } else {
-                            false
                         };
                         if !thumb_ok {
                             let big_sz = 34.0 * s;

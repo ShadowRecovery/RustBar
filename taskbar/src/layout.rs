@@ -335,19 +335,24 @@ impl BarLayout {
                 return BarHitTarget::TrayChevron;
             }
         }
-        if self.start_rect.contains(x, y) {
+        // Buttons answer over the bar's whole height, so a pointer heading up into a preview
+        // never crosses "empty" bar. A Start button at the left edge also takes the corner.
+        let column = |r: &RectF| x >= r.x && x < r.x + r.w && (0.0..=self.bar_h).contains(&y);
+        let at_edge = self.start_rect.x <= 16.0 * self.scale;
+        let in_corner = at_edge && x < self.start_rect.x && (0.0..=self.bar_h).contains(&y);
+        if in_corner || column(&self.start_rect) {
             return BarHitTarget::Start;
         }
-        if self.search_rect.is_some_and(|r| r.contains(x, y)) {
+        if self.search_rect.is_some_and(|r| column(&r)) {
             return BarHitTarget::Search;
         }
         if let Some(r) = self.task_view_rect {
-            if r.contains(x, y) {
+            if column(&r) {
                 return BarHitTarget::TaskView;
             }
         }
         for (idx, r) in self.app_rects.iter().enumerate() {
-            if r.contains(x, y) {
+            if column(r) {
                 return BarHitTarget::AppItem(idx);
             }
         }
@@ -462,6 +467,18 @@ mod tests {
             assert_eq!(layout.hit_test(search.x + 20.0, 24.0), BarHitTarget::Search);
             assert!(layout.app_rects[0].x >= search.x + search.w);
         }
+    }
+
+    #[test]
+    fn the_corner_opens_start_and_icons_reach_the_top_edge() {
+        let mut opts = default_opts();
+        opts.alignment = AppAlignment::Left;
+        let layout = BarLayout::compute(1920.0, 48.0, 1.0, 3, opts);
+        for (x, y) in [(0.0, 47.0), (0.0, 0.0), (20.0, 1.0)] {
+            assert_eq!(layout.hit_test(x, y), BarHitTarget::Start);
+        }
+        let app = layout.app_rects[1];
+        assert_eq!(layout.hit_test(app.x + 10.0, 0.0), BarHitTarget::AppItem(1));
     }
 
     #[test]

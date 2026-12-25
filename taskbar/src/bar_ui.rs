@@ -3117,6 +3117,8 @@ fn draw_hover_tile(
             pal.rim_mid,
             pal.rim_bot,
         );
+        // The active app answers the pointer too.
+        renderer.fill_rounded_rect(rect, rad, pal.hover_tile.fade(hovered));
     } else {
         renderer.fill_rounded_gradient_v(
             rect,
@@ -4578,6 +4580,7 @@ unsafe extern "system" fn bar_wnd_proc(
                                     Some(None)
                                 }
                             }
+                            BarHitTarget::EmptyBar => None,
                             _ => {
                                 g.hover_preview_anchor = None;
                                 g.preview_leave_since = None;

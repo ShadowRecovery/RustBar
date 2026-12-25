@@ -6,6 +6,9 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Fixed
 
+- Window previews stay open when the pointer moves up into them
+- Minimized windows show a real picture in previews and Alt+Tab
+- A click in the screen corner opens Start, and the active app lights up on hover
 - The uninstaller no longer treats characters such as `&` or `%` in its folder name as part of a command
 
 ### Changed
